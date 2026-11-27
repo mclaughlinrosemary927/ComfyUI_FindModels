@@ -1,6 +1,6 @@
 # ComfyUI_FindModels
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | **한국어**
+[简体中文](README.md) | [English](README.en.md) | [日本語](README.ja.md) | **한국어**
 
 현재 버전: `1.26.9`
 
