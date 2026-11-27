@@ -218,6 +218,7 @@ git status --short --branch --untracked-files=all
 - 发布版本时更新：
   - `pyproject.toml`
   - `README.md`（默认，简体中文）与各语言版本（`README.en.md`、`README.ja.md`、`README.ko.md`）
+  - 四份 README 头部徽章里的 `version-` 数值，以及 `assets/` 下的 LOGO（如换图）
   - `PROJECT_CONTEXT.md`
   - 必要时更新 `PROJECT_HANDOFF.md`
 - tag 格式：`vX.Y.Z`

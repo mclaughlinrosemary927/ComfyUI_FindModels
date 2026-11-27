@@ -1,12 +1,24 @@
-# ComfyUI_FindModels
+<div align="center">
 
-**简体中文** | [English](README.en.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
+<img src="assets/logo.svg" width="104" height="104" alt="ComfyUI FindModels 图标">
 
-当前版本：`1.26.9`
+<h1>ComfyUI_FindModels</h1>
 
-`ComfyUI_FindModels` 会扫描 ComfyUI 中当前打开的工作流，找出本地缺失的模型引用，推荐可替换的已装模型，
-并从 Civitai、Hugging Face 和可配置的夸克网盘模型库中查找候选来源。选中的文件可以通过 HTTP 直链，
-或经由官方夸克 PC 客户端下载到对应的 ComfyUI 模型目录。
+<p><b>在 ComfyUI 工作流里找出缺失的模型与节点 —— 本机已有的直接替换，没有的从 Civitai、Hugging Face、夸克网盘取回。</b><br>
+不用手改配置文件，也不用在多个标签页之间反复核对文件名。</p>
+
+<p>
+  <img alt="version" src="https://img.shields.io/badge/version-1.26.9-1f8fd6?style=flat-square">
+  <img alt="ComfyUI custom node" src="https://img.shields.io/badge/ComfyUI-custom--node-5ad2ff?style=flat-square">
+  <img alt="Python" src="https://img.shields.io/badge/python-%E2%89%A53.10-3b82f6?style=flat-square">
+  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-16a34a?style=flat-square">
+</p>
+
+<p><b>简体中文</b> | <a href="README.en.md">English</a> | <a href="README.ja.md">日本語</a> | <a href="README.ko.md">한국어</a></p>
+
+<p><a href="#功能">功能</a> · <a href="#安装">安装</a> · <a href="#使用">快速开始</a> · <a href="#夸克网盘">夸克网盘</a> · <a href="#匹配规则">匹配规则</a> · <a href="#开发">开发</a></p>
+
+</div>
 
 ## 功能
 

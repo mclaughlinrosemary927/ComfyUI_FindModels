@@ -23,6 +23,7 @@
 | `web/find_models.js` / `.css` | 前端面板、工作流快照、扫描、下载与安装交互、夸克设置区 |
 | `tests/` | 回归测试（扫描、下载、加密隔离、库链接、索引） |
 | `scripts/` | `setup-dev` / `pull` / `push` 三个一键脚本（`.bat` 包 `.ps1`） |
+| `assets/` | LOGO：`logo.svg`（矢量，README 使用）、`logo.png` 512、`logo-256.png`、`logo-128.png`（注册表图标） |
 
 ## 已完成的主要能力
 

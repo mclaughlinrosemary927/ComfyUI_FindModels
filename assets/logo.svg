@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="title desc">
+  <title id="title">ComfyUI FindModels</title>
+  <desc id="desc">A magnifier over four model slots, one slot still missing.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#202a3a"/>
+      <stop offset="0.55" stop-color="#151c28"/>
+      <stop offset="1" stop-color="#0b0f16"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0" stop-color="#5ad2ff"/>
+      <stop offset="1" stop-color="#1f8fd6"/>
+    </linearGradient>
+    <linearGradient id="handle" x1="0.1" y1="0.1" x2="0.9" y2="0.9">
+      <stop offset="0" stop-color="#4cc9f5"/>
+      <stop offset="1" stop-color="#1b7fbf"/>
+    </linearGradient>
+    <radialGradient id="lens" cx="0.36" cy="0.3" r="0.85">
+      <stop offset="0" stop-color="#182434"/>
+      <stop offset="1" stop-color="#0a0e15"/>
+    </radialGradient>
+    <linearGradient id="cell" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f2f7ff"/>
+      <stop offset="1" stop-color="#c8d6e8"/>
+    </linearGradient>
+  </defs>
+
+  <!-- app tile -->
+  <rect width="512" height="512" rx="116" fill="url(#bg)"/>
+
+  <!-- handle -->
+  <line x1="313" y1="305" x2="404" y2="396" stroke="url(#handle)" stroke-width="50" stroke-linecap="round"/>
+
+  <!-- lens -->
+  <circle cx="224" cy="216" r="118" fill="url(#lens)"/>
+  <circle cx="224" cy="216" r="118" fill="none" stroke="url(#ring)" stroke-width="42"/>
+
+  <!-- model slots: three found, one missing -->
+  <rect x="161" y="153" width="54" height="54" rx="15" fill="url(#cell)"/>
+  <rect x="233" y="153" width="54" height="54" rx="15" fill="url(#cell)"/>
+  <rect x="161" y="225" width="54" height="54" rx="15" fill="url(#cell)"/>
+  <rect x="236.5" y="228.5" width="47" height="47" rx="13" fill="#ffb547" fill-opacity="0.12"
+        stroke="#ffb547" stroke-width="7" stroke-dasharray="7 7" stroke-linecap="round"/>
+</svg>

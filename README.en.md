@@ -1,14 +1,24 @@
-# ComfyUI_FindModels
+<div align="center">
 
-[简体中文](README.md) | **English** | [日本語](README.ja.md) | [한국어](README.ko.md)
+<img src="assets/logo.svg" width="104" height="104" alt="ComfyUI FindModels logo">
 
-Current version: `1.26.9`
+<h1>ComfyUI_FindModels</h1>
 
-`ComfyUI_FindModels` scans the workflow currently open in ComfyUI, identifies model
-references that are missing locally, suggests compatible installed models, and finds
-candidate sources from Civitai, Hugging Face, and configurable Quark Netdisk libraries.
-Selected files are downloaded either over HTTP or through the official Quark PC client,
-directly into the matching ComfyUI model folder.
+<p><b>Find the models and nodes a ComfyUI workflow is missing — swap in what you already have, download the rest from Civitai, Hugging Face, or a Quark share.</b><br>
+No hand-edited config files, no hunting filenames across browser tabs.</p>
+
+<p>
+  <img alt="version" src="https://img.shields.io/badge/version-1.26.9-1f8fd6?style=flat-square">
+  <img alt="ComfyUI custom node" src="https://img.shields.io/badge/ComfyUI-custom--node-5ad2ff?style=flat-square">
+  <img alt="Python" src="https://img.shields.io/badge/python-%E2%89%A53.10-3b82f6?style=flat-square">
+  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-16a34a?style=flat-square">
+</p>
+
+<p><a href="README.md">简体中文</a> | <b>English</b> | <a href="README.ja.md">日本語</a> | <a href="README.ko.md">한국어</a></p>
+
+<p><a href="#features">Features</a> · <a href="#installation">Installation</a> · <a href="#usage">Usage</a> · <a href="#quark-netdisk">Quark Netdisk</a> · <a href="#matching-rules">Matching Rules</a> · <a href="#development">Development</a></p>
+
+</div>
 
 ## Features
 

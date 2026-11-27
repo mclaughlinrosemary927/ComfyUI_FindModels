@@ -9,4 +9,4 @@ license = { text = "MIT" }
 [tool.comfy]
 PublisherId = "comfyui-findmodels"
 DisplayName = "ComfyUI Find Models"
-Icon = ""
+Icon = "https://raw.githubusercontent.com/mclaughlinrosemary927/ComfyUI_FindModels/main/assets/logo.png"
