@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文** | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-当前版本：`1.26.8`
+当前版本：`1.26.9`
 
 `ComfyUI_FindModels` 会扫描 ComfyUI 中当前打开的工作流，找出本地缺失的模型引用，推荐可替换的已装模型，
 并从 Civitai、Hugging Face 和可配置的夸克网盘模型库中查找候选来源。选中的文件可以通过 HTTP 直链，

@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | **日本語** | [한국어](README.ko.md)
 
-現在のバージョン：`1.26.8`
+現在のバージョン：`1.26.9`
 
 `ComfyUI_FindModels` は ComfyUI で開いているワークフローを走査し、ローカルに存在しないモデル参照を検出して、
 互換性のある導入済みモデルを提案し、Civitai・Hugging Face・設定可能な Quark ネットディスク共有ライブラリから

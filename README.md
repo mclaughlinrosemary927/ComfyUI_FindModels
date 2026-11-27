@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-Current version: `1.26.8`
+Current version: `1.26.9`
 
 `ComfyUI_FindModels` scans the workflow currently open in ComfyUI, identifies model
 references that are missing locally, suggests compatible installed models, and finds
