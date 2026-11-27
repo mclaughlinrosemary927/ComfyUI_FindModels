@@ -27,6 +27,7 @@
 
   <!-- app tile -->
   <rect width="512" height="512" rx="116" fill="url(#bg)"/>
+  <rect x="1" y="1" width="510" height="510" rx="115" fill="none" stroke="#8fb6d9" stroke-opacity="0.16" stroke-width="2"/>
 
   <!-- handle -->
   <line x1="313" y1="305" x2="404" y2="396" stroke="url(#handle)" stroke-width="50" stroke-linecap="round"/>
