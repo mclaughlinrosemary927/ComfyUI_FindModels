@@ -1,6 +1,6 @@
 # AGENTS.md
 
-本文件给后续 Codex / 开发者使用。新会话处理本项目时，必须先读本文件，再读 `PROJECT_CONTEXT.md`、`CONVERSATION_CONTEXT.md`、必要时继续读 `PROJECT_CONVERSATION_SUMMARY.md`，然后读当前源码。
+本文件给后续 Codex / 开发者使用。新会话处理本项目时，必须先读本文件，再读 `PROJECT_CONTEXT.md`、必要时继续读 `PROJECT_CONVERSATION_SUMMARY.md` 与 `PROJECT_HANDOFF.md`，然后读当前源码。
 
 ## 重要现实限制
 
@@ -15,13 +15,13 @@ GitHub 只能同步项目文件，不能让另一台电脑的 Codex / ChatGPT �
 2. 新电脑克隆仓库。
 3. 在 Codex 添加这个项目。
 4. 项目下面如果显示“暂无对话”，手动新建一条对话。
-5. 第一条消息发送：`继续这个项目。先读取 AGENTS.md、PROJECT_CONTEXT.md、CONVERSATION_CONTEXT.md 和当前源码，理解项目背景、历史问题、用户偏好和安全规则，然后检查 git 状态。`
+5. 第一条消息发送：`继续这个项目。先读取 AGENTS.md、PROJECT_CONTEXT.md 和当前源码，理解项目背景、历史问题、用户偏好和安全规则，然后检查 git 状态。`
 
 必须读取的上下文文件：
 
 - `AGENTS.md`：开发约定和项目规则。
-- `PROJECT_CONTEXT.md`：当前版本、已完成功能、验证方法、GitHub 使用方法。
-- `CONVERSATION_CONTEXT.md`：新电脑 / 新会话接续入口和第一条消息流程。
+- `PROJECT_CONTEXT.md`：当前版本、已完成功能、接续流程、验证方法、GitHub 使用方法。
+- `PROJECT_HANDOFF.md`：模块结构、调用链和近期架构改动。
 - `PROJECT_CONVERSATION_SUMMARY.md`：历史对话和需求演进摘要，用来恢复更完整的项目语境。
 
 ## 工作约定
@@ -148,10 +148,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\pull.ps1
 git clone https://github.com/mclaughlinrosemary927/ComfyUI_FindModels.git
 cd ComfyUI_FindModels
 .\scripts\setup-dev.bat
-.\scripts\codex-context.bat
 ```
 
-也可以在 Codex 添加项目后，如果项目下面显示“暂无对话”，手动新建一条对话，并把 `CODEX_START_HERE.md` 里的第一条消息粘贴进去。`codex-context.bat` 会把同一条接续提示复制到剪贴板。
+新电脑首次跑通后，在 Codex 添加项目；如果项目下面显示“暂无对话”，手动新建一条对话，并把上面「第一条消息发送」里的那句提示粘贴进去。GitHub 只能同步文件，不能还原旧聊天气泡。
 
 ## 验证命令
 
@@ -180,6 +179,9 @@ git status --short --branch --untracked-files=all
 - `find_models.py`
 - `model_finder.py`
 - `node_installer.py`
+- `quark_auth_crypto.py`
+- `quark_client_fetch.py`
+- `quark_library_index.py`
 - `__init__.py`
 - `pyproject.toml`
 - `web/find_models.js`
@@ -215,7 +217,7 @@ git status --short --branch --untracked-files=all
 - 不要直接推送到 `main`，除非用户明确要求。
 - 发布版本时更新：
   - `pyproject.toml`
-  - `README.md`
+  - `README.md` 与各语言版本（`README.zh-CN.md`、`README.ja.md`、`README.ko.md`）
   - `PROJECT_CONTEXT.md`
   - 必要时更新 `PROJECT_HANDOFF.md`
 - tag 格式：`vX.Y.Z`

@@ -737,5 +737,44 @@ class QuarkLibraryLinkTests(unittest.TestCase):
         self.assertIsNone(index._current())
 
 
+class QuarkClientCookieSourceTests(unittest.TestCase):
+    """独立 CLI 的 load_cookie 必须能读加密存储，而不是只认已删除的明文文件。"""
+
+    def setUp(self):
+        import ComfyUI_FindModels.quark_auth_crypto as crypto
+        import ComfyUI_FindModels.quark_client_fetch as qcf
+
+        self.crypto = crypto
+        self.qcf = qcf
+        self._original = qcf.PLUGIN_DIR
+        self.root = Path(tempfile.mkdtemp(prefix="fm-qcf-cookie-"))
+        qcf.PLUGIN_DIR = self.root
+
+    def tearDown(self):
+        self.qcf.PLUGIN_DIR = self._original
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _write_encrypted(self, name: str, cookie: str) -> None:
+        auth_dir = self.root / "quark_auth"
+        auth_dir.mkdir(parents=True, exist_ok=True)
+        blob = self.crypto.encrypt_payload({"cookie": cookie}, auth_dir)
+        (auth_dir / name).write_text(__import__("json").dumps(blob), encoding="utf-8")
+
+    def test_reads_default_visitor_record(self):
+        self._write_encrypted("local.json", "__pus=A; __puus=B")
+        self.assertEqual(self.qcf.load_cookie(), "__pus=A; __puus=B")
+
+    def test_reads_single_visitor_record(self):
+        self._write_encrypted("u_deadbeef0000000000.json", "__pus=C")
+        self.assertEqual(self.qcf.load_cookie(), "__pus=C")
+
+    def test_falls_back_to_legacy_plaintext(self):
+        (self.root / "quark_auth.json").write_text('{"cookie": "__pus=OLD"}', encoding="utf-8")
+        self.assertEqual(self.qcf.load_cookie(), "__pus=OLD")
+
+    def test_returns_empty_when_nothing_stored(self):
+        self.assertEqual(self.qcf.load_cookie(), "")
+
+
 if __name__ == "__main__":
     unittest.main()

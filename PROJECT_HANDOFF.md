@@ -27,21 +27,9 @@
 | GitHub | `https://github.com/mclaughlinrosemary927/ComfyUI_FindModels` |
 | ComfyUI 模型根目录 | `<ComfyUI>/models` |
 | 外部模型库 | 用户在设置页选择，配置文件仅保存在本机 |
-| 最新测试 | `104 tests passed` |
+| 最新测试 | `187 tests passed`（2026-11-27） |
 
-当前工作区未提交文件：
-
-```text
-PROJECT_HANDOFF.md
-find_models.py
-node_installer.py
-tests/test_download_helpers.py
-tests/test_node_installer.py
-web/find_models.css
-web/find_models.js
-```
-
-不要使用 `git reset --hard`、`git checkout --` 等会丢失当前修改的命令。
+工作区状态（2026-11-27）：无未提交/未跟踪文件；运行时文件（`quark_auth/`、`quark_libraries.json`、`quark_library_index.json`、`models/`、`__pycache__/`）均在 `.gitignore` 内。
 
 ## 3. 整体架构
 
@@ -66,11 +54,14 @@ flowchart LR
 | 文件 | 主要职责 |
 |---|---|
 | `model_finder.py` | 从工作流提取模型引用、分类、读取已注册模型、判断 installed/adaptable/missing |
-| `find_models.py` | HTTP 路由、外部模型库索引、模型迁移、来源查询、下载任务、节点安装入口 |
+| `find_models.py` | HTTP 路由、外部模型库索引、模型迁移、来源查询、下载任务、节点安装入口、夸克登录态与模型库管理 |
 | `node_installer.py` | 缺失节点包分组、可信仓库候选、插件安装、依赖冲突保护 |
-| `web/find_models.js` | 工作流快照、自动扫描、右侧面板、加载/定位/下载/安装交互 |
+| `quark_auth_crypto.py` | 登录态加解密（AES-256-GCM / HMAC-CTR，主密钥 DPAPI 包裹） |
+| `quark_client_fetch.py` | 分享转存、CDP 注入夸克客户端下载、进度与文件校验（含独立 CLI） |
+| `quark_library_index.py` | 分享库持久索引，库集合变化时自动失效重建 |
+| `web/find_models.js` | 工作流快照、自动扫描、右侧面板、加载/定位/下载/安装交互、夸克设置区 |
 | `web/find_models.css` | 原生右侧面板风格、四个独立标签页、响应式布局 |
-| `tests/` | 模型识别、目录规则、下载安全、夸克、节点包和依赖保护回归测试 |
+| `tests/` | 模型识别、目录规则、下载安全、夸克加密与隔离、库链接、节点包和依赖保护回归测试 |
 
 ## 4. 不可改变的关键决策
 

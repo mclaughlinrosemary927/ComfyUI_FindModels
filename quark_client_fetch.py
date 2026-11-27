@@ -326,13 +326,54 @@ def cdp_eval(port: int, expression: str, timeout: float = 15) -> str:
     return json.dumps(r, ensure_ascii=False)
 
 
-def js_bool(b: bool) -> str:
-    return "true" if b else "false"
-
-
 # ── 夸克 OpenAPI（转存用） ────────────────────────────────────────────────
 
+def _auth_crypto():
+    """拿到加解密模块：包内相对导入优先，独立 CLI 运行时退回同目录导入。"""
+    try:
+        from . import quark_auth_crypto as crypto  # type: ignore[import-not-found]
+        return crypto
+    except ImportError:
+        try:
+            import quark_auth_crypto as crypto  # noqa: PLC0415
+            return crypto
+        except ImportError:
+            return None
+
+
+def _cookie_from_encrypted_store() -> str:
+    """从 ``quark_auth/`` 加密记录读登录态：本机默认身份优先，其次唯一用户记录。"""
+    crypto = _auth_crypto()
+    if crypto is None:
+        return ""
+    auth_dir = PLUGIN_DIR / "quark_auth"
+    if not auth_dir.is_dir():
+        return ""
+    candidates = [auth_dir / "local.json"]
+    try:
+        candidates.extend(sorted(auth_dir.glob("u_*.json")))
+    except OSError:
+        pass
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            blob = json.loads(path.read_text(encoding="utf-8"))
+            payload = crypto.decrypt_payload(blob, auth_dir)
+        except Exception:
+            # 单个记录损坏/解密失败不应影响其他记录，也不能把空串当成“已配置”
+            continue
+        value = str(payload.get("cookie") or "").strip()
+        if value:
+            return value
+    return ""
+
+
 def load_cookie() -> str:
+    """读取登录态：加密存储优先，兼容尚未迁移的旧明文 ``quark_auth.json``。"""
+    cookie = _cookie_from_encrypted_store()
+    if cookie:
+        return cookie
     try:
         data = json.loads((PLUGIN_DIR / "quark_auth.json").read_text(encoding="utf-8"))
         return str(data.get("cookie", "")).strip()
@@ -790,7 +831,7 @@ def run_pipeline(args: argparse.Namespace, progress_cb=None) -> dict:
 
     cookie = load_cookie()
     if not cookie:
-        raise ClientError("no_cookie", "未找到夸克登录 Cookie（quark_auth.json），无法访问模型库")
+        raise ClientError("no_cookie", "未找到夸克登录 Cookie（quark_auth/ 加密存储），无法访问模型库")
 
     # 1. 客户端预检/启动
     client = ensure_client(args.cdp_port)

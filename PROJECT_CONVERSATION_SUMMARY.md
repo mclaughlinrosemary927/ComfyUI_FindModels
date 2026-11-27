@@ -139,6 +139,7 @@ https://pan.quark.cn/s/4680ac866516
 - 把上下文写入 `AGENTS.md`、`PROJECT_CONTEXT.md`、`PROJECT_CONVERSATION_SUMMARY.md`。
 - 把一键上传和拉取脚本放入 `scripts/`。
 - 新增 `CODEX_START_HERE.md` 和 `scripts/codex-context.bat`，用于在新电脑复制接续提示。
+  - 这两个文件已于 2026-11-27 的工程清理中删除：它们只是 `AGENTS.md` 里同一段接续提示的副本，避免文档重复。接续提示现直接写在 `AGENTS.md` 与 `PROJECT_CONTEXT.md` 中。
 - 新电脑克隆仓库后，新 Codex 会话读取这些文件继续开发。
 
 可确认的限制：

@@ -1119,16 +1119,20 @@ class QuarkCookieEncryptionTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
-        self.original = (fm.QUARK_AUTH_DIR, fm.QUARK_AUTH_CONFIG)
+        self.original = (fm.QUARK_AUTH_DIR, fm.QUARK_AUTH_CONFIG, fm.QUARK_LIBRARIES_CONFIG)
         fm.QUARK_AUTH_DIR = self.root / "quark_auth"
         fm.QUARK_AUTH_CONFIG = self.root / "legacy_absent.json"
+        # 模型库列表也隔离：用户可能在实际界面里增删过库，断言不能绑死运行时配置
+        fm.QUARK_LIBRARIES_CONFIG = self.root / "quark_libraries.json"
+        fm._QUARK_LIB_CACHE = None
         fm.QUARK_AUTH_DIR.mkdir(parents=True, exist_ok=True)
         fm._AUTH_READ_ERRORS.clear()
         fm._CURRENT_USER.set(fm.LOCAL_USER_KEY)
         qac.reset_key_cache()
 
     def tearDown(self):
-        fm.QUARK_AUTH_DIR, fm.QUARK_AUTH_CONFIG = self.original
+        fm.QUARK_AUTH_DIR, fm.QUARK_AUTH_CONFIG, fm.QUARK_LIBRARIES_CONFIG = self.original
+        fm._QUARK_LIB_CACHE = None
         fm._AUTH_READ_ERRORS.clear()
         fm._CURRENT_USER.set(fm.LOCAL_USER_KEY)
         qac.reset_key_cache()

@@ -1,3 +1,4 @@
+# 运行时状态（本机数据，不入库）
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -9,3 +10,11 @@ quark_auth/
 local_scan_roots.json
 quark_library_index.json
 quark_libraries.json
+
+# 临时产物与系统垃圾
+*.log
+*.tmp
+*.bak
+*.orig
+Thumbs.db
+.DS_Store
