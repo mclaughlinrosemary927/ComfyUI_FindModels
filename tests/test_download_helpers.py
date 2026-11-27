@@ -1,5 +1,6 @@
 import sys
 import asyncio
+import shutil
 import tempfile
 import types
 import unittest
@@ -50,6 +51,7 @@ from ComfyUI_FindModels.find_models import (
     _official_relative_model_name,
     _public_download_job,
     _quark_candidates,
+    _quark_candidates_walk,
     _load_quark_cookie,
     _quark_download_url,
     _quark_token,
@@ -59,6 +61,25 @@ from ComfyUI_FindModels.find_models import (
     _target_directory,
     scan_models,
 )
+import ComfyUI_FindModels.find_models as fm_module
+
+
+# 模块级保险：任何用例忘记 patch 登录态路径时，也只会写到临时目录，
+# 绝不允许碰到真实的 quark_auth/<key>.json（一次 _save_quark_cookie("") 就能删掉用户的真 Cookie）。
+_AUTH_HOME = Path(tempfile.mkdtemp(prefix="fm-test-auth-"))
+_AUTH_ORIGINAL = (fm_module.QUARK_AUTH_DIR, fm_module.QUARK_AUTH_CONFIG, fm_module.QUARK_LIBRARIES_CONFIG)
+
+
+def setUpModule():
+    fm_module.QUARK_AUTH_DIR = _AUTH_HOME / "quark_auth"
+    fm_module.QUARK_AUTH_CONFIG = _AUTH_HOME / "legacy_absent.json"
+    # 模型库配置同样指向临时目录：用例里写配置不会污染插件目录，也不会被真实配置干扰
+    fm_module.QUARK_LIBRARIES_CONFIG = _AUTH_HOME / "quark_libraries.json"
+
+
+def tearDownModule():
+    fm_module.QUARK_AUTH_DIR, fm_module.QUARK_AUTH_CONFIG, fm_module.QUARK_LIBRARIES_CONFIG = _AUTH_ORIGINAL
+    shutil.rmtree(_AUTH_HOME, ignore_errors=True)
 
 
 class DownloadHelperTests(unittest.TestCase):
@@ -328,16 +349,25 @@ class DownloadHelperTests(unittest.TestCase):
 
         library = {"name": "Quark", "share_id": "share", "url": "https://pan.quark.cn/s/share"}
         with patch("ComfyUI_FindModels.find_models._quark_json", side_effect=fake_quark_json):
-            result = asyncio.run(_quark_candidates(None, "model.safetensors", "unknown", library))
+            # 逐层遍历是索引不可用时的兜底路径；正常路径走持久化索引（见 test_scan_performance.py）
+            result = asyncio.run(_quark_candidates_walk(None, "model.safetensors", "unknown", library))
 
         self.assertEqual(result[-1]["name"], "MODEL.SAFETENSORS")
         self.assertEqual(result[-1]["confidence"], 1.0)
+        # 兜底遍历与索引路径保持同一份“最小信息”：不下发任何访问令牌
+        self.assertNotIn("fid_token", result[-1]["quark"])
+        self.assertNotIn("wanted-token", str(result))
+        self.assertEqual(result[-1]["browse_url"], f"{library['url']}?fid=nested")
         self.assertTrue(any("_page=2" in path for path in calls))
 
     def test_saves_and_clears_quark_cookie_locally(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "quark_auth.json"
-            with patch("ComfyUI_FindModels.find_models.QUARK_AUTH_CONFIG", config):
+            # 必须同时隔离目录：只改 QUARK_AUTH_CONFIG 会让读写落到真实 quark_auth/<key>.json，
+            # 测试结束时的“清除”会把用户真实登录态删掉。
+            with patch("ComfyUI_FindModels.find_models.QUARK_AUTH_CONFIG", config), patch(
+                "ComfyUI_FindModels.find_models.QUARK_AUTH_DIR", Path(directory) / "quark_auth"
+            ):
                 _save_quark_cookie("foo=bar")
                 self.assertEqual(_load_quark_cookie(), "foo=bar")
                 _save_quark_cookie("")
@@ -573,6 +603,139 @@ class DownloadHelperTests(unittest.TestCase):
                 folder_paths.get_folder_paths = original
             self.assertTrue(source.exists())
             self.assertTrue(target.exists())
+
+class QuarkLibraryLinkTests(unittest.TestCase):
+    """模型库链接的解析、规范化、落盘与索引失效。"""
+
+    def setUp(self):
+        self.config = Path(tempfile.mkdtemp(prefix="fm-libs-")) / "quark_libraries.json"
+        self._original = fm_module.QUARK_LIBRARIES_CONFIG
+        self._original_index = fm_module._QUARK_INDEX
+        fm_module.QUARK_LIBRARIES_CONFIG = self.config
+        fm_module._QUARK_LIB_CACHE = None
+        fm_module._QUARK_INDEX = None
+
+    def tearDown(self):
+        fm_module.QUARK_LIBRARIES_CONFIG = self._original
+        fm_module._QUARK_LIB_CACHE = None
+        fm_module._QUARK_INDEX = self._original_index
+        shutil.rmtree(self.config.parent, ignore_errors=True)
+
+    def test_accepts_share_links_variants_and_bare_ids(self):
+        for value in (
+            "https://pan.quark.cn/s/fb913d649b18",
+            "https://pan.quark.cn/s/fb913d649b18?pwd=1234",
+            "https://pan.quark.cn/s/fb913d649b18?fid=abc#top",
+            "pan.quark.cn/s/fb913d649b18",
+            "  fb913d649b18  ",
+            "<https://pan.quark.cn/s/fb913d649b18>",
+        ):
+            self.assertEqual(fm_module._parse_quark_share(value), "fb913d649b18", value)
+
+    def test_rejects_foreign_hosts_and_non_share_paths(self):
+        for value in (
+            "",
+            "https://evil.example/s/fb913d649b18",
+            "https://pan.quark.cn/disk/fb913d649b18",
+            "https://pan.quark.cn/s/",
+            "ftp://pan.quark.cn/s/fb913d649b18",
+            "偷懒的分享",
+        ):
+            self.assertEqual(fm_module._parse_quark_share(value), "", value)
+
+    def test_normalizes_url_and_defaults_name(self):
+        entry = fm_module._normalize_quark_library({"url": "https://pan.quark.cn/s/abcd1234?pwd=9", "name": "  我的 库  "}, 0)
+        self.assertEqual(entry, {"name": "我的 库", "share_id": "abcd1234", "url": "https://pan.quark.cn/s/abcd1234"})
+        unnamed = fm_module._normalize_quark_library({"share_id": "abcd1234"}, 2)
+        self.assertEqual(unnamed["name"], "夸克模型库 3")
+
+    def test_default_libraries_are_self_consistent(self):
+        ids = [item["share_id"] for item in QUARK_MODEL_LIBRARIES]
+        self.assertEqual(len(ids), len(set(ids)))
+        for item in QUARK_MODEL_LIBRARIES:
+            self.assertEqual(item["url"], f"https://pan.quark.cn/s/{item['share_id']}")
+            self.assertTrue(fm_module.QUARK_SHARE_ID_RE.match(item["share_id"]))
+
+    def test_missing_config_falls_back_to_defaults(self):
+        self.assertFalse(self.config.exists())
+        self.assertEqual(fm_module._quark_libraries(), [dict(item) for item in QUARK_MODEL_LIBRARIES])
+
+    def test_broken_config_falls_back_to_defaults(self):
+        self.config.parent.mkdir(parents=True, exist_ok=True)
+        self.config.write_text("{ not json", encoding="utf-8")
+        fm_module._QUARK_LIB_CACHE = None
+        self.assertEqual(fm_module._quark_libraries(), [dict(item) for item in QUARK_MODEL_LIBRARIES])
+
+    def test_explicit_empty_list_stays_empty(self):
+        # 用户删光链接是明确意图：不能因为空列表就偷偷把默认库加回来
+        self.config.parent.mkdir(parents=True, exist_ok=True)
+        self.config.write_text('{"version": 1, "libraries": []}', encoding="utf-8")
+        self.assertEqual(fm_module._quark_libraries(), [])
+
+    def test_save_dedupes_and_invalidates_index(self):
+        fm_module._QUARK_INDEX = object()  # 模拟已建好的索引
+        libraries = [
+            {"name": "库 A", "share_id": "aaa111", "url": "https://pan.quark.cn/s/aaa111"},
+            {"name": "库 B", "share_id": "bbb222", "url": "https://pan.quark.cn/s/bbb222"},
+        ]
+        fm_module._save_quark_libraries(libraries)
+        self.assertIsNone(fm_module._QUARK_INDEX)
+        payload = __import__("json").loads(self.config.read_text(encoding="utf-8"))
+        self.assertEqual([item["share_id"] for item in payload["libraries"]], ["aaa111", "bbb222"])
+        self.assertEqual(fm_module._quark_libraries(), libraries)
+
+    def test_stored_entries_are_canonicalized_on_read(self):
+        # 手改配置文件塞进带参数的链接/重复项：读出来必须规范化去重
+        self.config.parent.mkdir(parents=True, exist_ok=True)
+        self.config.write_text(
+            '{"version": 1, "libraries": ['
+            '{"name": "A", "url": "https://pan.quark.cn/s/aaa111?pwd=1"},'
+            '{"name": "A2", "url": "https://pan.quark.cn/s/aaa111"},'
+            '{"name": "坏", "url": "https://example.com/s/bbb222"}]}',
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            fm_module._quark_libraries(),
+            [{"name": "A", "share_id": "aaa111", "url": "https://pan.quark.cn/s/aaa111"}],
+        )
+
+    def test_index_hits_ignore_removed_library(self):
+        index = fm_module.QuarkLibraryIndex(
+            self.config.parent / "index.json",
+            [{"name": "A", "share_id": "aaa111", "url": "https://pan.quark.cn/s/aaa111"}],
+            user_agent="test-agent",
+            cookie=lambda: "",
+        )
+        index._data = {
+            "files": {
+                "m.safetensors": [
+                    {"file_name": "m.safetensors", "fid": "keep", "size": 1, "dir_fid": "0", "share_id": "aaa111"},
+                    {"file_name": "m.safetensors", "fid": "stale", "size": 1, "dir_fid": "0", "share_id": "zzz999"},
+                ]
+            }
+        }
+        index._loaded = True
+        hits = index._hits("m.safetensors", index._data)
+        self.assertEqual([hit["fid"] for hit in hits], ["keep"])
+
+    def test_index_discards_cache_when_library_set_changed(self):
+        import ComfyUI_FindModels.quark_library_index as qli
+
+        cache = self.config.parent / "index.json"
+        cache.write_text(
+            '{"version": %d, "files": {}, "libraries": {"aaa111": {}}, "share_ids": ["aaa111"]}'
+            % qli.INDEX_VERSION,
+            encoding="utf-8",
+        )
+        index = fm_module.QuarkLibraryIndex(
+            cache,
+            [{"name": "B", "share_id": "bbb222", "url": "https://pan.quark.cn/s/bbb222"}],
+            user_agent="test-agent",
+            cookie=lambda: "",
+        )
+        self.assertIsNone(index._read_disk())
+        self.assertIsNone(index._current())
+
 
 if __name__ == "__main__":
     unittest.main()

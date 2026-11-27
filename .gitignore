@@ -5,3 +5,7 @@ __pycache__/
 models/
 external_model_folder.json
 quark_auth.json
+quark_auth/
+local_scan_roots.json
+quark_library_index.json
+quark_libraries.json

@@ -98,12 +98,15 @@ GitHub 只能同步项目文件，不能让另一台电脑的 Codex / ChatGPT �
 
 ## Quark 和下载规则
 
-固定 Quark 分享链接：
+默认 Quark 分享链接（可在设置页「模型库链接」增删，改动落盘 `quark_libraries.json`；两个默认库均为 `models/` 根目录结构）：
 
-- `https://pan.quark.cn/s/fb913d649b18`
-- `https://pan.quark.cn/s/4680ac866516`
+- `https://pan.quark.cn/s/fb913d649b18`（夸克模型库 1）
+- `https://pan.quark.cn/s/4680ac866516`（夸克模型库 2）
 
 要求：
+
+- 增删模型库后索引必须失效重建（`quark_libraries.json` 的库集合与索引里的 `share_ids` 不一致时自动重建）。
+- 只接受 `https://pan.quark.cn/s/<id>` 形式的分享链接；其他域名或非分享页一律拒绝，链接统一按 share_id 规范化。
 
 - 递归检索到最后一层。
 - 只接受文件名完全一致的下载候选。
