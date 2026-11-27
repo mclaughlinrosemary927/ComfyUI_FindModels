@@ -7,7 +7,7 @@
 - 项目名：`ComfyUI_FindModels`
 - GitHub：`https://github.com/mclaughlinrosemary927/ComfyUI_FindModels`
 - 主分支：`main`
-- 版本号：`1.26.9`（`pyproject.toml`）
+- 版本号：`1.26.10`（`pyproject.toml`）
 - 用途：扫描当前 ComfyUI 工作流，识别缺失模型与缺失节点，只显示尚未解决的依赖，并辅助加载、迁移、下载与安装。
 
 ## 模块职责
@@ -36,6 +36,7 @@
 
 ## 版本记录
 
+- `1.26.10`：扫描后自动同步前端节点下拉（`app.refreshComboInNodes`），修复「模型已在目录里、页面仍报值不在列表」的红框；下载完成后同样触发同步。
 - `1.26.9`：仓库清理（删除重复接续文档与剪贴板脚本、无引用辅助函数、日志/缓存/备份产物），`quark_client_fetch.load_cookie()` 改为读取加密存储；README 合并为单文件四语言（简体中文 → English → 日本語 → 한국어，页内锚点 `#zh`/`#en`/`#ja`/`#ko` 切换）。
 - `1.26.8`：加密登录态（按访问者隔离）、Cookie 抓取引导面板、模型库链接增删、持久分享索引、经官方夸克客户端下载。
 

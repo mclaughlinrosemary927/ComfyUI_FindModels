@@ -485,6 +485,8 @@ async function refreshDownloadJobs() {
           match: { name: job.result?.relative_name },
         });
         removeResolvedModel(job.original);
+        // 刚下载完的文件服务端已经收录，但页面下拉还是旧的：先同步，避免节点继续报“值不在列表”。
+        await refreshNodeCombos(`download: ${job.original}`, { force: true });
         scheduleScan(0, true);
         scheduleEnrichedScan();
       }
@@ -617,6 +619,63 @@ async function applyMatchEverywhere(model) {
     if (await applyMatch({ ...model, ...reference })) applied += 1;
   }
   return applied === references.length;
+}
+
+// ── 节点下拉同步 ──────────────────────────────────────────────────────────
+// ComfyUI 只在页面加载时抓一次 object_info。模型是在页面打开之后才放进目录
+// （或刚下载完）时，服务端已经认得它，前端下拉仍是旧列表，节点就会挂红框
+// “值不在列表”。这里只在确实落后于服务端时让前端重载节点定义。
+const comboRefresh = { running: false, lastAt: 0 };
+
+function comboOptionValues(node, widgetName) {
+  const widget = node?.widgets?.find((item) => item.name === widgetName);
+  const raw = widget?.options?.values;
+  try {
+    const values = typeof raw === "function" ? raw() : raw;
+    return Array.isArray(values) ? values : null;
+  } catch {
+    return null;
+  }
+}
+
+function staleComboEntries(models) {
+  const graph = app?.graph;
+  if (!graph || !Array.isArray(models)) return [];
+  const nodes = graph._nodes || [];
+  const stale = [];
+  for (const model of models) {
+    if (model?.status !== "installed" || !model.name) continue;
+    const node = graph.getNodeById?.(model.node_id)
+      || nodes.find((item) => String(item.id) === String(model.node_id));
+    const values = node ? comboOptionValues(node, model.widget) : null;
+    if (!values || values.includes(model.name)) continue;
+    stale.push(`${model.widget}=${model.name}`);
+  }
+  return stale;
+}
+
+async function refreshNodeCombos(reason, { force = false } = {}) {
+  if (typeof app?.refreshComboInNodes !== "function") return false;
+  if (comboRefresh.running) return false;
+  if (!force && Date.now() - comboRefresh.lastAt < 8000) return false;
+  comboRefresh.running = true;
+  comboRefresh.lastAt = Date.now();
+  try {
+    await app.refreshComboInNodes();
+    return true;
+  } catch (error) {
+    console.warn(`[ComfyUI_FindModels] 刷新节点下拉失败（${reason}）`, error);
+    return false;
+  } finally {
+    comboRefresh.running = false;
+  }
+}
+
+// 扫描用的是服务端最新的文件列表；若前端下拉缺了服务端已装的文件，就重载一次节点定义。
+async function syncCombosWithScan(models) {
+  const stale = staleComboEntries(models);
+  if (!stale.length) return false;
+  return refreshNodeCombos(`scan: ${stale.slice(0, 3).join(", ")}`);
 }
 
 // 后端已确认“文件就在该节点的模型目录里（含嵌套子目录）且可加载”的引用：把控件改指向真实相对路径。
@@ -2096,6 +2155,8 @@ async function scan(quiet = false, { quick = false, fresh = false, timeoutMs = R
     if (requestId !== scanRequestId || signature !== workflowSignature(workflowSnapshot())) return;
     render(result);
     if (quick) scheduleEnrichedScan();
+    // 服务端已经认得、页面下拉还没跟上的模型：让节点定义重载一次，红框随之消失。
+    void syncCombosWithScan(result.models);
   } catch (error) {
     if (requestId !== scanRequestId) return;
     updateToolbarButton(null, "扫描失败");
