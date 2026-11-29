@@ -2425,6 +2425,22 @@ async function autoFillNodeCandidates(packages, knownCandidates) {
   }
 }
 
+// 摘要行那句常驻提示按当前页签换文案；「缺失节点安装」沿用原文案，不做改动。
+const TAB_SUMMARY_HINTS = {
+  models: "当前页面仅显示尚未找的模型",
+  nodes: "当前页面仅显示尚未解决的依赖项",
+  downloads: "当前页面仅显示下载任务",
+  settings: "当前页面仅显示ComfyUI_FindModels设置",
+};
+
+// 只在摘要行还是「✓ + 提示语」时才换文案，避免把下载失败、进度异常这类真实消息冲掉
+function syncSummaryHint(panel, tab) {
+  const summary = panel.querySelector(".fm-summary");
+  const hint = TAB_SUMMARY_HINTS[tab];
+  if (!summary || !hint || !summary.querySelector(".fm-summary-ok")) return;
+  summary.innerHTML = `<span class="fm-summary-ok">✓</span><span>${hint}</span>`;
+}
+
 function setActiveTab(panel, tab) {
   activeTab = tab;
   panel.querySelectorAll("[data-tab]").forEach((button) =>
@@ -2434,6 +2450,7 @@ function setActiveTab(panel, tab) {
     content.classList.toggle("active", content.dataset.tabPanel === tab)
   );
   panel.scrollTop = 0;
+  syncSummaryHint(panel, tab);
   // 工作流清单只在真的打开「缺失节点」页签时才读盘：启动面板不做多余请求
   if (tab === "nodes") {
     wfSyncControls(panel);
@@ -4317,7 +4334,7 @@ function render(result) {
   }
   updateLocalScanState(result, panel);
   panel.querySelector(".fm-summary").innerHTML =
-    `<span class="fm-summary-ok">✓</span><span>当前页面仅显示尚未解决的依赖项</span>`;
+    `<span class="fm-summary-ok">✓</span><span>${TAB_SUMMARY_HINTS[activeTab] || TAB_SUMMARY_HINTS.models}</span>`;
   const nodeHtml = missingNodePackages.map((nodePackage) => {
     const nodeType = nodePackage.node_types?.[0] || "";
     const nodeIds = nodePackage.node_ids || [];

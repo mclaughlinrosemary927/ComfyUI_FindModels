@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.45.0`
+> 当前项目版本：`1.46.0`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -194,6 +194,19 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **页签提示文案与工作区整理（1.46.0）**：
+  - 四页签摘要栏的提示语由 `TAB_SUMMARY_HINTS` 统一提供（`web/find_models.js`），`setActiveTab()` 调
+    `syncSummaryHint(panel, tab)`，`applyMatch()` 不再写死同一句话。**只在摘要栏处于 `.fm-summary-ok` 时改写**：
+    扫描失败时那里是红色错误消息，切页签不能把它盖掉（`scratch/check_tab_summary_hints.py` 覆盖此用例）。
+  - 整理范围是「能否复用于回归验证」。`scratch/` 由 187 文件 / 38 MB 降到 20 文件 / 444 KB，逐项删除原因见
+    `scratch/CLEANUP-2026-11-29.md`；插件仓本体无 `.bak` / `.orig` / `.tmp` / `.log`，只有 `__pycache__/` 属运行期产物。
+  - **保留项不要删**：`scratch/check_*.py`（11 个回归脚本）、`audit_model_gaps.py`、`e2e_scan_named.py`、
+    `e2e_folder_entries.py`、`replay_music3_vae.py`、`make_quark_lnk.py`、`cleanup_dedupe_quark.py`、
+    `dump_object_info.py`，以及 `scratch/frontend-missingmodel/`（内置前端 1.59.15 的 TS 抽取，识别逻辑的对齐基线）。
+  - `object_info.json`（约 14 MB）是可再生缓存，不再长期保留：缺失时 `scratch/dump_object_info.py` 从运行实例拉取，
+    `e2e_scan_named.load_object_info(base)` / `replay_music3_vae.py` / `audit_model_gaps.py` 都会自动补。
+  - 历史版本记录里提到的 `shot_quark_libs.py`、`preview_quark_libs.js`、`e2e_install_core.py` 等一次性脚本
+    已随本次整理移除，条目内容保持当时的验收事实不改写。
 - **仓库整理与冗余清理（1.45.0）**：
   - `quark_client_fetch.py` 的 `_client_windows()` / `_post_to_windows()` 曾各存两份且逐字相同（前一份永远被后一份覆盖），
     已删除前一份 40 行；两份实现无差异，窗口枚举失败时的 `log()` 文案与返回值均未变。
