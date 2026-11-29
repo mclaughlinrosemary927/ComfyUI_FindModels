@@ -10,7 +10,7 @@
 不用手改配置文件，也不用在多个标签页之间反复核对文件名。</p>
 
 <p>
-  <img alt="version" src="https://img.shields.io/badge/version-1.26.10-1f8fd6?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-1.45.0-1f8fd6?style=flat-square">
   <img alt="ComfyUI custom node" src="https://img.shields.io/badge/ComfyUI-custom--node-5ad2ff?style=flat-square">
   <img alt="Python" src="https://img.shields.io/badge/python-%E2%89%A53.10-3b82f6?style=flat-square">
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-16a34a?style=flat-square">
@@ -30,7 +30,12 @@
 - 扫描运行时控件值、自定义节点内部的嵌套控件值，以及动态加载器使用的序列化控件值。
 - 与 ComfyUI 的工作流总览保持一致：读取内嵌模型元数据，并把失效的官方模型选择器值视为缺失。
 - 依据模型文件选项列表识别模型选择器，包括类型不是 `combo` 的自定义多 LoRA 控件。
-- 忽略被绕过/禁用的节点，优先处理运行中的 combo 与 asset 控件，保留官方模型 URL，并合并所有引用同一模型的节点。
+- 以节点自身的下拉选项为第一判据（与 ComfyUI 校验组合框的字面比对同义）：选项里没有的写法一律判「待改指向」，并直接给出选项里的正确写法，不会因为「磁盘上有同名文件」就误报已就绪。
+- 已连线（由其它节点提供）的控件值不参与判定；子图内部的节点会被递归采集。
+- 被绕过 / 静音的节点不进入缺失列表，但会单独提示「另有 N 项在已旁路 / 静音的节点上」，不会一声不响地漏掉。
+- 自定义节点自建的模型目录（如 `seedvr2`、`custom_nodes/…`）参与兜底查找，文件在那里时给出「指向该目录文件」而不是报缺失。
+- 文件是页面加载之后才下载好时（画布控件标红、内置总览仍报缺失），插件会把后端已确认存在的文件补进控件下拉选项，红框当场消失。
+- 缺失卡片优先展示工作流内嵌元数据里的官方下载地址与校验值（`properties.models`，只有文件名也照收）。
 - 识别 checkpoint、LoRA、VAE、ControlNet、文本编码器、扩散模型、embedding 与放大模型。
 - 使用 ComfyUI 已配置的模型路径，包括 `extra_model_paths.yaml` 中声明的路径。
 - 区分「已安装 / 可适配 / 缺失」三种状态，只对高置信度的本地替换做一键应用。
@@ -45,8 +50,14 @@
 - 支持暂停、以 HTTP Range 续传、重试与取消；关闭面板或刷新页面后下载继续运行，并在重开后恢复进度。
 - 绝不覆盖已存在的模型文件；未知模型分类会被拒绝，避免文件落到错误目录。
 - 把选中的 Civitai、Hugging Face 或夸克分享候选下载到匹配的模型目录。
-- 可在用户指定的外部模型库中按「完全同名」查找缺失文件，经确认后用系统原生的文件夹选择器挑选库目录，
-  并移动到已登记的模型目录。
+- 外部模型库与本地扫描目录在设置页上下两行显示：第一行「外部模型库」可添加任意多个本机目录（系统原生
+  文件夹选择器逐个添加、随时移除），第二行「本地扫描目录」只在点「重新扫描」时遍历磁盘并就地显示命中数量；
+  两者都逐个递归遍历全部子文件夹（含嵌套目录），只按「完全同名」匹配缺失文件，路径文字与正文同字号（13px）。
+- 外部模型库命中同名文件时，该行右侧提供三个动作：**剪切到模型目录**（文件搬进官方目录，原位置不再保留）、
+  **复制到模型目录**（复制一份过去，原文件保留，适合还想让外部库保持完整的情况）、
+  **定位到当前模型**（在资源管理器中打开所在目录并选中该文件，只读不动文件）。三者都只允许操作已配置的
+  外部目录内的文件，目标目录已存在同名文件时一律拒绝，不会覆盖；动作成功后自动把节点控件指向新路径，
+  并重扫当前工作流。
 
 ### 夸克网盘集成
 
@@ -57,15 +68,100 @@
   主密钥由 Windows DPAPI 保护。接口从不返回 Cookie 原文，任务列表也按访问者隔离。
 - 提供带引导的 Cookie 面板：一键打开 `pan.quark.cn`，同时本页滚动到并高亮「要复制的片段」，
   提供 DevTools 搜索词的一键复制、粘贴内容解析，并在服务端校验后以红/绿状态给出结论。
-- 模型库链接可在面板内添加、删除、恢复默认，无需手改配置文件。
+- 模型库链接默认是空的（插件不预置任何分享链接），全部由用户手动添加、随时删除或清空；
+  配置只写在本机 `quark_libraries.json`（已在 `.gitignore` 中），不会提交或上传到 GitHub。
+  数量最多 12 个，每个库走完全相同的匹配与下载流程，不区分「自定义」或特殊分支。
+- 每次 ComfyUI 启动后自动检测所有已添加模型库的分享链接是否仍可访问，结论（可访问数量、
+  失败库名、检测时间）直接显示在「模型库链接」下方，也可随时点「检测全部链接」重新核对。
+- 每个模型库一行：序号 + 名称 + 「链接正常 / 链接失败 / 已配置」状态文案，**状态后面紧跟**
+  「打开 ↗」「删除」两个等宽按钮，链接单独一行；面板拖窄时按钮整组折行，不拆散、不重叠。
 
 ### 缺失节点
 
 - 检测 ComfyUI 运行节点注册表中缺失的节点类型，并与工作流的包元数据、ComfyUI-Manager 官方节点映射比对。
-- 每张缺失节点卡片都可点击，提供重试与 GitHub 搜索操作。
+- 扫描后自动按节点名在 GitHub 搜索对应仓库（去掉 `Settings`、`Loader` 等通用词后检索，结果缓存 10 分钟），
+  已知包名会先核对仓库是否真实存在；拼错或改名的包会标出「GitHub 上不存在（404）」并给出相近仓库。
+- 每个仓库显示官方名称（`owner/repo`）、星数与描述，右侧复制图标一键复制当前镜像地址。
+  镜像**只在页签顶部配置一次**，卡片内不再有节点级镜像选择：来源标签直接显示继承来的镜像名
+  （`GitHub 官方`、`极狐`、`ghfast`…），切换顶部下拉时所有已渲染卡片同步更新复制地址与 `打开仓库` 链接。
+- 页签最上方是镜像切换入口（工具栏），整条工具条提供统一开关：
+  - **镜像**：顶部下拉切换默认镜像（会记住，下次打开仍是这个），右侧徽标就是切换结果
+    （`镜像已切换：GitHub 官方`），不再额外写一行摘要。之后所有卡片与克隆插件都走该地址；
+    极狐路径带随机短码，只能跳搜索页（徽标转黄提示），克隆仍走官方。切换只改这一个徽标，
+    宽度固定，工具条高度与下方列表位置不变。
+    支持的地址：GitHub 官方（推荐）、极狐、gh-proxy、gh.qninq、ghfast、gh.llkk.cc。
+  - **救援模式**：只克隆代码，不安装依赖、不运行 `install.py`，新插件以 `<目录>.disabled` 落盘，
+    用于「插件装完 ComfyUI 起不来」时先放进去再排查；不会被当作已解决，也不触发自动重启。
+  - **屏蔽已安装插件**：已存在于 `custom_nodes`（含 `.disabled`）的包不再占用缺失列表，
+    只提示「重启 ComfyUI 后才会加载」。
+  - **刷新插件列表**：重新读取 `custom_nodes` 并丢弃 GitHub 候选缓存，按钮与提示条给出刷新结果。
 - 排除仅由前端 LiteGraph 扩展注册的节点类型，避免误报。
 - 可从已验证的映射或显式输入的 GitHub 仓库地址安装缺失插件。只安装用户选中的仓库，
   安装前会检查重复仓库、执行依赖试运行、拦截核心运行库变更，并运行 `pip check`。
+  通过搜索得到的仓库只用于核对来源，不会自动安装。
+- 落盘目录名统一由仓库地址推导：**去掉 `.git` 后缀**、清洗 `\ / : * ? " < > |`、拒绝
+  `models` / `custom_nodes` 等 ComfyUI 自身目录名；老版本留下的 `X.git` 目录会在再次安装时
+  就地改名成 `X` 并复用，不用手动删。
+- 安装是后台任务：卡片按钮和「下载任务」页签实时显示进度条与百分比
+  （克隆阶段用 git 自报的 `Receiving objects` 百分比，依赖阶段按 `pip --dry-run` 预检出的包数折算），
+  阶段固定为「解析仓库 → 克隆仓库 → 依赖安装 → 校验插件结构」。结束时固定输出一句话：
+  `<插件名> 安装完成 · 耗时 12.4s · 依赖 3 个`，失败则是
+  `<插件名> 安装失败 · 阶段：依赖安装 · 原因`（依赖或 `install.py` 失败即整体失败，
+  不会渲染成成功；仓库里没有 `__init__.py`/`.py` 时在「校验插件结构」阶段直接报错）。
+  安装结束时把插件**热加载进当前进程**：
+  后端调用 ComfyUI 自己的 `nodes.load_custom_node` 注册节点类，前端增量注册节点定义并把画布上
+  标红的占位节点就地重建，因此新节点在**当前页面窗口里直接可用**，既不断 WebSocket，也不需要
+  重启 ComfyUI、不会丢未保存的工作流。只有前端版本过低或插件不是标准节点包时才会提示手动重启。
+- 「缺失节点」页里有一整条**绿色安装进度条**（没有任务时整块隐藏）：插件名与当前步骤排在安装选项卡片内
+  「安装完成后自动加载…」说明与自定义仓库输入框之间，进度轨道则落在卡片下方与卡片等宽，**百分比贴在轨道右端**，
+  实时填充宽度与百分比都来自后端任务上报，不是前端假动画；完成时变满并显示
+  后端那句「<插件名> 安装完成 · 耗时 … · 依赖 … 个」，失败时整条转红并给出失败阶段与原因，
+  完成态停留 10 秒后自动收起。
+- 粘贴或输入的仓库地址会**贴在自定义输入框内部左侧**回显（输入框提交后会被清空，这层回显不会），
+  聚焦输入框或开始输入时自动让位，地址过长时在框内折行；安装任务真正完成时弹出绿色提醒
+  「**节点安装完成。**」并附插件名，20 秒后自动收起，也可以点右侧 `×` 关掉。
+  失败、被中断、救援模式安装都不会弹这条提醒。
+- **重复节点提示**：读取 `custom_nodes` 时按「目录名归一后相同（`X` / `X.git` / `X-main` / `X - 副本` / `X (1)`）」
+  与「`git` origin 指向同一仓库」两条判据聚类，一旦发现同一插件落成多个目录，立即弹出醒目提示
+  （警示图标 + 逐组列出重复目录名与原因 + 处理建议，`知道了` / `复制清单`），关掉后在页签顶部
+  留一条常驻横幅「查看重复节点」，随时可以再打开；同一批目录只弹一次，目录有变化才会再提醒。
+- **安装前判重**：点安装时先请求 `/findnodes/install/precheck`，`custom_nodes` 里已有同一插件
+  （同仓库 / 同目录名 / `.disabled` 旧副本）就弹出「确认安装」，写明「以下插件已安装，是否覆盖安装？」、
+  逐个列出已安装目录名并说明覆盖会发生什么，按钮是 `覆盖安装` / `取消安装`（默认焦点在取消，`Esc`、
+  点遮罩、右上角 `×` 都算取消）。点「取消安装」**不会创建任何安装任务、不会新建或改名目录**，
+  只在工具条上留一句「已取消安装：… 未创建重复目录」。后端同样有这道闸：安装接口不带
+  `overwrite: true` 时，`install_plugin` 在克隆前就抛「重复安装已阻止」，不会静默 `git pull`
+  或再克隆一份——重复节点不再由安装器制造。确认覆盖时同仓库走原地 `git pull --ff-only`（不会
+  出现第二份目录），同名但换了源则把旧目录改名成 `X.replaced-<时间>.disabled` 备份（ComfyUI 不加载）
+  再放入新代码，结果文案会写明备份目录名与「另有 N 个重复目录未处理」。
+
+### 缺失节点安装页：两个板块
+
+- 页签与页内结构统一为「缺失节点安装」，里面按顺序分两块，标题行都带序号，层级一目了然：
+  **1 缺失节点安装**（看当前画布：缺哪个节点包、装它）/ **2 工作流识别安装**（看磁盘上的工作流文件）。
+- 第 1 板块的标题行右侧是缺失项计数与「↓ 安装缺失节点」按钮；镜像、救援模式、屏蔽已安装插件、
+  刷新插件列表这条工具条排在其下，同属第 1 板块。
+
+### 工作流识别安装
+
+- 位于「缺失节点安装」页的**第 2 板块**，用来处理「当前画布没打开、但手上有别人发来的工作流」这种情况：
+  它只读磁盘上的工作流文件，不读也不动当前画布。
+- 三栏并排（面板窄于 520px 时自动转竖排）：
+  - **可用工作流列表**：列出 `user/default/workflows` 与 `user/workflows` 里的 `.json`（按修改时间倒序，最多 400 个，
+    超过 32MB 的不列），带搜索框与「打开其他工作流」（系统文件对话框，可读任意位置的文件）。
+  - **可用插件列表**：列出 `custom_nodes` 里已装的插件（含 `.disabled`），带搜索框。先点右侧某个缺失项、
+    再点一个插件，即可把这一项标记为「该插件已在本机提供」，不会重复安装。
+  - **缺失插件安装列表**：表头「勾选安装 / 插件名 / 状态」，自带「刷新插件列表」与「救援模式」开关。
+- 识别同时支持 UI 格式（`{"nodes": [...]}`）与 API 格式（`{"1": {"class_type": ...}}`）的工作流；子图实例
+  （`definitions.subgraphs`）与组节点（`extra.groupNodes`）属于工作流自带类型，不会被算成缺失插件。
+- 每一行的状态是：`已安装` / `待安装` / `来源未知` / `备选来源` / `已在本机` / `检查中` / `安装中 N%` /
+  `安装完成` / `失败` / `已存在`。自动勾选只发生在**有依据来源**的项上（包元数据或官方节点映射）；
+  只靠 GitHub 搜索猜出来的项保持「来源未知」，行内给一个虚线按钮「备选：<仓库名>」，点一下才采用，
+  状态转「备选来源」并勾上。
+- 底栏沿用页签顶部工具条的「自动安装插件依赖 requirements.txt」与镜像下拉，两处双向同步；
+  右侧「一键安装缺失插件（N）」按钮显示当前勾选数量。批量安装仍走同一套后台任务、进度与热加载，
+  装之前同样先判重，已存在的标「已存在」不重复安装，整批结束统一加载新节点。
+- 工作流列表、插件列表、缺失列表在还能往下滚时底部有一层渐隐，不会把半行文字硬切在提示语上。
 
 ### 面板
 
@@ -111,7 +207,7 @@ AES-256-GCM 方案保存夸克 Cookie；未安装时自动降级为 HMAC-SHA256-
 3. 查看本地替换建议。
 4. 点 `一键加载模型` 把高置信度的本地匹配写入节点，或单独应用某条建议。
 5. 对缺失模型点 `查找下载来源`，从 Civitai、Hugging Face 或夸克候选中选择，文件会存到匹配的模型目录。
-6. 对缺失节点，先确认映射到的仓库再安装，也可以填入自定义 GitHub 仓库地址，安装后重启 ComfyUI。
+6. 对缺失节点，先确认映射到的仓库再安装，也可以填入自定义 GitHub 仓库地址；安装完成后节点自动加载到当前会话，无需重启。
 
 下载结果只是候选。下载前请确认模型页面、许可、底模与文件名是否一致。部分 Civitai 文件需要登录，
 其直链可能跳转到登录页。插件只展示文件名与工作流中缺失文件完全一致的来源；命中的夸克文件以
@@ -123,7 +219,8 @@ AES-256-GCM 方案保存夸克 Cookie；未安装时自动降级为 HMAC-SHA256-
 
 1. **登录 Cookie**：点入口按钮，在打开的页面登录，按向导复制 Cookie，粘贴后保存并校验。
    只有服务端确认登录有效时状态卡才会变绿。Cookie 在落盘前即加密，按访问者隔离，接口不返回原文。
-2. **模型库链接**：查看、添加、删除或恢复默认的夸克分享链接，并可随时重新检测可达性。
+2. **模型库链接**：查看、添加、删除或清空的夸克分享链接，默认列表为空；
+   每次启动自动检测一遍可达性并显示结论，也可随时点「检测全部链接」重新核对。
    列表变动会使索引失效，下次查询时重建（约 40 秒）。
 
 下载有两种方式：Civitai / Hugging Face 走 HTTP 直链；夸克分享会先转存到自己的网盘，
@@ -141,7 +238,9 @@ AES-256-GCM 方案保存夸克 Cookie；未安装时自动降级为 HMAC-SHA256-
 ## 隐私
 
 只有在显式请求下载来源时，工作流中的模型文件名才会发送给 Civitai、Hugging Face 与配置的公开夸克分享；
-日常扫描全程在本地完成。查找插件候选时会把缺失节点名称发送给 ComfyUI-Manager 的官方节点映射。
+日常扫描全程在本地完成。查找插件候选时会把缺失节点名称发送给 ComfyUI-Manager 的官方节点映射，
+以及 GitHub 的公开搜索接口（用于按节点名定位仓库，未认证接口限速 10 次/分钟，结果缓存 10 分钟）；
+工作流里声明的包名会通过 GitHub 公开 API 核实是否存在。镜像链接只在你点击复制时生成，不会被自动访问。
 可选的夸克 Cookie 仅以加密形式保存在本机、且位于版本控制忽略的路径下，不写日志，也不由接口返回。
 
 ## 开发
@@ -212,9 +311,10 @@ MIT
   placing files in an incorrect folder.
 - Downloads selected Civitai, Hugging Face, or public Quark-share candidates into the
   matching configured ComfyUI model folder.
-- Can search a user-configured external model library for exact missing filenames and,
-  after explicit confirmation, move them into the matching registered model folder, using
-  the native Windows folder selector to pick the library.
+- Any number of local folders can be registered as external model libraries (added one by
+  one with the native folder selector, removable at any time); each is scanned recursively,
+  including nested subfolders, for exact missing filenames, and matches can be moved into the
+  matching registered model folder after explicit confirmation.
 
 ### Quark Netdisk integration
 
@@ -230,18 +330,30 @@ MIT
   the exact snippet to copy, offers a one-click copy of the DevTools search term, parses
   pasted cookies, and reports red/green validity after the server verifies them.
 - Lets you add, delete, and reset the list of Quark model libraries from the panel instead
-  of editing configuration files.
+  of editing configuration files; any number of libraries (up to 12) is supported, and newly
+  added libraries follow exactly the same matching and download path as the built-in ones —
+  no "custom" tag and no separate branch.
 
 ### Missing nodes
 
 - Detects node types missing from ComfyUI's live node registry and matches them against
   workflow package metadata plus ComfyUI-Manager's official node map.
-- Makes every missing-node card clickable and provides retry plus GitHub search actions.
+- After each scan it searches GitHub by node name (generic words such as `Settings` or `Loader`
+  are stripped first, results cached for 10 minutes) and verifies that the package named by the
+  workflow actually exists; misspelled or renamed packages are marked `404` with similar repos offered.
+- Every repository shows its canonical `owner/repo` name, stars and description, with a copy icon
+  for the official GitHub URL and a row of one-click copy mirrors: GitHub (recommended), GitCode
+  (极狐), gh-proxy, gh.qninq, ghfast, gh.llkk.cc.
 - Excludes node types already registered by frontend-only LiteGraph extensions.
 - Can install missing-node plugins from verified mappings or an explicitly entered GitHub
   repository URL. Only user-selected repositories are installed; duplicate repositories,
   a dependency dry run, core runtime dependency changes, and `pip check` are all enforced
-  before installation.
+  before installation. Repositories found by search are for verification only and are never auto-installed.
+- Installation runs as a background job: the card button and the Downloads tab show a live
+  progress bar with a percentage (git's own `Receiving objects` figure while cloning, the
+  package count from `pip --dry-run` while installing dependencies). On completion it shows
+  `已完成` and refreshes the missing list automatically; when the queue is idle it restarts
+  ComfyUI on request so the new nodes load — no manual page refresh needed.
 
 ### Panel
 
@@ -334,9 +446,12 @@ restarted, which the panel explains instead of force-killing processes.
 
 Workflow model filenames are sent to Civitai, Hugging Face, and the configured public Quark
 shares only when you explicitly request download sources. Regular scans stay local. Missing
-node names are sent to ComfyUI-Manager's official node map when looking for verified plugin
-candidates. The optional Quark Cookie is stored encrypted on the local machine, in a path
-excluded from version control; it is never logged and never returned by the API.
+node names are sent to ComfyUI-Manager's official node map and to GitHub's public search API
+when looking for plugin candidates (unauthenticated, 10 requests/minute, results cached for
+10 minutes); package names declared by the workflow are verified through the public GitHub API.
+Mirror URLs are generated only when you copy them and are never fetched automatically. The
+optional Quark Cookie is stored encrypted on the local machine, in a path excluded from version
+control; it is never logged and never returned by the API.
 
 ## Development
 
@@ -403,8 +518,9 @@ MIT
   再読み込みしてもダウンロードは継続し、再度開いたときに進捗を復元します。
 - 既存のモデルファイルを上書きしません。未知のモデル分類は拒否し、誤ったフォルダへの保存を防ぎます。
 - 選択した Civitai・Hugging Face・Quark 共有の候補を、対応するモデルフォルダへ保存します。
-- ユーザー指定の外部モデルライブラリを「完全同名」で検索し、確認後に OS 標準のフォルダ選択で
-  ライブラリを指定して、登録済みのモデルフォルダへ移動できます。
+- 外部モデルライブラリは任意の数のローカルフォルダを登録できます（OS 標準のフォルダ選択で
+  1 つずつ追加、いつでも削除可能）。スキャン時は各フォルダを再帰的に（入れ子のサブフォルダも含めて）
+  走査し、「完全同名」のファイルを探して、確認後に登録済みのモデルフォルダへ移動できます。
 
 ### Quark ネットディスク連携
 
@@ -419,6 +535,8 @@ MIT
   強調表示し、DevTools の検索語をワンクリックでコピーできます。貼り付けた内容を解析し、
   サーバー検証後に赤／緑で有効性を示します。
 - モデルライブラリのリンクは設定ファイルを直接編集せず、パネルから追加・削除・初期化できます。
+  数に制限はなく（最大 12 個）、後から追加したライブラリも組み込みのライブラリ 1・2 と
+  まったく同じ照合・ダウンロード処理を通ります（「カスタム」表示や別分岐はありません）。
 
 ### 欠落ノード
 
@@ -581,8 +699,9 @@ MIT
   다운로드는 계속되며, 다시 열면 진행 상황이 복원됩니다.
 - 기존 모델 파일을 덮어쓰지 않으며, 알 수 없는 모델 분류는 거부해 파일이 잘못된 폴더에 저장되는 것을 막습니다.
 - 선택한 Civitai·Hugging Face·Quark 공유 후보를 해당 모델 폴더로 내려받습니다.
-- 사용자가 지정한 외부 모델 라이브러리에서 "파일명 완전 일치"로 검색하고, 확인 후 운영체제 기본 폴더
-  선택기로 라이브러리를 지정해 등록된 모델 폴더로 이동할 수 있습니다.
+- 외부 모델 라이브러리는 로컬 폴더를 원하는 만큼 등록할 수 있으며(운영체제 기본 폴더 선택기로 하나씩
+  추가, 언제든지 제거), 스캔 시 각 폴더를 하위 폴더까지 재귀적으로 순회해 "파일명 완전 일치"를 찾고,
+  확인 후 등록된 모델 폴더로 이동할 수 있습니다.
 
 ### Quark 넷디스크 연동
 
@@ -597,6 +716,8 @@ MIT
   DevTools 검색어를 한 번에 복사할 수 있습니다. 붙여넣은 내용을 분석하고 서버 검증 후 빨강/초록으로
   유효성을 표시합니다.
 - 모델 라이브러리 링크는 설정 파일을 직접 편집하지 않고 패널에서 추가·삭제·초기화할 수 있습니다.
+  개수 제한은 없으며(최대 12개), 나중에 추가한 라이브러리도 기본 라이브러리 1·2와 완전히 동일한
+  매칭·다운로드 경로를 사용합니다("사용자 정의" 표시나 별도 분기는 없습니다).
 
 ### 누락 노드
 

@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.26.10`
+> 当前项目版本：`1.45.0`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -102,13 +102,21 @@ flowchart LR
 | `sams` | 对应插件注册的 `models/sams` |
 | `ultralytics_bbox` | 对应插件注册的检测模型目录 |
 
-### 4.4 外部模型库
+### 4.4 外部模型库（多目录）
 
-- 扫描当前工作流时，优先按所需文件名和官方分类目录进行精确搜索。
-- 分类目录搜索不到时才递归搜索整个外部库。
-- 精确结果立即返回；完整索引在后台刷新。
+- 目录列表存放在 `external_model_folder.json`，格式 `{"version": 2, "paths": [...]}`；
+  旧版 `{"path": "..."}` 读取时自动兼容，下次保存才写成新格式。
+- `_load_external_folders()` / `_save_external_folders()` 是唯一读写入口，统一做去重、存在性校验
+  （上限 32 个）；`_load_external_folder()` 只作为“取第一个目录”的兼容入口保留。
+- 接口：`GET /findmodels/external-folders`、`POST /findmodels/external-folders`（整体覆盖写入）、
+  `POST /findmodels/folder/select`（只弹系统选目录对话框并返回路径，由前端决定加到哪个列表；
+  旧的 `POST /findmodels/external-folder/select` 仍保留，语义变成“选一个并追加”）。
+- 扫描当前工作流时，对每个目录都先按所需文件名 + 官方分类子目录精确搜索，找不到再递归整个目录；
+  因此多目录与嵌套子文件夹（任意层级）都在同一轮里覆盖。
+- 精确结果立即返回；完整索引在后台刷新，缓存键是目录列表的元组（目录变了立即失效）。
 - 支持多层目录和 `.safetensors`、`.gguf`、`.onnx`、`.pth`、`.pt`、`.bin` 等格式。
-- 迁移前必须确认分类；迁移后清理 ComfyUI 文件名缓存并立即刷新 UI。
+- 迁移（`_move_external_model`）允许源文件来自列表里任意一个目录；迁移前必须确认分类，
+  迁移后清理 ComfyUI 文件名缓存并立即刷新 UI。
 
 已验证案例：
 
@@ -125,9 +133,224 @@ flowchart LR
   2. ComfyUI-Manager 官方节点映射。
   3. 用户明确输入的 HTTPS GitHub 仓库。
 - 普通 GitHub 搜索结果不能自动安装。
+- 工作流 `aux_id` 用 GitHub 公开 API 核实是否真实存在；返回 404 时只标注「GitHub 上不存在」，不作为安装来源，
+  转而展示按节点名搜索到的相近仓库供用户核对。
+- 缺失节点仓库统一提供 `owner/repo` 官方名 + 复制图标，并附带镜像复制：GitHub 官方（推荐）、极狐（GitCode 搜索）、
+  gh-proxy、gh.qninq、ghfast、gh.llkk.cc。镜像地址只是字符串拼接，不在页面加载时发起请求。
+- 节点名检索先去掉 `Settings`/`Loader`/`Image` 等通用词（`DLSS5Settings` → `DLSS5`），结果按 10 分钟缓存，
+  避免打满 GitHub 未认证搜索额度（10 次/分钟）。
 - 安装时优先使用当前启动器配置的 Python、Git 和代理。
 - 安装依赖前执行 dry-run，阻止带版本约束地修改 `torch`、`xformers`、`triton`、`onnxruntime` 等核心依赖。
 - 安装后执行 `pip check`；出现新增依赖冲突时安装失败，不启用临时插件目录。
+- **目录名（1.36.0 / 改造方案 M1）**：落盘目录一律由 `resolve_target_dir()` 产出——`repo_dir_name()` 取 URL
+  末段后**去掉 `.git`**（大小写不敏感）、把 `\ / : * ? " < > |` 换成 `-`、去掉首尾点号；`models` / `web` /
+  `custom_nodes` / `comfyui` / `user` / `input` / `output` / `temp` / `notebooks` 等保留名直接拒绝；
+  最后用 `realpath` 收敛并校验不越界。历史遗留的 `custom_nodes/X.git` 由 `fix_legacy_git_dir()` 就地改名成
+  `X` 复用（目标已存在则不覆盖），`installed_plugins()` 也按去掉 `.git` 的名字显示。
+  **不要再从 URL 末段直接拼目录名**——这正是老启动器装出 `X.git` 目录、ComfyUI 永远加载不了的根因。
+- **阶段与失败归因（1.36.0 / M2）**：阶段固定为 `resolve → clone → deps → init`，
+  `install_plugin(..., stage_hook=)` 把阶段同步写进安装任务（`job.stage` / `job.stage_label`）；
+  命令失败统一转成 `InstallError(message, stage, log_tail)`，`log_tail` 保留最后 30 行原始输出。
+  `install.py` 超时 300 秒且计入 deps 阶段；仓库里既没有 `__init__.py` 也没有任何 `.py` 时在 init 阶段失败，
+  不会再出现“装成功但加载不了”。
+- **结果文案（1.36.0 / M4）**：任务结束只输出两种句子，前端直接显示 `job.message`、不再自己拼：
+  `<名> 安装完成 · 耗时 12.4s · 依赖 3 个`（可追加 `已执行 install.py`、`目录已从 X.git 改名`）/
+  `<名> 安装失败 · 阶段：依赖安装 · 失败原因第一行`。依赖或 `install.py` 失败即整体失败，禁止渲染成成功。
+- **地址回显与完成提醒（1.39.0，1.40.0 改成框内叠层）**：自定义仓库输入框提交成功后会 `input.value = ""`，所以地址不能只靠输入框
+  显示。`[data-install-source]` 那一行由 `renderInstallSource(panel, liveValue)` 统一刷新：`liveValue` 有值显示
+  输入框内容，为空则回落 `lastInstallUrl`（模块级变量，提交与 `startPluginInstall` 都会写）。绑定点只有
+  `oninput` 和 `onpaste`（paste 用 `requestAnimationFrame` 再读一次 value），**不要**改成 `setInterval` 轮询。
+  **1.40.0 起这层回显挂在 `.fm-install-field` 内部、绝对定位盖在输入框左侧**（`inset:1px` + `pointer-events:none`，
+  聚焦/输入时由 `.fm-install-field:focus-within` 让位），所以它不再是独立一行：位置上必须留在输入框矩形内，
+  不要再挪回 `.fm-install-row` 之后。提交成功后 `input.blur()`，否则回车提交时输入框仍有焦点、回显被
+  `:focus-within` 挡掉看不见。窄栏靠 `.fm-node-install-options` 上的 `container-type:inline-size` +
+  `@container (max-width:380px)` 收成单列并隐藏「安装地址」标签。
+  `[data-install-done]`（`✓ 节点安装完成。` + 插件名 + `×`）只允许从 `finishPluginInstall` 里调用
+  `showInstallDone()` 触发——那里已经是 `job.status === "completed"` 的分支，且 `rescued` 被排除；
+  严禁放进 `refreshInstallJobs` 的通用分支，否则失败任务也会弹「安装完成」。同一 `jobId` 用 `dataset.jobId`
+  去重；`startPluginInstall` 开头会 `hideInstallDone()` 收掉上一轮的提醒。停留 20 秒（`INSTALL_DONE_HOLD_MS`）。
+  验收：`scratch/check_paste_echo_and_done.py`（粘贴回显 + 提交后 `sourceVisible/sourceInsideInput` + 失败不误报）。
+- **安装前判重（1.41.0）**：重复节点不能再由安装器制造。装之前先问、没确认就不动磁盘。
+  - 后端 `node_installer.install_conflicts()`（只读）：按「`_github_repo_from_remote()` 与目标仓库同名（大小写不敏感）」
+    与「`duplicate_name_key()` 与目标目录名相同」两路扫 `installed_plugins()`，返回
+    `blocking / conflicts[{directory,path,repo,disabled,kind,replaces_dir}] / dir_name`。
+  - `install_plugin(..., overwrite=False)` 在 `_existing_repo` 之前就判重：`blocking` 且没 `overwrite` 时
+    直接抛 `InstallError`（`重复安装已阻止：… 确认覆盖请点「覆盖安装」`），**连 `git pull` 都不做**；
+    这是接口级闸门，绕过界面的调用也拦得住。
+  - 确认覆盖后：同仓库 → 原地 `git pull --ff-only`（绝不出现第二份目录）；同名但换了源 →
+    `_backup_duplicate_dir()` 把旧目录改名成 `X.replaced-<时间戳>.disabled`（ComfyUI 只跳过 `.disabled`
+    结尾的目录，所以备份不会被加载）再放入新克隆；救援模式的 `X.disabled` 同样先备份，
+    否则 `temp_path.replace(final_target)` 会因目标已存在而失败。结果新增 `replaced_from / duplicate_left`，
+    `_install_success_text()` 会追加「旧目录已备份为 …」「另有 N 个重复目录未处理」。
+  - 路由：新增只读 `POST /findnodes/install/precheck`（解析候选后调 `install_conflicts`；预检自己失败时返回
+    `blocking:false`，不能让预检坏掉就装不了插件）；`POST /findnodes/install` 接受 `overwrite` 并透传给 `install_plugin`。
+  - 前端：`startPluginInstall()` 先 `precheckInstall()`，`blocking` 时弹 `#fm-install-confirm`——
+    复用重复节点弹窗的样式类（`.fm-duplicate-mask/card/mark/actions`），文案「确认安装 / 以下插件已安装，是否覆盖安装？ /
+    已安装的插件：<目录名> / 注意事项」，按钮 `覆盖安装`（ghost）+ `取消安装`（primary，**默认焦点**）。
+    `Esc`、点遮罩、右上角 `×` 全部走 `settleInstallConfirm(false)`；取消时不建任务、不写目录，
+    工具条留 `nodeToolbarNote(..., "note")` 提示「已取消安装：… 未创建重复目录」——
+    **摘要栏 `.fm-summary` 会被扫描后的 `render()` 整体重绘，结论不能只写在那里**；按钮与输入框地址原样保留。
+    批量安装靠 `installCancelledByUser` 把「取消」和「启动失败」区分开。`startPluginInstall` 开头会清空工具条提示。
+  - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
+    同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
+    弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **仓库整理与冗余清理（1.45.0）**：
+  - `quark_client_fetch.py` 的 `_client_windows()` / `_post_to_windows()` 曾各存两份且逐字相同（前一份永远被后一份覆盖），
+    已删除前一份 40 行；两份实现无差异，窗口枚举失败时的 `log()` 文案与返回值均未变。
+  - 无用导入已清：`quark_client_fetch.py` 的 `import re`、模块级 `import aiohttp`（`_cdp_eval_async()` 内仍局部导入，
+    删掉模块级导入后 aiohttp 缺失不再连带模块整体导入失败）；测试里的 `_quark_candidates`（第 332 行用 mock 字符串）、
+    `import time`。
+  - `__pycache__/` 属运行期产物（`.gitignore` 已排除，ComfyUI 热重载会即时重建），清理后不作为交付内容。
+  - 判定为「不是垃圾」的保留项与理由见 `PROJECT_CONTEXT.md` 1.45.0 条目；复核脚本 `scratch/check_repo_refs.py`。
+- **缺失模型识别改按 ComfyUI 组合框语义（1.44.0）**：
+  - 判据顺序只看 `model_finder.match_reference()`，**第一条永远是控件选项**：前端把 `widget.options.values.includes(value)`
+    算成 `option_exact` 随载荷上送，`True` 即 `installed`（ComfyUI 的 `missingModelScan` 就是这么判的）。
+    **不要**再退回「`normalize_path` 后比文件名」当主判据：Windows 上 `get_filename_list` 返回反斜杠，把 `\` 和 `/`
+    抹平会把 `krea2\…`（目录名小写）这类真的加载不出来的写法判成已就绪，用户看到的是「识别不到／识别错了」。
+  - `option_exact=False` 时 `strict_literal=True`，同相对路径但要 `name == literal` 才算 installed，否则
+    `adaptable` + `reason="path_spelling"`，建议值取 `option_alt`（下拉选项里的正确写法）。
+    没有选项证据时 `strict_literal=False`，沿用旧的归一化比对——老单测与老调用方行为不漂移，这是刻意的。
+  - `_reference_categories()` 别名分类优先、其余已注册分类兜底；`load_installed()` 必须保留后端原始写法。
+    自建目录（`seedvr2`、`custom_nodes/…`）命中时判 `adaptable` + `reason="category_mismatch"`，不给「缺失」。
+  - 旁路（mode 4）/ 静音（mode 2）节点照收，`Reference.inactive=True`，汇总进 `models_inactive` 与
+    `summary.inactive_unresolved`；前端 `.fm-inactive-models` 灰字提示。**不要**改回「遇到 `active:false` 就 return」，
+    那会让整组 lora 一声不响地消失。
+  - 同文件去重：`resolved_models` 按 `(category, basename)` 屏蔽重复，但 `path_spelling` 不参与——
+    别的节点写对了不代表这一处能加载；`_match_local_models()` 对该类引用恒置 `needs_relink=True`，界面才给「改用正确写法」。
+  - 前端采集口径：`collectGraphNodes()` 递归子图（id 拼 `容器:内部`），`connectedWidgetNames()` 剔除已连线控件的值，
+    `combo + MODEL_FILE_EXTENSIONS` 即纳入。本前端**没有全局 `app`**，CDP 里要 `await import('/scripts/app.js')`。
+  - 验收：`tests/test_model_finder_matching.py`（19 项）、`scratch/audit_model_gaps.py <base>`（30 个工作流真值比对，
+    改造前 FN 19 / FP 5 → 改造后 FN 0 / FP 5 且全是「待改指向」）、`scratch/check_model_states.py <base>`（6 态）、
+    `scratch/check_model_recognition.py <base>`（8899 + CDP 实机，导出 `scratch/model_recognition.png`）。
+  - **旧下拉**（文件是页面加载之后才下好的）：后端在 `match_reference()` 里对「字面相等、但控件选项里没有」返回
+    `option_stale`，`analyze()` 汇总成 `stale_options`；前端 `adoptStaleComboValues()` 按 ComfyUI 自己的
+    `addToComboValues` 语义把值 push 进 `widget.options.values`。**不要**改用 `app.refreshComboInNodes()`：
+    它只调 `reloadNodeDefs()`，不会重写已创建控件的 `options.values`（实测改了不生效，红框不会消失）；
+    也不能因此判「缺失」——文件就在后端文件列表里。验收 `scratch/check_stale_combo_refresh.py`（人为摘选项 → 扫描 → 选项回填）。
+  - **内嵌元数据**：`properties.models` / `graphData.models` 只要 `name` 是字符串就收（不再要求 `directory`），
+    再由 `_enrich_with_metadata()` 按文件名回填 url / hash / hash_type / size（同名多条优先同目录）。
+  - **扩展名**：扫描判据用 `SCAN_MODEL_EXTENSIONS`（8 个，与内置 `MODEL_FILE_EXTENSIONS` 一致）；
+    `MODEL_EXTENSIONS`（含 `.pt2`/`.pkl`）只给本地索引与下载匹配用，两者不要合并。
+  - 内置实现的原始 TS 源码（sourcemap 抽取，`comfyui_frontend_package@1.59.15`）放在
+    `scratch/frontend-missingmodel/`：`missingModelScan.ts` / `missingModelPipeline.ts` / `modelRequirements.ts` /
+    `missingNodeScan.ts` 等，作为后续对齐的比对基线。
+- **两个板块 + 外部模型库三个动作（1.43.0）**：
+  - 板块：`缺失节点安装` 页现在是 `.fm-block` × 2，标题行统一用 `.fm-block-head`（`.fm-block-index` 序号 +
+    `.fm-block-copy` 标题与说明 + 右侧动作 / `.fm-wf-chip`）。第 1 块含镜像工具条、安装选项、进度条与 `.fm-node-list`，
+    第 2 块就是 `.fm-wf`。**旧版 `.fm-section-toolbar` 已从该页签删掉**——标题行只留一份，不再出现「工具条在上、标题在下」；
+    `[data-section-count="nodes"]`、`[data-action="install-missing-nodes"]` 现在都在第 1 块标题行里，查询路径没变。
+    两块外壳共用 `.fm-block`（padding 12px、同底色同边框），间距只由 `.fm-block + .fm-block` 给，**不要**再给 `.fm-wf` 单独写 margin。
+  - 外部模型库行：`.fm-external-path`（`flex:1 1 200px`）+ `.fm-external-actions`（`flex:0 1 auto; min-width:0; flex-wrap:wrap`，
+    按钮 `white-space:nowrap`）。**不要**把 actions 改回 `flex:0 0 auto`：340px 窄栏时三个按钮会顶出卡片右边界。
+    分类未知时只给「定位到当前模型」加黄字提示，剪切/复制不出现（后端也没有可写目标）。
+  - 后端：`_transfer_external_model(..., action)` 是唯一实现，`_move_external_model()` 只是 `action="move"` 的包装
+    （既有单测仍调它）；`copy` 用 `shutil.copy2` 且**源文件保留**，复制失败要删掉半截目标文件，否则下次会被当成「已存在的模型」。
+    定位走 `explorer /select,"<绝对路径>"`：传字符串命令行走 CreateProcess，路径整体带引号；explorer 退出码恒为 1，
+    不能拿它判成败；非 Windows 直接拒绝。
+  - 验收：`tests/test_download_helpers.py` 新增 4 项（复制保留源、目标已存在时拒绝且源文件不动、`/select` 命令拼接、
+    外部目录外路径拒绝定位）；`scratch/preview_external_actions.js`（抽真实 `externalCandidatesHtml` + 真 CSS，600px / 340px 两档）；
+    `scratch/check_node_blocks.py`（8899 实机：页签文案、两板块序号与标题、上下顺序、宽度一致、按钮与计数在标题行内、
+    工具条排在标题之后、旧 `.fm-section-toolbar` 已移除、窄栏标题行换行）。
+- **工作流识别安装（1.42.0）**：「缺失节点」页最下方那块三栏模块，处理「画布没打开、但手上有别人发来的工作流」。
+  - 位置：`.fm-node-list` **之后**、同一个 `nodes` 页签里，不新开页签（用户明确要求「在缺失节点下方」）。
+  - `workflow_files.py` 只认两个根：`folder_paths.get_user_directory()/default/workflows` 与 `.../workflows`；
+    `MAX_WORKFLOW_FILES=400`、`MAX_WORKFLOW_BYTES=32MB`，跳过隐藏目录与 `__pycache__`。
+    `parse_workflow()` 同时吃 UI（`{"nodes":[…]}`）与 API（`{"1":{"class_type":…}}`）两种格式；
+    `definitions.subgraphs` 与 `extra.groupNodes` 里的 `type` 是工作流自带的本地类型，**必须先剔除再判缺失**，
+    否则每张带子图的工作流都会凭空多出几个「缺失插件」。原始节点全都没有类型字段时抛 `WorkflowError`，不能静默返回空。
+  - 读文件的两个入口都要设闸：`rel` 只能在根目录内（`_resolve_workflow_path` 用 realpath 比对）；
+    `path` 必须命中 `_PICKED_WORKFLOW_PATHS`——那是「系统文件对话框里用户亲手点过的绝对路径」白名单（最多留 20 条），
+    否则任意 HTTP 调用都能拿这个接口读本机任意 JSON。
+  - 识别链路复用现成的：`missing_workflow_node_types` → `_missing_node_packages` → `_missing_node_candidates`
+    → `_order_node_candidates` → `installed_plugins`。**自动勾选只给有依据来源的项**
+    （`source != "github_search"` 且 `exists is not False`）；搜索猜出来的保持「来源未知」，
+    行内给虚线按钮「备选：<仓库短名>」，点一下才转「备选来源」并勾上（`wfSetRow(key, {candidate, checked:true})`）。
+  - 状态一律是前端 `wfInstall.rows`（Map，key 为 package.key）里的运行时覆盖，`wfStatusOf()` 统一算，
+    **不要**在后端或渲染里伪造「已安装/安装完成」。批量安装照样过 `precheckInstall()` +
+    `startPluginInstall({overwrite:false})`，已存在的标「已存在」不重复装；`bulkInstallInProgress` 让
+    `finishPluginInstall` 跳过逐项热加载，整批结束统一 `activateInstalledPlugins`。
+  - 与工具条共用状态：救援模式、自动装依赖、镜像下拉都是 `syncNodeToolbar` / `setNodeMirror` / `applyMirrorToDom`
+    那套，模块里的控件只是代理，**不要**另建一份模块级开关。
+  - 三个滚动区（工作流列表 / 插件列表 / 缺失行容器）在还能下滚时底部渐隐：`wfMarkScroll()` 维护
+    `is-scrollable` / `is-at-end`，由滚动事件（capture）+ `MutationObserver` 触发；列表不够长时不能加 `is-scrollable`，
+    否则最后一行会被渐隐盖住。
+  - `@container (max-width:520px)` 三栏转竖排；≤340px 再收表格列与标题行。窄栏断言见 `judge_narrow`。
+  - 验收：`tests/test_workflow_files.py`（11 项）、`tests/test_workflow_inspect.py`（5 项）、
+    `scratch/check_workflow_install.py`（8899 实机，含 `paneSpill` 各栏不越界、渐隐状态、指派/备选/同步/搜索）。
+    截图必须走「导出 DOM 快照 + 真 CSS 再截」——headless 的 `Page.captureScreenshot` 对 `position:fixed` 面板交旧帧
+    （`FM_WF_SNAPSHOT` / `FM_WF_SNAPSHOT_NARROW`）。
+  - 这三个接口是 Python 侧新增的，**8898 没重启前前端会提示「识别接口还没生效」**。
+  - 批量安装（`bulkInstallInProgress`）里 `startPluginInstall` 不再弹「确认安装」：那一路已经逐项预检，
+    命中重复就标「已存在」跳过。中途弹模态会把整批卡住等人点。
+  - 「确认安装」弹窗的关闭路径在 1.42.0 加固：`bindInstallConfirmWatch()` 只绑一次，挂在 document
+    捕获阶段的 `keydown(Esc)` 与 `pointerdown`——点卡片外任意位置都等于「取消安装」。
+    **不要**把关闭逻辑只留在弹窗按钮上：按钮监听一旦丢了、或者上面盖了别的浮层，点击就再也到不了它们，
+    表现就是「弹窗关不掉、点了没反应」。重复触发时先 `settleInstallConfirm(false)` 结掉上一路，
+    否则上一个安装按钮会永远停在「正在检查已安装插件…」。验收 `scratch/probe_install_confirm.js`
+    （抽真实代码 + 真 CSS，13 条用例，含监听丢失与浮层遮挡两个复现场景）。
+- **重复节点提示（1.40.0）**：判据在后端 `node_installer.duplicate_plugin_groups()`——并查集把「`duplicate_name_key()`
+  归一后同名」与「`git` origin 指向同一仓库」的目录合并成组，`installed_plugins()` 顺带返回 `duplicates` /
+  `duplicate_count`。归一化只剥明确副本痕迹（`.disabled`、`.git`、`-main`、`-master`、`- 副本`、`-copy`、
+  `-old`、`-bak`、`(n)`），**不要**剥普通数字后缀，否则 `ComfyUI-Flux-2` 与 `ComfyUI-Flux-3` 会被误判重复。
+  前端只在 `loadInstalledPlugins()` 拿到清单后调 `maybeShowDuplicateDialog()`：先弹 `#fm-duplicate-dialog`
+  （挂 `body`、`z-index:1300`，样式参考安装确认框），关掉后 `[data-duplicate-banner]` 常驻在节点页顶部可重开；
+  `duplicateDismissedSignature` 记住已确认的那批目录，同一批不重复弹，目录变了才再弹。
+  验收：`scratch/check_duplicate_dialog.py`（CDP 拦截 `/findnodes/plugins` 注入 2 组重复，实测弹窗/横幅/关闭/重开/Esc，
+  不写 `custom_nodes`）、`scratch/preview_duplicate_dialog.js`（静态两档）。
+- **进度条（1.37.0 / 1.38.0 改版）**：「缺失节点」页的进度显示拆成两处兄弟节点，都只做展示、不改安装链路：
+  - 名称行 `[data-node-progress-head]`（`.fm-node-progress-head`）放在安装选项卡片内，**夹在
+    `.fm-install-note` 说明与 `.fm-install-row` 自定义仓库输入行之间**；
+  - 轨道 `[data-node-progress]`（`.fm-node-progress`）放在卡片**外侧**、节点列表上方，与卡片等宽，
+    不再带卡片边框/padding（只留 `margin:-4px 0 10px`，实测距卡片底边 8px）。
+  因为两者不再互为祖先，`is-active / is-done / is-failed` 必须**同时**加到两个元素上，否则只有一半会变色；
+  改样式时不要再用 `.fm-node-progress .fm-node-progress-head` 这种后代选择器。
+  `.fm-node-install-options > div` 那条两列栅格已收窄为 `> .fm-install-row`，名称行是普通块级 flex 行，
+  否则会被栅格挤成两列。三个入口不变：`startPluginInstall` 置 `primaryInstallKey` 并从 0% 显示；
+  `refreshInstallJobs` 每轮轮询后统一调一次 `renderNodeInstallProgress()`；`finishPluginInstall` 推到 100%
+  转 `is-done`。数据只读 `nodeActivities` 里的 `percent / message / stageLabel`，**不要**加 `setInterval`
+  假动画——没有后端进度就停在原地。失败态显示「阶段：X」+ 原话；完成/失败停留 10 秒后自动隐藏。
+  批量安装时进度显示跟着「当前正在装的那个包」走，其余任务看「下载任务」页签。
+  验收：`scratch/preview_node_progress.js`（切出「安装选项卡片 + 卡片下方轨道」整段真实 DOM，四态静态预览）
+  + `scratch/check_node_progress.py`（CDP 实测：`headBelowNote/headAboveRow` ≥0、`barBelowCard` 0~16、
+  `barWidthRatio`≈100）。
+- 安装是后台任务，不要在路由里同步等结果（前端 `fetchApi` 60 秒超时，`git clone` + `pip install` 常超过）：
+  - `POST /findnodes/install` 立即返回 `{status, job}`，同一 `plugin_id`/`repo_url` 已在跑时直接复用该任务；
+  - `GET /findnodes/install/jobs` 返回当前访问者的任务，界面每 750ms 轮询；
+  - 进度分段：准备 2-5%、克隆/更新 5-58%、依赖预检 58-62%、装依赖 62-86%、`install.py` 87-92%、
+    `pip check` 95%、启用目录 98%、完成 100%；
+  - 百分比有真实依据：克隆读 git `--progress` 的 `Receiving objects` / `Resolving deltas`，
+    依赖阶段用 `pip install --dry-run` 输出里的 `Would install ...` 包数作分母，`Collecting xxx` 计数作分子；
+  - `progress_reporter` 保证百分比单调不回退（解包阶段 git 会把百分比从头数第二遍）。
+- `_existing_repo` 直读 `.git/config` 里的 `origin` 地址，不再逐个跑 `git remote get-url`
+  （145 个目录实测 12.5 秒 → 0.16 秒）；只有 `.git` 是文件或读不出配置时才退回 git 命令。
+- 页签最上方工具条（1.28.0 起；1.29.0 上移到顶部作为镜像切换入口；1.30.0 取消节点级镜像）：
+  - **镜像下拉（唯一配置点）**：`findmodels.nodeMirror` 记在 localStorage；决定所有卡片的复制图标、
+    `打开仓库` 与克隆命令用哪个地址。极狐（gitcode）路径带随机短码，只能跳搜索页，克隆退回官方。
+    **节点级镜像已移除**：卡片内不再渲染 `repoMirrorHtml`（`data-mirror-key` / `data-copy-repo-url` 全部删掉），
+    `repoRowHtml` 的 `[data-node-repo-mirror]` 只显示继承来的镜像名；`applyMirrorToDom` 遍历
+    `[data-node-repo-card]` 统一改写来源标签、复制地址与打开链接，所以切换一次全部节点同步跟随。
+    下拉右侧 `.fm-node-mirror-state` 徽标即切换结果（1.31.0 起 `镜像已切换：<来源>`，取代原来的
+    `克隆已生效` / `仅跳转搜索` 文案，极狐仍用黄色边框区分不可克隆）。徽标 `width:156px` 定宽 +
+    单行省略，实测六种镜像（GitHub 官方 / 极狐 / gh-proxy / gh.qninq / ghfast / gh.llkk.cc）
+    `toolbarHeight=84.8 / listTop=298.3 / badgeWidth=156` 全等且无截断；切换只换徽标文字 +
+    `fm-mirror-flash` 光晕，已不再写 `.fm-summary`（原来那一行「镜像已切换：…」就是列表跳动的来源）。
+    两个开关包在 `.fm-node-checks` 里整体换行，窄面板不会一分为二。
+  - **救援模式**：`install_plugin(..., rescue=True)` → 强制跳过依赖与 `install.py`，新克隆目录落盘为
+    `<name>.disabled`，返回 `rescue/disabled/restart_required=false`；前端不把它算作已解决、不触发重启。
+  - **屏蔽已安装插件**：`GET /findnodes/plugins`（`installed_plugins()`）读 `custom_nodes`，按 `.git/config`
+    的 origin 得到 `owner/repo`，含 `.disabled`；前端据此把已落盘的包从缺失列表里隐藏并提示需重启。
+  - **刷新插件列表**：重读目录 + 清空 `nodeCandidatesCache` / `nodeCandidatesInFlight`，按钮变「已刷新」1.8 秒。
+  - 走镜像克隆成功后必须 `git remote set-url origin <官方地址>`，否则下一次「是否已安装」判断和更新都匹配不到。
+- **安装后热加载（1.31.0，取代自动重启）**：自动重启机制已整体删除（`data-install-autorestart`、
+  `autoRestartAfterInstall`、`restartComfyForPlugin`、`/api/manager/reboot` 轮询全部移除），
+  改为 `POST /findnodes/activate`：`resolve_activation_target()` 把路径钉在 `custom_nodes` 一级子目录
+  （拒 `.disabled` / 嵌套 / 越界 / 缺 `__init__.py`），再 `await nodes.load_custom_node(path)`，
+  并用 `importlib.invalidate_caches()` 让刚 pip 装的依赖可导入。`/object_info` 每次请求都遍历
+  `NODE_CLASS_MAPPINGS`，所以注册后立即可读；插件带 `WEB_DIRECTORY` 时补挂 `/extensions/<name>` 静态路由。
+  前端拿 `/object_info/<type>`（`cache: no-store`）→ `app.registerNodesFromDefs` 增量注册 →
+  `repairMissingNode` 把 `has_errors` 的占位节点按 `last_serialization` 重建：id/位置/标题/widget 值保留，
+  link id 挂回新槽位（节点 id 不变，图里的连线不用改指向），不走 `graph.remove` 以免连带删连线；
+  槽位对不上或 `configure` 抛错时一律放弃改动，绝不半途改图。
 
 ### 4.6 下载安全
 
@@ -159,6 +382,7 @@ flowchart LR
 ### 节点
 
 - 读取 `aux_id`/`ver`，按插件包分组。
+- 扫描后自动按节点名在 GitHub 定位仓库，卡片显示 `owner/repo`、星数与描述，复制图标一键复制官方地址，镜像可逐项复制。
 - 定位节点、重新查找候选、GitHub 搜索、自定义链接安装。
 - `requirements.txt` 安装开关和依赖冲突保护。
 - 节点安装任务显示分阶段绿色进度条。
@@ -171,7 +395,36 @@ flowchart LR
 - 缺失模型、缺失节点、下载任务、设置四个独立页面。
 - 关闭后可再次打开，下载任务不停止。
 - 工作流切换触发快速本地扫描，随后异步补充外部候选信息。
-- 夸克设置页动态显示两个分享库状态并支持连接检测；搜索会分页递归至深层目录。
+- 夸克设置页动态显示全部已配置分享库状态（数量随配置变化）并支持连接检测；搜索会分页递归至深层目录。
+- 设置页把这两个列表做成上下两行的入口（`[data-folder-entry]`）：第一行「外部模型库」、第二行
+  「本地扫描目录」，两行等宽左对齐（`.fm-folder-switch` 单列网格）。两个入口都只切换面板
+  （`selectFolderSection` + `showLocalSection`），**切换视图绝不发起扫描**；面板同一时刻只展开一个。
+- 扫描结果面板 `[data-local-scan]` 由 `renderLocalScan()` 统一渲染：idle（有目录但没核查过）/
+  running / done / error 四态，done 给「已确认就绪、待改指向、仍缺失、根目录」四项计数 + 命中文件名。
+- `runLocalScan()` 走轻量接口 `POST /findmodels/local-scan`：只做 analyze + 本地匹配，不查外部库、
+  不联网（实测 1~2 秒；完整扫描 4~6 秒）。只在「重新扫描」「重试」「增删扫描根目录」时调用；
+  已确认就绪的模型会触发一次快速扫描刷新主列表，不再跑完整扫描。
+- 结果有效性：`localScanState.signature` 记录产生结果时的工作流签名，与 `observedWorkflowSignature`
+  不一致时面板标注「工作流已变化，以上数字来自上次扫描」，只提示不自动重扫。
+- 目录行排版与卡片说明文字共用 `--fm-folder-font-size` / `--fm-folder-line-height`（13px / 1.6，
+  与面板正文同字号），路径用 `--fm-muted`；模型库链接同样 13px，不再单独缩小。
+- 旧进程兼容：`POST /findmodels/local-scan` 是热重载后新增的路由，未重启的进程里不存在，
+  任何未注册的 POST 都会得到 `405 Allow: GET,HEAD`。`runLocalScan()` 捕获 404/405 后退回
+  `POST /findmodels/scan`（`quick:true`），并在结果面板用黄字说明「重启后即可只扫本地目录」。
+
+### 模型库默认值与启动自动检测（v1.35.0）
+
+- 默认列表为空：`QUARK_MODEL_LIBRARIES = ()`，`_quark_libraries()` 在配置缺失或损坏时返回 `[]`
+  （不再回退到内置链接）；`quark_client_fetch.load_libraries()` 在未注入 `LIBRARIES_OVERRIDE` 时同样返回空。
+- 只存本机：`quark_libraries.json` / `quark_library_check.json` 均已加入 `.gitignore`，不进仓库、不上传。
+- `POST /findmodels/quark-libraries` 的 `op=reset`（兼容旧前端）/ `op=clear` 现在表示「清空列表」，
+  前端按钮文字为「清空列表」，需要二次确认（3 秒内再点）。
+- 启动检测：`_start_library_check_thread()` 在模块加载时起一个守护线程（`sys` 标记防热重载重复启动），
+  延迟 8 秒后 `asyncio.run(_run_library_check("startup"))`；`_probe_library_links()` 逐个 POST
+  `/share/sharepage/token`，`_library_probe_reason()` 把失败翻译成「需要提取码 / 链接已失效 / 网络异常」。
+- 结论展示：`_quark_library_payload()` 把 `link_check` 与每个库的 `reachable/reason/checked_at` 一起下发，
+  `renderLibraryCheckLine()` 渲染「启动时自动检测：N 个链接全部可访问 · 3 分钟前」，失败库给原因 tooltip；
+  添加链接成功后自动触发一次 `refreshLibraryCheck()`。
 
 ## 6. 本轮未提交优化
 
@@ -280,7 +533,7 @@ git status --short
 当前结果：
 
 ```text
-Ran 104 tests
+Ran 254 tests
 OK
 Python compile: passed
 JavaScript syntax: passed

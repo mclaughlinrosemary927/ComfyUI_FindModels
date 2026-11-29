@@ -27,7 +27,6 @@ import argparse
 import asyncio
 import json
 import os
-import re
 import subprocess
 import sys
 import time
@@ -35,7 +34,6 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-import aiohttp
 
 DEFAULT_ROOT = r"E:\Project\AIGC\ComfyUI\models"
 PLUGIN_DIR = Path(__file__).resolve().parent
@@ -118,46 +116,6 @@ def _wait_client_exit(pids: set[int], seconds: float) -> bool:
             return True
         time.sleep(1)
     return not (pids & quark_pids())
-
-
-def _client_windows(pids: set[int]) -> list[int]:
-    """夸克客户端进程自己的全部顶层窗口句柄（含隐藏窗口）。"""
-    try:
-        import ctypes
-        import ctypes.wintypes as wt
-
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        callback_type = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
-        user32.EnumWindows.argtypes = [callback_type, wt.LPARAM]
-        user32.EnumWindows.restype = wt.BOOL
-        user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
-        user32.GetWindowThreadProcessId.restype = wt.DWORD
-        hwnds: list[int] = []
-
-        @callback_type
-        def collect(hwnd, _lparam):
-            pid = wt.DWORD()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if pid.value in pids:
-                hwnds.append(hwnd)
-            return True
-
-        user32.EnumWindows(collect, 0)
-        return hwnds
-    except Exception as error:
-        log(f"枚举夸克客户端窗口时出错: {error}")
-        return []
-
-
-def _post_to_windows(hwnds: list[int], message: int, wparam: int, lparam: int) -> None:
-    try:
-        import ctypes
-
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        for hwnd in hwnds:
-            user32.PostMessageW(hwnd, message, wparam, lparam)
-    except Exception as error:
-        log(f"向夸克客户端窗口发送消息时出错: {error}")
 
 
 def _client_windows(pids: set[int]) -> list[int]:
@@ -657,7 +615,7 @@ def wait_for_download(cdp_port: int, info: dict, target: Path, save_path: str, t
 # ── 主流程 ────────────────────────────────────────────────────────────────
 
 def find_share_hit(cookie: str, libraries: list[dict], filename: str, max_depth: int = 4) -> dict | None:
-    """库1 优先、库2 兜底，递归遍历分享目录寻找精确同名文件。"""
+    """按配置顺序遍历全部模型库，递归遍历分享目录寻找精确同名文件。"""
     for library in libraries:
         share_id = str(library.get("share_id") or "").strip()
         if not share_id:
@@ -772,7 +730,7 @@ def download_via_client(
     if hit is None:
         hit = find_share_hit(cookie, load_libraries(), filename)
     if not hit:
-        raise ClientError("not_found", "夸克模型库 1/2 中均未找到文件名完全一致的模型")
+        raise ClientError("not_found", "已配置的夸克模型库中均未找到文件名完全一致的模型")
     if expected_size and hit["size"] and expected_size != hit["size"]:
         raise ClientError("size_mismatch", f"模型库文件大小与预期不一致：模型库 {hit['size']} 字节 / 预期 {expected_size} 字节，已停止下载")
     for key in ("share_id", "fid", "fid_token", "stoken"):
@@ -842,7 +800,7 @@ def run_pipeline(args: argparse.Namespace, progress_cb=None) -> dict:
     hit = find_share_hit(cookie, load_libraries(), filename)
     if not hit:
         result["status"] = "not_found"
-        result["message"] = "夸克模型库 1/2 中均未找到文件名完全一致的模型"
+        result["message"] = "已配置的夸克模型库中均未找到文件名完全一致的模型"
         return result
     result["steps"]["hit"] = {k: hit[k] for k in ("provider", "size", "share_id")}
     log(f"[2/5] {hit['provider']} 命中: {hit['file_name']} ({hit['size']} B)")
@@ -895,12 +853,9 @@ def run_pipeline(args: argparse.Namespace, progress_cb=None) -> dict:
 
 
 def load_libraries() -> list[dict]:
-    """读取插件配置的模型库列表（库1/库2）。"""
-    candidates = [
-        {"name": "夸克模型库 1", "share_id": "fb913d649b18", "url": "https://pan.quark.cn/s/fb913d649b18"},
-        {"name": "夸克模型库 2", "share_id": "4680ac866516", "url": "https://pan.quark.cn/s/4680ac866516"},
-    ]
-    # 插件进程内调用时由 find_models 注入；独立命令行运行用上面的内置配置
+    """读取插件配置的模型库列表（任意数量）；默认不内置任何分享链接。"""
+    candidates: list[dict] = []
+    # 插件进程内调用时由 find_models 注入；独立命令行运行且未注入时视为“未配置任何库”
     if LIBRARIES_OVERRIDE:
         candidates = [
             {"name": lib.get("name"), "share_id": lib.get("share_id"), "url": lib.get("url")}

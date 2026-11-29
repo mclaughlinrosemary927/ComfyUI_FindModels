@@ -578,6 +578,53 @@ class NestedLocalMatchTests(unittest.TestCase):
         reference = result["ready"][0]["references"][0]
         self.assertEqual((reference["category"], reference["relative_name"]), ("vae_approx", "taew2.safetensors"))
 
+    def test_v3_schema_node_uses_schema_source_folder(self):
+        """V3 节点（io.ComfyNode + define_schema）没有 v1 选项列表：
+        必须从 schema 源码里认出它读的是 vae_approx，否则会把 vae 目录里的同名文件当成已安装。"""
+        approx = self.root / "vae_approx"
+        valid_safetensors(approx / "taeh3.safetensors")
+        valid_safetensors(self.root / "vae" / "taeh3.safetensors")
+
+        class V3PreviewOverride:
+            @staticmethod
+            def define_schema():
+                return {"inputs": ["tiny_vae"]}
+
+        nodes = types.ModuleType("nodes")
+        nodes.NODE_CLASS_MAPPINGS = {"V3PreviewOverride": V3PreviewOverride}
+        listings = {"vae": ["taeh3.safetensors"], "vae_approx": ["taeh3.safetensors"]}
+        registered = {category: ([str(self.root / category)], {".safetensors"}) for category in listings}
+        schema_source = (
+            "def define_schema(cls):\n"
+            "    return io.Schema(inputs=[io.Combo.Input('tiny_vae', "
+            "options=['none'] + folder_paths.get_filename_list('vae_approx'))])\n"
+        )
+        with patch.dict(sys.modules, {"nodes": nodes}), patch.object(
+            folder_paths, "folder_names_and_paths", registered
+        ), patch.object(
+            folder_paths, "get_filename_list", lambda category: list(listings.get(category, []))
+        ), patch.object(
+            fm.inspect, "getsource", lambda method: schema_source
+        ):
+            try:
+                fm._NODE_CATEGORY_CACHE.clear()
+                fm._new_listing_generation()
+                self.assertEqual(
+                    fm._node_registered_category("V3PreviewOverride", "tiny_vae", "taeh3.safetensors"),
+                    "vae_approx",
+                )
+            finally:
+                fm._NODE_CATEGORY_CACHE.clear()
+                fm._LISTING_SET_CACHE.clear()
+
+    def test_v3_combo_spec_options_are_parsed(self):
+        self.assertEqual(
+            fm._spec_option_values(["COMBO", {"options": ["none", "taeh3.safetensors"]}]),
+            ["none", "taeh3.safetensors"],
+        )
+        self.assertEqual(fm._spec_option_values([["a.safetensors"], {"default": "a.safetensors"}]), ["a.safetensors"])
+        self.assertIsNone(fm._spec_option_values(["STRING", {}]))
+
     def test_category_listing_is_read_once_per_scan(self):
         calls = []
 

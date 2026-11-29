@@ -10,6 +10,27 @@ let activeTab = "models";
 let scanRequestId = 0;
 let scanTimer = null;
 let enrichTimer = null;
+// 同一次扫描可能被「工作流变化」「点设置页入口」「手动重新扫描」同时触发：
+// 用这个标记保证设置页的本地扫描不会叠着发两份请求
+let scanInFlight = false;
+// 设置页两个目录入口的共享状态：列表数量由渲染时回填，扫描结果由后端返回体回填
+const folderCounts = { external: 0, local: 0 };
+const folderCountsLoaded = new Set();
+let localScanState = {
+  status: "idle",
+  roots: [],
+  ready: [],
+  relink: [],
+  unresolved: 0,
+  seconds: null,
+  at: 0,
+  error: "",
+  // 结果来源：quick = 工作流变化触发的快速扫描（不重读本地文件索引，可能漏掉新放进去的文件）
+  //           fresh = 显式重新扫描（fresh=true，本地索引已重置）
+  source: "idle",
+  // 产生这批结果时的工作流签名：签名变了说明结果是旧的，只标注不自动重扫
+  signature: "",
+};
 let observedWorkflowSignature = "";
 let nativeDockState = null;
 const resolvedNodePackages = new Set();
@@ -18,6 +39,35 @@ const downloadStatuses = new Map();
 // 点过“下载到模型目录”的按钮：任务结束后（完成 / 失败 / 被取消 / 被移除）要把按钮恢复成可点，
 // 否则取消任务后按钮会一直停在“后台下载中”，看起来像还在下载
 const downloadButtons = new Map();
+// 节点安装任务：jobId -> { activityKey, title, button, settled }
+// 进度由后端任务上报，这里只负责把百分比回填到按钮、任务列表和缺失节点列表
+const installTrackers = new Map();
+// 缺失节点页那条绿色进度条跟哪一次安装走：最后一次点下安装的 activityKey。
+// 批量安装时界面只展示“当前这一个”的进度，其余任务仍在“下载任务”页签里逐个可见。
+let primaryInstallKey = null;
+let primaryInstallJobId = null;
+let bulkInstallInProgress = false;
+// 「工作流识别安装」：已保存工作流的清单、当前识别结果、每一行的运行时状态
+// （rows 按 package.key 存安装进展，重新识别时清空，避免旧状态黏在新结果上）
+const wfInstall = {
+  loaded: false,
+  loading: false,
+  error: "",
+  items: [],
+  roots: [],
+  search: "",
+  pluginSearch: "",
+  selectedRel: "",
+  selectedPath: "",
+  inspection: null,
+  inspecting: false,
+  inspectError: "",
+  selectedRow: "",
+  selectedPlugin: "",
+  rows: new Map(),
+  running: false,
+  status: "",
+};
 const confirmedModelSelections = new Map();
 const attemptedRelinks = new Set();
 const relinkNotices = [];
@@ -31,13 +81,31 @@ function requestErrorText(error) {
   return error?.name === "TimeoutError" ? "请求超时，请稍后重试" : (error?.message || String(error));
 }
 
+// 外部模型库的复制 / 定位是新增路由：老进程没重启时只会回 404 / 405，
+// 原文是「Method Not Allowed」，得换成一句能照着做的话。
+function externalActionErrorText(error) {
+  if (error?.status === 404 || error?.status === 405) {
+    return "复制 / 定位接口还没生效：重启 ComfyUI 后可用（剪切不受影响）";
+  }
+  return requestErrorText(error);
+}
+
+// 后端时间戳是秒级 epoch：统一转成“刚刚 / N 分钟前”，检测记录与扫描结果共用
+function checkAgeText(at) {
+  const seconds = Math.round((Date.now() - Number(at || 0) * 1000) / 1000);
+  if (!Number.isFinite(seconds) || seconds < 0) return "";
+  if (seconds < 60) return "刚刚";
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟前`;
+  return `${Math.floor(seconds / 3600)} 小时前`;
+}
+
 function normalizedModelValue(value) {
   return typeof value === "string" ? value.replaceAll("\\", "/").replace(/^\/+/, "") : "";
 }
 
 function collectModelValues(value, output = []) {
   if (typeof value === "string") {
-    if (/\.(bin|ckpt|gguf|onnx|pt|pt2|pth|pkl|safetensors|sft)$/i.test(value)) {
+    if (/\.(bin|ckpt|gguf|onnx|pt|pth|safetensors|sft)$/i.test(value)) {
       output.push(value);
     }
     return output;
@@ -75,6 +143,55 @@ async function copyText(value) {
   input.select();
   document.execCommand("copy");
   input.remove();
+}
+
+function markCopied(button) {
+  if (!button) return;
+  button.classList.add("is-copied");
+  window.clearTimeout(button._copiedTimer);
+  button._copiedTimer = window.setTimeout(() => button.classList.remove("is-copied"), 1300);
+}
+
+// 缺失节点仓库的镜像源。镜像都是「前缀 + GitHub 完整地址」，只有 GitHub 官方与极狐是直链。
+// `clone` 表示该镜像能直接拼出 git clone 地址（极狐的仓库路径带随机短码，只能跳搜索页）。
+const NODE_REPO_MIRRORS = [
+  { key: "github", label: "GitHub 官方", note: "推荐", clone: "", build: (repo) => `https://github.com/${repo}` },
+  { key: "gitcode", label: "极狐", note: "稳定", clone: null, build: (repo) => `https://gitcode.com/search?q=${encodeURIComponent(repo)}` },
+  { key: "gh-proxy", label: "gh-proxy", clone: "https://gh-proxy.com/", build: (repo) => `https://gh-proxy.com/https://github.com/${repo}` },
+  { key: "qninq", label: "gh.qninq", clone: "https://gh.qninq.cn/", build: (repo) => `https://gh.qninq.cn/https://github.com/${repo}` },
+  { key: "ghfast", label: "ghfast", clone: "https://ghfast.top/", build: (repo) => `https://ghfast.top/https://github.com/${repo}` },
+  { key: "llkk", label: "gh.llkk.cc", clone: "https://gh.llkk.cc/", build: (repo) => `https://gh.llkk.cc/https://github.com/${repo}` },
+];
+
+const NODE_MIRROR_STORAGE_KEY = "findmodels.nodeMirror";
+let nodeMirrorKey = "github";
+try {
+  const savedMirror = localStorage.getItem(NODE_MIRROR_STORAGE_KEY);
+  if (NODE_REPO_MIRRORS.some((mirror) => mirror.key === savedMirror)) nodeMirrorKey = savedMirror;
+} catch (error) {
+  // 隐私模式 / 存储被禁用时保持默认镜像，不影响功能
+}
+
+function currentMirror() {
+  return NODE_REPO_MIRRORS.find((mirror) => mirror.key === nodeMirrorKey) || NODE_REPO_MIRRORS[0];
+}
+
+function setNodeMirror(key) {
+  const mirror = NODE_REPO_MIRRORS.find((item) => item.key === key);
+  if (!mirror || mirror.key === nodeMirrorKey) return mirror || null;
+  nodeMirrorKey = mirror.key;
+  try {
+    localStorage.setItem(NODE_MIRROR_STORAGE_KEY, mirror.key);
+  } catch (error) {
+    // 存不下就只在本次会话生效
+  }
+  return mirror;
+}
+
+function mirrorUrl(mirror, repoId) {
+  const repo = String(repoId || "").replace(/^\/+|\/+$/g, "");
+  if (!repo) return "";
+  return mirror.build(repo);
 }
 
 function formatSize(value) {
@@ -177,6 +294,41 @@ function isModelNodeType(type) {
   ].some((hint) => normalized.includes(hint));
 }
 
+const MODEL_FILE_PATTERN = /\.(bin|ckpt|gguf|onnx|pt|pth|safetensors|sft)$/i;
+
+function isModelFileValue(value) {
+  return typeof value === "string" && !value.includes("://") && MODEL_FILE_PATTERN.test(value.trim());
+}
+
+function normalizedWidgetValue(value) {
+  return typeof value === "string" ? value.replace(/\\/g, "/").trim().toLowerCase() : "";
+}
+
+// 子图内部节点不在 rootGraph._nodes 里，不递归就会整片漏掉（模型与节点都漏）
+function collectGraphNodes(graph, prefix = "", seen = new Set()) {
+  const collected = [];
+  if (!graph || seen.has(graph)) return collected;
+  seen.add(graph);
+  for (const node of graph._nodes || []) {
+    const id = prefix ? `${prefix}:${node.id}` : String(node.id);
+    collected.push({ node, id });
+    const inner = node?.subgraph && node.subgraph !== graph ? node.subgraph : null;
+    if (inner) collected.push(...collectGraphNodes(inner, id, seen));
+  }
+  return collected;
+}
+
+// 输入槽已连线时控件值由上游决定，不能当成「缺失的模型」去报
+function connectedWidgetNames(node) {
+  const names = new Set();
+  for (const input of node?.inputs || []) {
+    if (!input || input.link == null) continue;
+    const name = input.widget?.name || input.name;
+    if (name) names.add(name);
+  }
+  return names;
+}
+
 function workflowSnapshot() {
   let serializedGraph = null;
   try {
@@ -184,7 +336,7 @@ function workflowSnapshot() {
   } catch (error) {
     console.debug("[ComfyUI_FindModels] Unable to serialize graph", error);
   }
-  const nodes = app.graph?._nodes?.map((node) => {
+  const nodes = collectGraphNodes(app.graph).map(({ node, id: nodeKey }) => {
       let serialized = null;
       try {
         serialized = node.serialize?.();
@@ -192,6 +344,19 @@ function workflowSnapshot() {
         console.debug("[ComfyUI_FindModels] Unable to serialize node", node.type, error);
       }
       const widgetsValues = serialized?.widgets_values || [];
+      const connectedNames = connectedWidgetNames(node);
+      const connectedValues = new Set(
+        (node.widgets || [])
+          .filter((widget) => connectedNames.has(widget.name) && typeof widget.value === "string")
+          .map((widget) => widget.value)
+      );
+      // 已连线控件的值不参与模型判定，连名字都没有的 widgets_values 也要一起摘掉，
+      // 否则后端只能靠「节点类型像加载器」猜，容易把被上游覆盖的旧值当缺失。
+      const payloadWidgetsValues = Array.isArray(widgetsValues)
+        ? widgetsValues.map((value) => (
+          typeof value === "string" && connectedValues.has(value) ? null : value
+        ))
+        : widgetsValues;
       const selectedValues = new Set([
         ...collectModelValues(widgetsValues),
         ...(node.widgets || []).flatMap((widget) => collectModelValues(widget.value)),
@@ -202,7 +367,7 @@ function workflowSnapshot() {
       const packageVersion = [properties.ver, properties.version]
         .find((value) => typeof value === "string" && value.trim());
       return {
-        id: node.id,
+        id: nodeKey,
         type: node.type,
         package_id: packageId || null,
         package_version: packageVersion || null,
@@ -213,29 +378,38 @@ function workflowSnapshot() {
           || node.constructor?.nodeData?.name === node.type
         ),
         models: (node.properties?.models || []).filter((model) => selectedValues.has(model.name)),
-        widgets_values: widgetsValues,
+        widgets_values: payloadWidgetsValues,
         widgets: (node.widgets || []).flatMap((widget) => {
           let rawValues = widget.options?.values;
           if (typeof rawValues === "function") {
             try {
-              rawValues = rawValues();
+              // 参考实现 resolveComboValues 就是把控件本身传进去取值
+              rawValues = rawValues(widget);
             } catch (error) {
               console.debug("[ComfyUI_FindModels] Unable to inspect combo values", widget.name, error);
             }
           }
-          const values = Array.isArray(rawValues) ? rawValues : [];
+          // 与 resolveComboValues 一致：数组 / 函数 / 对象（取键）三种形态都算选项，
+          // 只认数组会让对象形态的下拉框丢掉全部选项证据，进而把已就绪判成缺失。
+          const values = Array.isArray(rawValues)
+            ? rawValues
+            : rawValues && typeof rawValues === "object" ? Object.keys(rawValues) : [];
           const hasModelOptions = values.some((value) =>
             typeof value === "string" && /\.(bin|ckpt|gguf|onnx|pt|pth|safetensors|sft)$/i.test(value)
           );
           const isAsset = widget.type === "asset";
           const nestedModelValues = collectModelValues(widget.value);
-          const isModelSelector = isAsset || hasModelOptions || isExplicitModelWidget(widget.name)
+          // 参考实现（内置「工作流总览 → 问题」）只认 combo / asset 控件，
+          // 不再依赖节点名或控件名猜：只要是下拉框且值像模型文件，就纳入识别范围。
+          const isComboModel = widget.type === "combo" && isModelFileValue(widget.value);
+          const isModelSelector = isAsset || hasModelOptions || isComboModel
+            || isExplicitModelWidget(widget.name)
             || (isModelNodeType(node.type) && nestedModelValues.length > 0);
           const normalizedValue = normalizedModelValue(widget.value) || null;
           const normalizedNestedValues = nestedModelValues
             .map((value) => normalizedModelValue(value))
             .filter(Boolean);
-          const selectionKey = modelSelectionKey(node.id, widget.name);
+          const selectionKey = modelSelectionKey(nodeKey, widget.name);
           const confirmedValue = confirmedModelSelections.get(selectionKey);
           if (
             confirmedValue
@@ -257,8 +431,21 @@ function workflowSnapshot() {
             && (confirmedValue === normalizedValue || normalizedNestedValues.includes(confirmedValue))
           )
             ? true
-            : optionValueValid
-            ? true
+            // 控件确实是模型下拉框（选项里有模型文件）但当前值不在选项里：
+            // 这是节点“现在加载不了”的硬事实，必须回报 false，否则会把别的目录的同名文件当成已就绪。
+            : hasModelOptions
+            ? Boolean(optionValueValid)
+            : null;
+          // 控件自己的下拉选项是最权威的证据：ComfyUI 校验就是拿它做字面比对。
+          const currentValue = typeof widget.value === "string" ? widget.value : "";
+          const optionExact = values.length && currentValue
+            ? values.includes(currentValue)
+            : null;
+          const optionAlt = optionExact === false && isModelFileValue(currentValue)
+            ? (values.find((value) => normalizedWidgetValue(value) === normalizedWidgetValue(currentValue))
+              || values.find((value) => normalizedWidgetValue(value).split("/").pop()
+                === normalizedWidgetValue(currentValue).split("/").pop())
+              || null)
             : null;
           const modelMetadata = (node.properties?.models || []).find((model) =>
             typeof widget.value === "string" && model.name === widget.value
@@ -266,9 +453,12 @@ function workflowSnapshot() {
           return [{
             name: widget.name,
             type: widget.type,
-            value: widget.value,
-            model_selector: isModelSelector,
+            value: connectedNames.has(widget.name) ? null : widget.value,
+            connected: connectedNames.has(widget.name),
+            model_selector: isModelSelector && !connectedNames.has(widget.name),
             model_value_valid: modelValueValid,
+            option_exact: optionExact,
+            option_alt: optionAlt,
             asset_selector: isAsset,
             directory: modelMetadata?.directory
               || widget.options?.directory
@@ -371,7 +561,12 @@ async function post(path, body, { timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
     body: JSON.stringify(body),
     timeoutMs,
   });
-  if (!response.ok) throw new Error(await response.text());
+  if (!response.ok) {
+    // 带上状态码：404 / 405 是「后端进程里还没注册这条路由」，要单独给一句能看懂的提示
+    const error = new Error(await response.text());
+    error.status = response.status;
+    throw error;
+  }
   return response.json();
 }
 
@@ -383,7 +578,7 @@ async function get(path, { timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
 
 const SEARCHING_PHASE_TEXT = {
   building_index: "正在建立夸克模型库索引（首次约 40 秒）",
-  lookup: "正在夸克模型库 1/2 查找完全同名文件",
+  lookup: "正在全部夸克模型库中查找完全同名文件",
   verify: "已找到同名文件，正在核对分享目录",
 };
 
@@ -397,13 +592,18 @@ function downloadJobsHtml(jobs, nodeJobs = [...nodeActivities.values()]) {
       <div class="fm-download-job-info"><strong>${escapeHtml(job.filename)}</strong><span>${escapeHtml(downloadStatusText(job))}</span></div>
       <div class="fm-download-controls">${downloadControlsHtml(job)}</div>
     </div>`).join("");
-  const pluginJobs = nodeJobs.map((job) => `
+  const pluginJobs = nodeJobs.map((job) => {
+    const percent = Math.max(0, Math.min(100, Number(job.progress) || 0));
+    const label = job.status === "completed" ? "已完成" : job.status === "failed" ? "失败" : `${percent}%`;
+    return `
     <div class="fm-download-job fm-download-${escapeHtml(job.status)}">
       <span class="fm-job-kind fm-job-node">节点</span>
-      <div class="fm-download-job-info"><strong>${escapeHtml(job.title)}</strong><span>${escapeHtml(job.message)}</span>
-        <div class="fm-install-progress ${job.status === "downloading" ? "active" : ""}"><i style="width:${Math.max(0, Math.min(100, Number(job.progress) || 0))}%"></i></div>
+      <div class="fm-download-job-info"><strong>${escapeHtml(job.title)}</strong>
+        <span class="fm-job-line"><em>${escapeHtml(job.message || "")}</em><b class="fm-job-percent">${escapeHtml(label)}</b></span>
+        <div class="fm-install-progress ${job.status === "downloading" ? "active" : ""}"><i style="width:${percent}%"></i></div>
       </div>
-    </div>`).join("");
+    </div>`;
+  }).join("");
   return `<section class="fm-download-jobs">${modelJobs}${pluginJobs}</section>`;
 }
 
@@ -464,6 +664,8 @@ async function refreshDownloadJobs() {
   try {
     const { jobs: allJobs = [] } = await get("/findmodels/download/jobs");
     settleDownloadButtons(allJobs);
+    // 节点安装任务的真实进度（百分比 + 当前阶段）先同步进 nodeActivities，再统一渲染
+    await refreshInstallJobs();
     // 已取消的任务不再显示（后端在下一次读取任务列表时也会把它移除）
     const jobs = allJobs.filter((job) => job.status !== "cancelled");
     panel.querySelector(".fm-downloads").innerHTML = downloadJobsHtml(jobs);
@@ -495,6 +697,7 @@ async function refreshDownloadJobs() {
         panel.querySelector(".fm-summary").textContent = `✗ ${job.filename} 下载失败：${job.error || "未知错误"}`;
       }
     }
+    applyInstallLabels();
   } catch (error) {
     // 速度/任务获取失败：明确告知“数值不可用、正在重试”，而不是让进度条静止不动又不解释
     const now = Date.now();
@@ -511,6 +714,708 @@ function startDownloadMonitor() {
   window.clearInterval(downloadMonitor);
   refreshDownloadJobs();
   downloadMonitor = window.setInterval(refreshDownloadJobs, 750);
+}
+
+// ---------------------------------------------------------------------------
+// 节点插件安装：后端跑后台任务，这里轮询真实进度并驱动界面更新
+// ---------------------------------------------------------------------------
+
+// 上一次 startPluginInstall 是否被用户主动取消：批量安装要靠它区分「取消」和「启动失败」
+let installCancelledByUser = false;
+
+async function startPluginInstall({
+  nodeType, packageId, pluginId, repoUrl, title, activityKey, button, restoreLabel, overwrite = false,
+}) {
+  const panel = ensurePanel();
+  const key = activityKey || packageId || repoUrl || nodeType;
+  const label = title || key;
+  // 上一轮的「已取消安装」/「镜像已切换」提示不要留到这次安装里
+  nodeToolbarNote(panel, "");
+  // 取消或失败时按钮要回到原样：在改文案之前先记住它
+  const originalLabel = button ? button.textContent : "";
+  // 不论是从缺失列表装还是粘地址装，都把这次要装的仓库地址显示出来
+  if (repoUrl) {
+    lastInstallUrl = String(repoUrl).trim();
+    renderInstallSource(panel, "");
+  }
+  const rescue = rescueModeEnabled(panel);
+  const payload = {
+    node_type: nodeType,
+    package_id: packageId || "",
+    // 救援模式只拉代码：不装依赖、不跑 install.py，插件以 .disabled 落盘
+    install_dependencies: rescue ? false : installDependenciesEnabled(panel),
+    mirror: nodeMirrorKey,
+    rescue,
+  };
+  if (pluginId) payload.plugin_id = pluginId;
+  if (repoUrl) payload.repo_url = repoUrl;
+
+  // 已经装过这个插件就先问一句：没点「覆盖安装」之前不建任务、不写任何目录。
+  // 静默覆盖正是重复节点的来源——同一批节点会被注册两遍。
+  installCancelledByUser = false;
+  let confirmed = Boolean(overwrite);
+  if (!confirmed) {
+    if (button && button.isConnected) {
+      button.disabled = true;
+      button.textContent = "正在检查已安装插件…";
+    }
+    const check = await precheckInstall(payload);
+    if (button && button.isConnected) {
+      button.disabled = false;
+      button.textContent = originalLabel;
+    }
+    if (check?.blocking) {
+      // 批量安装（工作流识别安装）里不弹确认框：那一路已经逐项预检过，命中重复就跳过，
+      // 中途弹模态会把整批卡住等人点。
+      if (bulkInstallInProgress) {
+        installCancelledByUser = true;
+        return null;
+      }
+      const proceed = await confirmOverwriteInstall(check);
+      if (!proceed) {
+        installCancelledByUser = true;
+        // 摘要栏会被下一次扫描整体重绘，所以结论同时落在工具条提示里（它只由显式调用改写）
+        const message = `已取消安装：${check.title || label} 已存在（${installConflictSummary(check)}），未创建重复目录。`;
+        nodeToolbarNote(panel, message, "note");
+        panel.querySelector(".fm-summary").textContent = `✗ ${message}`;
+        await loadInstalledPlugins({ force: true });
+        return null;
+      }
+      confirmed = true;
+    }
+  }
+  payload.overwrite = confirmed;
+
+  // 这次安装接管缺失节点页的进度条：点了就开始显示，从 0% 起
+  primaryInstallKey = key;
+  primaryInstallJobId = "";
+  if (button) {
+    button.disabled = true;
+    button.textContent = "正在启动安装…";
+    button.dataset.defaultLabel = button.dataset.defaultLabel || "安装或更新插件";
+  }
+  nodeActivities.set(key, {
+    title: label,
+    status: "downloading",
+    progress: 0,
+    percent: 0,
+    stage: "resolve",
+    stageLabel: "解析仓库",
+    message: "正在准备安装…",
+  });
+  renderNodeInstallProgress();
+  // 新任务开始时收掉上一轮那条「节点安装完成。」，免得边装边亮着旧提醒
+  hideInstallDone(panel);
+  await refreshDownloadJobs();
+  try {
+    const response = await post("/findnodes/install", payload, { timeoutMs: 60000 });
+    const job = response.job || {};
+    if (!job.id) throw new Error(response.message || "后端没有返回安装任务，请重启 ComfyUI 后重试");
+    installTrackers.set(job.id, {
+      activityKey: key,
+      title: job.title || label,
+      nodeType: nodeType || "",
+      pluginId: pluginId || "",
+      button,
+      restoreLabel: restoreLabel || "",
+      settled: false,
+    });
+    nodeActivities.set(key, {
+      title: job.title || label,
+      status: "downloading",
+      progress: Number(job.progress) || 0,
+      percent: Number(job.progress) || 0,
+      stage: job.stage || "resolve",
+      stageLabel: job.stage_label || "",
+      message: job.message || "正在安装…",
+      jobId: job.id,
+    });
+    primaryInstallJobId = job.id;
+    if (button && button.isConnected) button.textContent = `安装中 ${Number(job.progress) || 0}%`;
+    renderNodeInstallProgress();
+    await refreshDownloadJobs();
+    return job;
+  } catch (error) {
+    nodeActivities.set(key, {
+      title: label,
+      status: "failed",
+      progress: 0,
+      percent: 0,
+      stage: "resolve",
+      stageLabel: "",
+      message: `安装失败：${requestErrorText(error)}`,
+      finishedAt: Date.now(),
+    });
+    if (button && button.isConnected) {
+      button.disabled = false;
+      button.textContent = restoreLabel || "安装失败，重试";
+    }
+    panel.querySelector(".fm-summary").textContent = `✗ 插件安装未启动：${requestErrorText(error)}`;
+    renderNodeInstallProgress();
+    await refreshDownloadJobs();
+    return null;
+  }
+}
+
+async function waitForInstallJob(jobId, timeoutMs = 1800000) {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < timeoutMs) {
+    await new Promise((resolve) => window.setTimeout(resolve, 700));
+    try {
+      const data = await get("/findnodes/install/jobs", { timeoutMs: 20000 });
+      const job = (data.jobs || []).find((item) => item.id === jobId);
+      if (!job) return null;
+      if (job.status === "completed" || job.status === "failed") return job;
+    } catch (error) {
+      // 轮询失败（例如后端正在重启）不作结论，继续等
+    }
+  }
+  return null;
+}
+
+// 把后端任务状态同步到任务列表 / 按钮；完成时自动收尾
+async function refreshInstallJobs() {
+  const panel = document.getElementById("find-models-panel");
+  if (!panel) return;
+  pruneNodeActivities();
+  if (!installTrackers.size) return;
+  let data;
+  try {
+    data = await get("/findnodes/install/jobs", { timeoutMs: 20000 });
+  } catch (error) {
+    return;
+  }
+  for (const job of data.jobs || []) {
+    const tracker = installTrackers.get(job.id);
+    if (!tracker || tracker.settled) continue;
+    const percent = Math.max(0, Math.min(100, Number(job.progress) || 0));
+    if (job.status === "running" || job.status === "queued") {
+      nodeActivities.set(tracker.activityKey, {
+        title: job.title || tracker.title,
+        status: "downloading",
+        progress: percent,
+        percent,
+        stage: job.stage || "",
+        stageLabel: job.stage_label || "",
+        message: job.message || "正在安装…",
+        jobId: job.id,
+      });
+      if (tracker.button && tracker.button.isConnected) tracker.button.textContent = `安装中 ${percent}%`;
+      continue;
+    }
+    if (job.status !== "completed" && job.status !== "failed") continue;
+    tracker.settled = true;
+    tracker.finishedAt = Date.now();
+    if (job.status === "completed") {
+      await finishPluginInstall(job, tracker);
+    } else {
+      nodeActivities.set(tracker.activityKey, {
+        title: job.title || tracker.title,
+        status: "failed",
+        progress: percent,
+        percent,
+        stage: job.stage || "",
+        stageLabel: job.stage_label || "",
+        message: job.message || "安装失败",
+        jobId: job.id,
+        finishedAt: Date.now(),
+      });
+      if (tracker.button && tracker.button.isConnected) {
+        if (tracker.restoreLabel) {
+          tracker.button.disabled = false;
+          tracker.button.textContent = tracker.restoreLabel;
+        } else {
+          tracker.button.disabled = false;
+          tracker.button.textContent = "安装失败，重试";
+        }
+      }
+      panel.querySelector(".fm-summary").textContent =
+        `✗ ${job.message || `${job.title || tracker.title} 安装失败：${job.error || "未知错误"}`}`
+        + (job.log_tail ? "（完整日志：ComfyUI 控制台 / 任务详情）" : "");
+    }
+  }
+  // 一轮轮询结束后统一刷新缺失节点页的进度条，避免每个任务都重绘一次
+  renderNodeInstallProgress();
+}
+
+// 结束的安装记录保留半小时后清出列表，避免任务页签越积越长
+function pruneNodeActivities() {
+  const cutoff = Date.now() - 1800000;
+  for (const [key, activity] of nodeActivities) {
+    if (activity.finishedAt && activity.finishedAt < cutoff) nodeActivities.delete(key);
+  }
+  for (const [jobId, tracker] of installTrackers) {
+    if (tracker.finishedAt && tracker.finishedAt < cutoff) installTrackers.delete(jobId);
+  }
+}
+
+// 扫描重绘会替换掉按钮节点：这里按插件 id 把“安装中 62%”重新贴回新按钮上
+function applyInstallLabels() {
+  const panel = document.getElementById("find-models-panel");
+  if (!panel) return;
+  for (const tracker of installTrackers.values()) {
+    if (tracker.settled) continue;
+    let button = tracker.button && tracker.button.isConnected ? tracker.button : null;
+    if (!button && tracker.pluginId) {
+      button = panel.querySelector(`[data-node-install="${tracker.pluginId}"]`);
+      if (button) tracker.button = button;
+    }
+    if (!button) continue;
+    const activity = nodeActivities.get(tracker.activityKey);
+    button.disabled = true;
+    button.textContent = `安装中 ${Math.max(0, Math.min(100, Number(activity?.percent) || 0))}%`;
+  }
+  renderNodeInstallProgress();
+}
+
+// ---------------------------------------------------------------------------
+// 缺失节点页的绿色安装进度条
+// 数据源只有一处：nodeActivities（后端 job 的 progress/message/stage_label）。
+// 所以这里不做任何“假装在动”的动画：没有任务就不显示，任务结束就停在终态。
+// ---------------------------------------------------------------------------
+
+const NODE_PROGRESS_DONE_HOLD_MS = 10000;
+
+// 自定义仓库地址回显：提交后输入框会被清空，粘过的地址必须还留在窗口里
+let lastInstallUrl = "";
+
+// 「节点安装完成。」提醒：只有安装任务真正 ended 为 completed 才出现，20 秒后自动收起
+const INSTALL_DONE_HOLD_MS = 20000;
+let installDoneTimer = null;
+
+function renderInstallSource(panel, liveValue) {
+  const box = panel.querySelector("[data-install-source]");
+  const value = panel.querySelector("[data-install-source-value]");
+  if (!box || !value) return;
+  // 正在输入时显示输入框里的内容，框被清空后回落到最近一次提交的地址
+  const text = String(liveValue || "").trim() || lastInstallUrl;
+  box.hidden = !text;
+  value.textContent = text;
+  value.title = text;
+}
+
+function hideInstallDone(panel) {
+  const box = panel.querySelector("[data-install-done]");
+  if (box) {
+    box.hidden = true;
+    delete box.dataset.jobId;
+  }
+  if (installDoneTimer) clearTimeout(installDoneTimer);
+  installDoneTimer = null;
+}
+
+function showInstallDone(panel, { jobId = null, detail = "" } = {}) {
+  const box = panel.querySelector("[data-install-done]");
+  if (!box) return;
+  // 同一个任务只提醒一次：轮询重复回调时不会反复闪
+  if (jobId && box.dataset.jobId === String(jobId)) return;
+  box.dataset.jobId = jobId === null || jobId === undefined ? "" : String(jobId);
+  const detailBox = box.querySelector("[data-install-done-detail]");
+  if (detailBox) detailBox.textContent = detail;
+  box.hidden = false;
+  // 先清掉上一轮的计时，免得旧定时器把新提醒提前收走
+  if (installDoneTimer) clearTimeout(installDoneTimer);
+  installDoneTimer = setTimeout(() => hideInstallDone(panel), INSTALL_DONE_HOLD_MS);
+}
+
+function updateInstallDoneDetail(panel, text) {
+  const box = panel.querySelector("[data-install-done]");
+  if (!box || box.hidden) return;
+  const detail = box.querySelector("[data-install-done-detail]");
+  if (detail) detail.textContent = text;
+}
+
+function nodeProgressTarget() {
+  const panel = document.getElementById("find-models-panel");
+  if (!panel) return null;
+  // 进度显示被拆成两处：插件名在安装选项卡片内（说明与自定义输入之间），轨道在卡片下方。
+  return {
+    head: panel.querySelector("[data-node-progress-head]"),
+    box: panel.querySelector("[data-node-progress]"),
+  };
+}
+
+function renderNodeInstallProgress() {
+  const targets = nodeProgressTarget();
+  if (!targets) return;
+  const { head, box } = targets;
+  const hide = () => {
+    if (head) head.hidden = true;
+    if (box) box.hidden = true;
+  };
+  const activity = primaryInstallKey ? nodeActivities.get(primaryInstallKey) : null;
+  if (!activity || !primaryInstallKey) {
+    hide();
+    return;
+  }
+  const finished = activity.status === "completed" || activity.status === "failed";
+  // 完成态只停一会儿，之后收起，免得一直占着位置让人以为还在装
+  if (finished && activity.finishedAt && Date.now() - activity.finishedAt > NODE_PROGRESS_DONE_HOLD_MS) {
+    hide();
+    return;
+  }
+  const percent = Math.max(0, Math.min(100, Number(activity.percent) || 0));
+  const done = activity.status === "completed";
+  const failed = activity.status === "failed";
+  // 名称行与轨道是两个兄弟节点，状态类必须同时打上去，颜色才不会只变一半
+  for (const node of [head, box]) {
+    if (!node) continue;
+    node.hidden = false;
+    node.classList.toggle("is-active", !finished);
+    node.classList.toggle("is-done", done);
+    node.classList.toggle("is-failed", failed);
+  }
+
+  const title = head ? head.querySelector("[data-node-progress-title]") : null;
+  if (title) title.textContent = activity.title || "插件安装";
+  const rawMessage = String(activity.message || "").trim();
+  const step = head ? head.querySelector("[data-node-progress-step]") : null;
+  if (step) {
+    // 进行中显示后端上报的当前步骤；克隆阶段的原话带「：61%」，右侧已有同一个数字，去掉重复
+    const stepText = rawMessage.replace(/[：:\s]*\d{1,3}%\s*$/, "").trim();
+    step.textContent = done
+      ? "已完成"
+      : failed
+        ? (activity.stageLabel ? `阶段：${activity.stageLabel}` : "安装失败")
+        : (stepText || "正在安装…");
+    step.title = rawMessage;
+  }
+  // 百分比跟着轨道走：显示在绿色进度条右端，与填充长度同一个视觉基线
+  const percentText = box ? box.querySelector("[data-node-progress-percent]") : null;
+  if (percentText) percentText.textContent = done ? "100%" : `${percent}%`;
+  const track = box ? box.querySelector("[data-node-progress-track]") : null;
+  if (track) track.setAttribute("aria-valuenow", String(done ? 100 : percent));
+  const fill = box ? box.querySelector("[data-node-progress-fill]") : null;
+  if (fill) fill.style.width = `${done ? 100 : percent}%`;
+  const note = box ? box.querySelector("[data-node-progress-note]") : null;
+  if (note) {
+    const text = done
+      ? `✓ ${activity.message || "安装完成"}`
+      : failed
+        ? `✗ ${activity.message || "安装失败"}`
+        : "";
+    note.textContent = text;
+    note.hidden = !text;
+  }
+}
+
+async function finishPluginInstall(job, tracker) {
+  const panel = ensurePanel();
+  const action = job.result?.action === "updated" ? "更新" : "安装";
+  const rescued = Boolean(job.result?.rescue);
+  const title = job.title || tracker.title;
+  const conflicts = job.result?.new_conflicts?.length || 0;
+  // 结果文案以后端为准：`<名> 安装完成 · 耗时 Xs · 依赖 N 个`，界面不再自己拼句子
+  const doneText = job.message || `${title} ${action}完成`;
+  // 救援模式安装出来的是禁用目录，节点仍然缺失，不能当作已解决
+  if (!rescued) resolvedNodePackages.add(tracker.activityKey);
+  nodeActivities.set(tracker.activityKey, {
+    title,
+    status: "completed",
+    progress: 100,
+    percent: 100,
+    stage: "done",
+    stageLabel: "完成",
+    message: rescued ? `${doneText}（插件已禁用，需手动改名启用）` : `${doneText} · 正在加载到当前会话`,
+    jobId: job.id,
+    finishedAt: Date.now(),
+  });
+  // 进度条先走到 100% 并变绿，再跟随后面的热加载结果更新说明文字
+  renderNodeInstallProgress();
+  if (tracker.button && tracker.button.isConnected) {
+    if (tracker.restoreLabel) {
+      tracker.button.disabled = false;
+      tracker.button.textContent = tracker.restoreLabel;
+    } else {
+      tracker.button.disabled = true;
+      tracker.button.textContent = `${action}已完成`;
+    }
+  }
+  panel.querySelector(".fm-summary").textContent =
+    `✓ ${doneText}`
+    + (rescued ? "（救援模式：插件以 .disabled 落盘，未安装依赖，需手动改名启用）" : "")
+    + (conflicts ? `，发现 ${conflicts} 个新增依赖冲突，请查看终端` : "")
+    + "；页面状态已刷新。";
+  // 「节点安装完成。」提醒：只有任务真的 ended 为 completed 且不是救援模式才触发，
+  // 失败（status=failed）与救援模式（禁用落盘）都不会走到这里
+  if (!rescued) showInstallDone(panel, { jobId: job.id, detail: title });
+  // 与模型下载完成一致：立即重绘并重新扫描，不需要用户手动刷新
+  if (lastResult) render(lastResult);
+  await refreshDownloadJobs();
+  // 装完重新读一次目录：新插件若与已有目录撞名/同源，重复提示会立刻跟上
+  void loadInstalledPlugins({ force: true });
+  scheduleScan(0, true);
+  scheduleEnrichedScan();
+  if (rescued) {
+    // 禁用状态的插件（.disabled）不会被加载，热加载也没有意义
+    return;
+  }
+  if (conflicts) {
+    // 冲突说明插件没被启用，热加载同样会失败，先把原因留在界面上
+    updateInstallDoneDetail(panel, `${title} · 发现 ${conflicts} 个依赖冲突，插件未启用`);
+    return;
+  }
+  if (bulkInstallInProgress) return;
+  // 不重启 ComfyUI：重启会掐断 WebSocket、把画布上的节点刷成红色，未保存的工作流也会丢。
+  // 改成让后端把插件 import 进当前进程，前端补注册节点定义，并把红色占位节点就地重建。
+  const outcome = await activateInstalledPlugins(
+    [{ path: job.result?.path, nodeTypes: nodeTypesForTracker(tracker), title }],
+    { panel },
+  );
+  if (!outcome.text) return;
+  const activity = nodeActivities.get(tracker.activityKey);
+  if (activity) {
+    activity.message = `${doneText} · ${outcome.text}`;
+    nodeActivities.set(tracker.activityKey, activity);
+    renderNodeInstallProgress();
+  }
+  const summary = panel.querySelector(".fm-summary");
+  if (summary) summary.textContent = `✓ ${doneText} · ${outcome.text}`;
+  await refreshDownloadJobs();
+  if (lastResult) render(lastResult);
+  scheduleScan(0, true);
+}
+
+// ---------------------------------------------------------------------------
+// 安装后热加载：不重启 ComfyUI，让新节点在当前页面直接可用
+// ---------------------------------------------------------------------------
+
+// 一个安装任务关心的节点类型：优先用缺失清单里的整包类型，退回任务自带的那个
+function nodeTypesForTracker(tracker) {
+  const key = String(tracker?.activityKey || "");
+  const types = [];
+  const packages = lastResult?.missing_node_packages || [];
+  const match = packages.find(
+    (item) => String(item.id || "") === key || (item.node_types || []).includes(key),
+  );
+  for (const type of match?.node_types || []) if (type) types.push(String(type));
+  if (tracker?.nodeType && !types.includes(String(tracker.nodeType))) types.push(String(tracker.nodeType));
+  return types;
+}
+
+// 只取这次新增的节点定义：/object_info 全量有两三兆，逐个按类型拿更省
+async function fetchNodeDefinitions(types) {
+  const definitions = {};
+  const unique = [...new Set((types || []).filter(Boolean))];
+  await Promise.all(unique.map(async (type) => {
+    try {
+      const response = await fetch(`/object_info/${encodeURIComponent(type)}`, { cache: "no-store" });
+      if (!response.ok) return;
+      const data = await response.json();
+      if (data?.[type]) definitions[type] = data[type];
+    } catch (error) {
+      console.debug("[ComfyUI_FindModels] 读取节点定义失败", type, error);
+    }
+  }));
+  return definitions;
+}
+
+// 增量注册等价于启动时前端拿到 /object_info 所做的注册，只是不再整页重载
+async function registerNodeDefinitions(definitions) {
+  const types = Object.keys(definitions);
+  const comfyApp = window.app;
+  if (!types.length || !comfyApp) return 0;
+  if (typeof comfyApp.registerNodesFromDefs !== "function") return 0;
+  try {
+    await comfyApp.registerNodesFromDefs(definitions);
+    return types.length;
+  } catch (error) {
+    console.debug("[ComfyUI_FindModels] 注册节点定义失败", error);
+    return 0;
+  }
+}
+
+function collectGraphs(graph) {
+  const graphs = [];
+  const seen = new Set();
+  const walk = (current) => {
+    if (!current || seen.has(current)) return;
+    seen.add(current);
+    graphs.push(current);
+    const subgraphs = current.subgraphs;
+    if (subgraphs && typeof subgraphs.values === "function") {
+      for (const sub of subgraphs.values()) walk(sub);
+    } else if (Array.isArray(subgraphs)) {
+      for (const sub of subgraphs) walk(sub);
+    }
+  };
+  walk(graph);
+  return graphs;
+}
+
+function graphLinkList(graph) {
+  const links = graph?.links;
+  if (!links) return [];
+  if (typeof links.values === "function") return [...links.values()];
+  return Object.values(links);
+}
+
+/**
+ * 把红色占位节点就地换成真实节点。
+ *
+ * 缺类型时前端会用 `last_serialization` 建一个 has_errors=true 的占位 LGraphNode，
+ * 连线、widget 值都还在它身上。定义补注册后按同一份序列化数据重建节点，再把 link id
+ * 挂回新节点的槽位（节点 id 不变，所以图里的连线不需要改指向）。
+ * 失败就原样返回 false，绝不半途修改图结构。
+ */
+function repairMissingNode(graph, node, definitions) {
+  const type = String(node?.type || "");
+  if (!type || !definitions[type]) return false;
+  if (!node.has_errors) return false;
+  // 真实节点带 nodeData；占位节点没有，用它区分，避免误改正常节点
+  if (node.constructor?.nodeData) return false;
+  const create = window.LiteGraph?.createNode;
+  if (typeof create !== "function") return false;
+  const nodes = Array.isArray(graph?._nodes) ? graph._nodes : null;
+  const index = nodes ? nodes.indexOf(node) : -1;
+  if (index < 0) return false;
+
+  const serialized = node.last_serialization || null;
+  let fresh = null;
+  try {
+    fresh = create(type);
+  } catch (error) {
+    console.debug("[ComfyUI_FindModels] 创建节点失败", type, error);
+    return false;
+  }
+  if (!fresh) return false;
+  if (serialized) {
+    try {
+      fresh.configure(serialized);
+    } catch (error) {
+      // configure 抛错说明这份序列化与当前定义不兼容，宁可不改，也不留半个节点
+      console.debug("[ComfyUI_FindModels] 恢复节点数据失败", type, error);
+      return false;
+    }
+  }
+
+  const values = serialized?.widgets_values;
+  if (Array.isArray(values)) {
+    (fresh.widgets || []).forEach((widget, widgetIndex) => {
+      if (widgetIndex < values.length) {
+        try { widget.value = values[widgetIndex]; } catch (error) { /* 控件只读就跳过 */ }
+      }
+    });
+  }
+
+  const attached = graphLinkList(graph)
+    .filter((link) => String(link.origin_id) === String(node.id) || String(link.target_id) === String(node.id))
+    .map((link) => ({
+      id: link.id,
+      output: String(link.origin_id) === String(node.id) ? Number(link.origin_slot) : -1,
+      input: String(link.target_id) === String(node.id) ? Number(link.target_slot) : -1,
+    }));
+
+  // 新定义比旧占位节点少槽位（插件改过接口）时宁可不动，也不能把连线挂空掉
+  const slotMissing = attached.some((link) => (link.output >= 0 && !fresh.outputs?.[link.output])
+    || (link.input >= 0 && !fresh.inputs?.[link.input]));
+  if (slotMissing) return false;
+
+  fresh.id = node.id;
+  fresh.pos = [node.pos[0], node.pos[1]];
+  if (node.size) fresh.size = [node.size[0], node.size[1]];
+  if (node.title) fresh.title = node.title;
+  if (node.color) fresh.color = node.color;
+  if (node.bgcolor) fresh.bgcolor = node.bgcolor;
+  fresh.mode = node.mode;
+  fresh.flags = { ...(node.flags || {}) };
+  fresh.has_errors = false;
+
+  for (const link of attached) {
+    if (link.output >= 0 && fresh.outputs?.[link.output]) {
+      const slot = fresh.outputs[link.output];
+      slot.links = Array.isArray(slot.links) ? slot.links : [];
+      if (!slot.links.includes(link.id)) slot.links.push(link.id);
+    }
+    if (link.input >= 0 && fresh.inputs?.[link.input]) {
+      fresh.inputs[link.input].link = link.id;
+    }
+  }
+
+  // 直接换对象引用：走 graph.remove 会连带删掉该节点的所有连线
+  nodes[index] = fresh;
+  if (graph._nodes_by_id) graph._nodes_by_id[fresh.id] = fresh;
+  node.graph = null;
+  fresh.graph = graph;
+  try { graph.updateExecutionOrder?.(); } catch (error) { /* 老版本没有这个方法 */ }
+  try { graph.setDirtyCanvas?.(true, true); } catch (error) { /* 无画布时忽略 */ }
+  return true;
+}
+
+// 返回成功重建的节点数；单个节点失败只记日志，不影响其它节点
+function repairMissingNodeInstances(definitions) {
+  const comfyApp = window.app;
+  const root = comfyApp?.graph;
+  if (!root || !Object.keys(definitions).length) return 0;
+  let repaired = 0;
+  for (const graph of collectGraphs(root)) {
+    for (const node of [...(graph._nodes || [])]) {
+      const type = String(node?.type || "");
+      if (!definitions[type] || !node.has_errors) continue;
+      try {
+        if (repairMissingNode(graph, node, definitions)) repaired += 1;
+      } catch (error) {
+        console.debug("[ComfyUI_FindModels] 重建占位节点失败", type, error);
+      }
+    }
+  }
+  return repaired;
+}
+
+/**
+ * 让刚装好的插件在当前会话生效。
+ *
+ * `entries` 每项是 `{ path, nodeTypes, title }`。流程：后端 import 插件 → 前端增量注册定义
+ * → 画布上的红色占位节点就地重建。失败不重启，只把原因写回界面。
+ */
+async function activateInstalledPlugins(entries, { panel } = {}) {
+  const panelRef = panel || ensurePanel();
+  const summary = panelRef?.querySelector(".fm-summary");
+  const usable = (entries || []).filter((entry) => entry?.path);
+  const outcome = { activated: 0, already: 0, registered: 0, repaired: 0, failed: [], text: "" };
+  if (!usable.length) return outcome;
+
+  const types = [];
+  for (const entry of usable) {
+    try {
+      if (summary) summary.textContent = `✓ ${entry.title || "插件"} 已安装，正在加载到当前会话…`;
+      const response = await post(
+        "/findnodes/activate",
+        { path: entry.path, node_types: entry.nodeTypes || [] },
+        { timeoutMs: 240000 },
+      );
+      const status = String(response?.status || "");
+      for (const type of [...(response?.new_node_types || []), ...(entry.nodeTypes || [])]) {
+        if (type) types.push(String(type));
+      }
+      if (status === "activated") outcome.activated += 1;
+      else if (status === "already") outcome.already += 1;
+      else outcome.failed.push(`${entry.title || "插件"}：${response?.reason || status || "无法加载"}`);
+    } catch (error) {
+      outcome.failed.push(`${entry.title || "插件"}：${requestErrorText(error)}`);
+    }
+  }
+
+  const definitions = await fetchNodeDefinitions(types);
+  const supported = typeof window.app?.registerNodesFromDefs === "function";
+  outcome.registered = await registerNodeDefinitions(definitions);
+  outcome.repaired = repairMissingNodeInstances(definitions);
+
+  const parts = [];
+  if (outcome.registered) parts.push(`新节点已在当前页面可用（${outcome.registered} 个定义）`);
+  if (outcome.repaired) parts.push(`画布上 ${outcome.repaired} 个红色节点已恢复`);
+  if (!outcome.registered && (outcome.activated || outcome.already)) {
+    parts.push(
+      supported
+        ? "节点定义注册失败，重启 ComfyUI 后才会出现在节点列表里"
+        : "当前前端不支持热注册节点，重启 ComfyUI 后才会出现在节点列表里",
+    );
+  }
+  if (outcome.failed.length) {
+    parts.push(`${outcome.failed.join("；")}（重启 ComfyUI 后可用）`);
+  }
+  outcome.text = parts.join("；");
+  return outcome;
 }
 
 function findTargetWidget(node, model) {
@@ -573,7 +1478,9 @@ function replaceModelValue(value, target, replacement) {
 async function applyMatch(model) {
   const numericId = Number(model.node_id);
   const node = app.graph?.getNodeById?.(Number.isNaN(numericId) ? model.node_id : numericId)
-    || app.graph?._nodes?.find((item) => String(item.id) === String(model.node_id));
+    || app.graph?._nodes?.find((item) => String(item.id) === String(model.node_id))
+    // 子图内部节点的 id 是「容器id:内部id」，rootGraph 里找不到，得递归一层
+    || collectGraphNodes(app.graph).find((entry) => entry.id === String(model.node_id))?.node;
   const widget = findTargetWidget(node, model);
   if (!node || !widget || !model.match?.name) return false;
 
@@ -672,10 +1579,39 @@ async function refreshNodeCombos(reason, { force = false } = {}) {
 }
 
 // 扫描用的是服务端最新的文件列表；若前端下拉缺了服务端已装的文件，就重载一次节点定义。
-async function syncCombosWithScan(models) {
+// 后端返回的 stale_options 是「文件确实在、写法逐字一致、只是前端选项是旧的」那一类：
+// 这类不能靠 reloadNodeDefs（它不重写已创建控件的 options.values），要按前端自己的
+// addToComboValues 语义把值补进控件选项，红框与内置「工作流总览」的缺失提示才会立刻消失。
+const attemptedStaleCombos = new Set();
+
+function adoptStaleComboValues(staleOptions) {
+  let adopted = 0;
+  for (const item of Array.isArray(staleOptions) ? staleOptions : []) {
+    if (!item || !item.widget || !item.name) continue;
+    const key = `${item.node_id}:${item.widget}:${item.name}`;
+    if (attemptedStaleCombos.has(key)) continue;
+    const node = (app.graph?._nodes || []).find((candidate) => String(candidate.id) === String(item.node_id))
+      || collectGraphNodes(app.graph, "", new Set())
+        .find((entry) => String(entry.id) === String(item.node_id))?.node;
+    const widget = (node?.widgets || []).find((candidate) => candidate.name === item.widget);
+    const values = widget?.options?.values;
+    if (!widget || !Array.isArray(values)) continue;
+    attemptedStaleCombos.add(key);
+    if (values.includes(item.name)) continue;
+    values.push(item.name);
+    adopted += 1;
+  }
+  return adopted;
+}
+
+async function syncCombosWithScan(models, staleOptions = []) {
+  const adopted = adoptStaleComboValues(staleOptions);
+  if (adopted) {
+    console.info(`[ComfyUI_FindModels] 已把 ${adopted} 个后端确认存在的模型补进控件下拉选项`);
+  }
   const stale = staleComboEntries(models);
   if (!stale.length) return false;
-  return refreshNodeCombos(`scan: ${stale.slice(0, 3).join(", ")}`);
+  return refreshNodeCombos(`scan: ${[...new Set(stale)].slice(0, 3).join(", ")}`);
 }
 
 // 后端已确认“文件就在该节点的模型目录里（含嵌套子目录）且可加载”的引用：把控件改指向真实相对路径。
@@ -741,7 +1677,13 @@ function relinkNoticeHtml() {
 function localElsewhereHtml(model) {
   const hints = model.local_elsewhere || [];
   if (!hints.length) return "";
-  return `<div class="fm-local-elsewhere"><span>本机其他位置有同名文件，但该节点读不到，未自动处理：</span>${hints.map((item) => `
+  const category = model.category && model.category !== "unknown"
+    ? `models/${escapeHtml(model.category)}`
+    : "该节点自己的模型目录";
+  const lead = model.official_missing
+    ? `本机有同名文件，但当前取值不在节点下拉列表里（节点读取 ${category}，放错目录就加载不到）：`
+    : "本机其他位置有同名文件，但该节点读不到，未自动处理：";
+  return `<div class="fm-local-elsewhere"><span>${lead}</span>${hints.map((item) => `
     <span title="${escapeHtml(item.path)}">${escapeHtml(item.relative)} · ${formatSize(item.size)}${item.valid ? "" : " · 文件校验未通过"}</span>`).join("")}</div>`;
 }
 
@@ -800,14 +1742,25 @@ function officialSourceHtml(model) {
 function externalCandidatesHtml(model) {
   const candidates = model.external_candidates || [];
   if (!candidates.length) return "";
+  const knownCategory = model.category !== "unknown";
+  const transferAttrs = (item) => `data-name="${escapeHtml(model.name)}" data-category="${escapeHtml(model.category)}"
+        data-node-id="${escapeHtml(model.node_id)}" data-widget="${escapeHtml(model.widget)}"
+        data-source-path="${escapeHtml(item.path)}"`;
   return `<div class="fm-external-candidates">${candidates.map((item) => `
     <div class="fm-source fm-external-source">
-      <span>外部模型库 · ${escapeHtml(item.path)} · ${formatSize(item.size)}</span>
-      ${model.category === "unknown" ? '<span class="fm-target-warning">未能从节点注册信息或外部目录识别官方模型分类，请检查该节点插件的模型目录注册。</span>' : `<button class="fm-external-move" data-external-move="${escapeHtml(item.path)}"
-        data-name="${escapeHtml(model.name)}" data-category="${escapeHtml(model.category)}"
-        data-node-id="${escapeHtml(model.node_id)}" data-widget="${escapeHtml(model.widget)}">
-        剪切到模型目录
-      </button>`}
+      <span class="fm-external-path">外部模型库 · ${escapeHtml(item.path)} · ${formatSize(item.size)}</span>
+      ${knownCategory ? `<span class="fm-external-actions">
+        <button class="fm-external-move" data-external-move="${escapeHtml(item.path)}" ${transferAttrs(item)}
+          title="把文件移进模型目录，外部目录里不再保留">剪切到模型目录</button>
+        <button class="fm-external-copy" data-external-copy="${escapeHtml(item.path)}" ${transferAttrs(item)}
+          title="复制一份到模型目录，外部目录里的原文件保留">复制到模型目录</button>
+        <button class="fm-external-reveal" data-external-reveal="${escapeHtml(item.path)}"
+          title="在资源管理器中选中这个文件">定位到当前模型</button>
+      </span>` : `<span class="fm-target-warning">未能从节点注册信息或外部目录识别官方模型分类，请检查该节点插件的模型目录注册。</span>
+      <span class="fm-external-actions">
+        <button class="fm-external-reveal" data-external-reveal="${escapeHtml(item.path)}"
+          title="在资源管理器中选中这个文件">定位到当前模型</button>
+      </span>`}
     </div>`).join("")}</div>`;
 }
 
@@ -830,18 +1783,30 @@ function describeQuarkIndex(state) {
 function modelCardHtml(model) {
   try {
     const confidence = Number(model.match?.confidence);
-    const exactLocalMatch = model.match?.reason === "exact_filename" && confidence >= 0.99;
+    const suggestion = model.match?.name ? model.match : null;
+    const reason = String(model.match?.reason || "");
+    const percent = Number.isFinite(confidence) ? `${Math.round(confidence * 100)}%` : "";
+    const reasonText = !suggestion ? "" : reason === "path_spelling"
+      // 文件在磁盘上、节点也能读，只是这个写法不在下拉选项里（\\ 与 / 之差），
+      // ComfyUI 的组合框按字面比对，所以给出一键改成选项里那个写法。
+      ? `写法不在下拉选项里：文件确实在磁盘上，改成 ${suggestion.name} 即可`
+      : reason === "category_mismatch"
+      ? `文件在 ${suggestion.category} 目录里，可一键指向`
+      : `本地模型候选：${suggestion.name}${percent ? ` (${percent})` : ""}`;
+    const applyText = reason === "path_spelling"
+      ? "改用正确写法"
+      : reason === "category_mismatch" ? "指向该目录文件" : "加载本地模型";
     return `
       <article class="fm-item fm-model-card fm-${escapeHtml(model.status || "missing")}">
         <div class="fm-item-title"><span class="fm-status-icon">${model.status === "missing" ? "!" : "↻"}</span><strong title="${escapeHtml(model.name)}">${escapeHtml(model.name)}</strong><button class="fm-copy-name" data-copy-model-name="${escapeHtml(model.name)}" title="复制模型名称">⧉</button></div>
         <div class="fm-meta"><span class="fm-badge">${escapeHtml(model.category || "unknown")}</span><span>${escapeHtml(model.official_missing ? "工作流总览判定缺失" : statusText(model.status))}</span><span>${referenceText(model)}</span><span data-model-size>大小：${formatSize(model.size)}</span></div>
-        ${exactLocalMatch ? `<div class="fm-match">本地模型候选：${escapeHtml(model.match.name)} (99%)</div>` : ""}
+        ${reasonText ? `<div class="fm-match">${escapeHtml(reasonText)}</div>` : ""}
         ${externalCandidatesHtml(model)}
         ${localElsewhereHtml(model)}
         <div class="fm-sources">${officialSourceHtml(model)}</div>
         <div class="fm-item-actions fm-model-actions">
           ${model.node_id ? `<button data-locate-node="${escapeHtml(model.node_id)}">定位引用节点</button>` : ""}
-          ${exactLocalMatch && model.match?.auto_apply ? `<button class="fm-local-load" data-apply="${escapeHtml(model.node_id)}:${escapeHtml(model.widget)}">加载本地模型</button>` : ""}
+          ${suggestion && model.match?.auto_apply && !model.official_missing ? `<button class="fm-local-load" data-apply="${escapeHtml(model.node_id)}:${escapeHtml(model.widget)}">${escapeHtml(applyText)}</button>` : ""}
           <button data-source="${escapeHtml(model.name)}">查找下载来源</button>
         </div>
       </article>`;
@@ -855,22 +1820,609 @@ function modelCardHtml(model) {
   }
 }
 
+function repoRowHtml(repoId, meta = {}) {
+  const repo = String(repoId || "").replace(/^\/+|\/+$/g, "");
+  if (!repo) return "";
+  // 镜像只有页签顶部一处配置；这里只显示继承来的来源，不单独提供节点级选择
+  const mirror = currentMirror();
+  const target = mirrorUrl(mirror, repo);
+  return `<div class="fm-node-repo">
+      <span class="fm-node-repo-label" data-node-repo-mirror title="镜像在页签顶部统一设置，此处跟随">${escapeHtml(mirror.label)}</span>
+      <code class="fm-node-repo-name" title="${escapeHtml(repo)}">${escapeHtml(repo)}</code>
+      <button class="fm-copy-name fm-copy-repo" data-copy-repo="${escapeHtml(target)}"
+        title="复制${escapeHtml(mirror.label)}链接：${escapeHtml(target)}"></button>
+    </div>`;
+}
+
+function repoMetaHtml(meta = {}) {
+  return Number(meta.stars) > 0 ? `<span class="fm-repo-stars">★ ${meta.stars}</span>` : "";
+}
+
 function nodeCandidatesHtml(nodeType, candidates, githubSearchUrl = "", packageId = "") {
-    const links = candidates.map((item) => `
-      <div class="fm-source">
-        <a href="${escapeHtml(item.repo_url)}" target="_blank" rel="noopener noreferrer">
-          ${escapeHtml(item.title)} · ${escapeHtml(item.author)} · ${Math.round(item.confidence * 100)}%
-        </a>
-        <button data-node-install="${escapeHtml(item.id)}" data-node-type="${escapeHtml(nodeType)}"
-          data-package-id="${escapeHtml(packageId)}">安装或更新插件</button>
-      </div>`).join("");
-    const searchTerm = packageId || nodeType;
-    const searchUrl = githubSearchUrl || `https://github.com/search?q=${encodeURIComponent(`${searchTerm} ComfyUI`)}&type=repositories`;
-    return `${links || "<span>官方映射暂未找到精确插件，可使用工作流提供的 GitHub 仓库或自定义链接。</span>"}
-      <div class="fm-node-actions">
-        <button data-node-refresh="${escapeHtml(nodeType)}" data-package-id="${escapeHtml(packageId)}">重新查找插件</button>
-        <a href="${escapeHtml(searchUrl)}" target="_blank" rel="noopener noreferrer">GitHub 搜索</a>
+  const list = Array.isArray(candidates) ? candidates : [];
+  const declared = String(packageId || "").trim();
+  const alive = list.filter((item) => item.exists !== false);
+  const dead = list.filter((item) => item.exists === false);
+  const shown = alive.slice(0, 3);
+  const hidden = alive.length - shown.length;
+  const rows = [...shown, ...dead].map((item) => {
+    const repoId = String(item.id || "");
+    if (item.exists === false) {
+      // 工作流 aux_id 里写的仓库在 GitHub 上确实不存在（拼错、改名或已删除），只做标注不给安装入口
+      return `<div class="fm-node-repo-card is-dead">
+          <div class="fm-node-repo">
+            <span class="fm-node-repo-label">工作流标注</span>
+            <code class="fm-node-repo-name">${escapeHtml(repoId)}</code>
+            <span class="fm-repo-dead">GitHub 上不存在（404）</span>
+            <button class="fm-copy-name fm-copy-repo" data-copy-repo="${escapeHtml(repoId)}"
+              title="复制工作流里标注的仓库名：${escapeHtml(repoId)}"></button>
+          </div>
+        </div>`;
+    }
+    const installable = ["workflow_package_id", "workflow_package_github", "official_node_mapping",
+      "comfy_manager_node_mapping", "comfy_manager_github"].includes(item.reason);
+    return `<div class="fm-node-repo-card" data-node-repo-card="${escapeHtml(repoId)}">
+        ${repoRowHtml(repoId, item)}
+        <div class="fm-node-actions">
+          ${installable
+            ? `<button data-node-install="${escapeHtml(repoId)}" data-node-type="${escapeHtml(nodeType)}" data-package-id="${escapeHtml(declared)}">安装或更新插件</button>`
+            : `<span class="fm-repo-unverified">仅供参考，不自动安装</span>`}
+          <a data-node-repo-open href="${escapeHtml(mirrorUrl(currentMirror(), repoId))}" target="_blank" rel="noopener noreferrer">打开仓库</a>
+        </div>
+        ${repoMetaHtml(item) || item.description ? `<div class="fm-repo-desc">${repoMetaHtml(item)}${item.description ? ` <span>${escapeHtml(item.description)}</span>` : ""}</div>` : ""}
       </div>`;
+  }).join("");
+  const searchTerm = declared || nodeType;
+  const searchUrl = githubSearchUrl
+    || `https://github.com/search?q=${encodeURIComponent(`${searchTerm} ComfyUI`)}&type=repositories`;
+  const declaredAlive = list.some((item) =>
+    String(item.id || "").toLowerCase() === declared.toLowerCase() && item.exists !== false
+  );
+  const declaredMissing = declared && declared.includes("/") && !declaredAlive;
+  const notice = declaredMissing
+    ? `<div class="fm-node-hint">工作流标注的 <code>${escapeHtml(declared)}</code> 在 GitHub 上没有对应仓库，下面是按节点名搜索到的相近仓库，请核对后再用。</div>`
+    : (!list.length
+      ? '<div class="fm-node-hint">暂时没找到对应仓库，可点“GitHub 搜索”按节点名手动确认，或直接粘贴仓库链接安装。</div>'
+      : "");
+  return `${notice}${rows}
+    ${hidden > 0 ? `<div class="fm-repo-desc">另有 ${hidden} 个相近仓库未列出，点下方“GitHub 搜索”可看全部。</div>` : ""}
+    <div class="fm-node-actions">
+      <button data-node-refresh="${escapeHtml(nodeType)}" data-package-id="${escapeHtml(declared)}">重新查找插件</button>
+      <a href="${escapeHtml(searchUrl)}" target="_blank" rel="noopener noreferrer">GitHub 搜索</a>
+      ${searchUrl ? `<button class="fm-copy-name fm-copy-repo" data-copy-repo="${escapeHtml(searchUrl)}" title="复制 GitHub 搜索链接：${escapeHtml(searchUrl)}"></button>` : ""}
+    </div>`;
+}
+
+// 切换镜像只改现有 DOM 里的链接、来源标签与高亮，不整段重绘——否则刚点下的“已复制”反馈会被冲掉
+function applyMirrorToDom(panel) {
+  const mirror = currentMirror();
+  panel.querySelectorAll("[data-node-repo-card]").forEach((card) => {
+    const repo = card.dataset.nodeRepoCard || "";
+    const url = mirrorUrl(mirror, repo);
+    const label = card.querySelector("[data-node-repo-mirror]");
+    if (label) label.textContent = mirror.label;
+    const copy = card.querySelector("[data-copy-repo]");
+    if (copy && url) {
+      copy.dataset.copyRepo = url;
+      copy.title = `复制${mirror.label}链接：${url}`;
+    }
+    const open = card.querySelector("[data-node-repo-open]");
+    if (open && url) {
+      open.href = url;
+      open.title = `在${mirror.label}打开仓库`;
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 缺失节点工具栏：镜像 / 救援模式 / 屏蔽已安装插件 / 刷新插件列表
+// ---------------------------------------------------------------------------
+
+const installedPlugins = {
+  loaded: false,
+  count: 0,
+  disabled: 0,
+  names: new Set(),
+  repos: new Set(),
+  duplicates: [],
+  // 完整清单：右侧「可用插件列表」要按目录名逐个展示，不能只有名字集合
+  items: [],
+  error: "",
+};
+
+function hideInstalledEnabled(panel) {
+  return panel.querySelector("[data-node-hide-installed]")?.checked === true;
+}
+
+function rescueModeEnabled(panel) {
+  return panel.querySelector("[data-node-rescue]")?.checked === true;
+}
+
+function isInstalledPackage(nodePackage) {
+  const packageId = String(nodePackage?.id || "").toLowerCase();
+  if (packageId && installedPlugins.repos.has(packageId)) return true;
+  if (packageId) {
+    const repoName = packageId.includes("/") ? packageId.split("/").pop() : packageId;
+    if (repoName && installedPlugins.names.has(repoName.toLowerCase())) return true;
+  }
+  return (nodePackage?.node_types || []).some((name) => installedPlugins.names.has(String(name).toLowerCase()));
+}
+
+function applyInstalledPlugins(state) {
+  installedPlugins.names.clear();
+  installedPlugins.repos.clear();
+  for (const plugin of state.plugins || []) {
+    if (plugin.name) installedPlugins.names.add(String(plugin.name).toLowerCase());
+    if (plugin.repo) installedPlugins.repos.add(String(plugin.repo).toLowerCase());
+  }
+  installedPlugins.count = Number(state.count) || (state.plugins || []).length;
+  installedPlugins.disabled = Number(state.disabled_count) || 0;
+  // 右侧「可用插件列表」按目录名逐条展示，顺序沿用后端（已按名字排好）
+  installedPlugins.items = (state.plugins || [])
+    .filter((plugin) => plugin && (plugin.name || plugin.directory))
+    .map((plugin) => ({
+      name: String(plugin.name || plugin.directory || ""),
+      directory: String(plugin.directory || plugin.name || ""),
+      repo: String(plugin.repo || ""),
+      disabled: Boolean(plugin.disabled),
+    }));
+  // 重复节点由后端按「同名目录 / 同一仓库」聚合，前端只负责展示
+  installedPlugins.duplicates = Array.isArray(state.duplicates) ? state.duplicates : [];
+  installedPlugins.loaded = true;
+  installedPlugins.error = "";
+}
+
+async function loadInstalledPlugins({ force = false } = {}) {
+  if (installedPlugins.loaded && !force) return installedPlugins;
+  try {
+    const state = await get("/findnodes/plugins", { timeoutMs: 20000 });
+    applyInstalledPlugins(state);
+    maybeShowDuplicateDialog();
+  } catch (error) {
+    installedPlugins.loaded = false;
+    installedPlugins.error = requestErrorText(error);
+    console.debug("[ComfyUI_FindModels] 读取已安装插件清单失败", error);
+  }
+  return installedPlugins;
+}
+
+// ---------------------------------------------------------------------------
+// custom_nodes 重复节点提示
+// 同一插件落成多个目录时，同一批节点会被注册两遍：轻则功能互相覆盖，重则加载直接报错。
+// 首次检测到就弹窗（样式对齐节点安装确认框），关掉后在节点页留一条常驻横幅，随时能重开。
+// ---------------------------------------------------------------------------
+
+// 已关闭过的重复特征：同一批目录不重复弹，目录有变化（装完又多了重复）会再弹一次。
+// 记在 sessionStorage 里，刷新页面不会又把同一个弹窗怼上来；重开浏览器仍会提醒一次。
+const DUPLICATE_DISMISS_KEY = "findmodels.duplicateDismissed";
+let duplicateDismissedSignature = (() => {
+  try {
+    return window.sessionStorage.getItem(DUPLICATE_DISMISS_KEY) || "";
+  } catch (error) {
+    return "";
+  }
+})();
+
+function duplicateSignature(groups) {
+  return (groups || [])
+    .map((group) => (group.directories || []).join("|"))
+    .sort()
+    .join("||");
+}
+
+function duplicateGroupsText(groups) {
+  return (groups || [])
+    .map((group) => `[${group.kind || "重复"}] ${(group.directories || []).join("  /  ")}（${group.reason || ""}）`)
+    .join("\n");
+}
+
+function ensureDuplicateDialog() {
+  let dialog = document.getElementById("fm-duplicate-dialog");
+  if (dialog) return dialog;
+  dialog = document.createElement("div");
+  dialog.id = "fm-duplicate-dialog";
+  dialog.className = "fm-duplicate-mask";
+  dialog.hidden = true;
+  dialog.innerHTML = `
+    <div class="fm-duplicate-card" role="dialog" aria-modal="true" aria-labelledby="fm-duplicate-title">
+      <div class="fm-duplicate-head">
+        <strong id="fm-duplicate-title">发现重复节点</strong>
+        <button type="button" data-duplicate-close title="关闭" aria-label="关闭">×</button>
+      </div>
+      <div class="fm-duplicate-body">
+        <span class="fm-duplicate-mark" aria-hidden="true">!</span>
+        <div class="fm-duplicate-copy">
+          <p data-duplicate-lead></p>
+          <ul class="fm-duplicate-list" data-duplicate-list></ul>
+          <p class="fm-duplicate-tip">重复目录会让同一节点被注册多次，出现节点冲突、功能覆盖或版本错乱。请只保留一份，把其余目录改名或移出 custom_nodes 后重启 ComfyUI。</p>
+        </div>
+      </div>
+      <div class="fm-duplicate-actions">
+        <button type="button" class="fm-duplicate-ghost" data-duplicate-copy>复制清单</button>
+        <button type="button" class="fm-duplicate-primary" data-duplicate-ok>知道了</button>
+      </div>
+    </div>`;
+  document.body.appendChild(dialog);
+  dialog.querySelector("[data-duplicate-ok]").onclick = () => closeDuplicateDialog();
+  dialog.querySelector("[data-duplicate-close]").onclick = () => closeDuplicateDialog();
+  // 点遮罩空白处也关掉；点卡片内部不关
+  dialog.onclick = (event) => {
+    if (event.target === dialog) closeDuplicateDialog();
+  };
+  dialog.querySelector("[data-duplicate-copy]").onclick = async (event) => {
+    const button = event.currentTarget;
+    try {
+      await navigator.clipboard.writeText(duplicateGroupsText(installedPlugins.duplicates));
+      button.textContent = "已复制";
+    } catch (error) {
+      button.textContent = "复制失败";
+    }
+    window.setTimeout(() => {
+      button.textContent = "复制清单";
+    }, 1600);
+  };
+  // Esc 关闭：弹窗打开时按一次即可，不用去点右上角的 ×
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !dialog.hidden) closeDuplicateDialog();
+  });
+  return dialog;
+}
+
+function showDuplicateDialog(groups = installedPlugins.duplicates) {
+  if (!groups || !groups.length) return;
+  const dialog = ensureDuplicateDialog();
+  const lead = dialog.querySelector("[data-duplicate-lead]");
+  if (lead) lead.textContent = `以下 ${groups.length} 组插件目录重复，同一节点会被注册两遍：`;
+  const list = dialog.querySelector("[data-duplicate-list]");
+  if (list) {
+    list.innerHTML = groups
+      .map((group) => `
+        <li>
+          <div class="fm-duplicate-dirs">${(group.directories || [])
+            .map((name) => `<code>${escapeHtml(name)}</code>`)
+            .join("")}</div>
+          <span class="fm-duplicate-reason">${escapeHtml(group.kind || "重复")}：${escapeHtml(group.reason || "")}</span>
+        </li>`)
+      .join("");
+  }
+  dialog.dataset.signature = duplicateSignature(groups);
+  dialog.hidden = false;
+  dialog.querySelector("[data-duplicate-ok]")?.focus();
+}
+
+function closeDuplicateDialog({ remember = true } = {}) {
+  const dialog = document.getElementById("fm-duplicate-dialog");
+  if (!dialog) return;
+  // 记住「这批目录已经看过」：同一批不再弹，目录变了会重新弹
+  if (remember && dialog.dataset.signature) {
+    duplicateDismissedSignature = dialog.dataset.signature;
+    try {
+      window.sessionStorage.setItem(DUPLICATE_DISMISS_KEY, duplicateDismissedSignature);
+    } catch (error) {
+      /* 隐私模式下写不进去也无所谓，下次刷新再提示一次 */
+    }
+  }
+  dialog.hidden = true;
+}
+
+// ---------------------------------------------------------------------------
+// 确认安装：同一插件已存在时先问一句，绝不再静默覆盖
+// 后端 install_plugin 在 custom_nodes 里发现有同仓库 / 同目录名的插件时会直接拒绝安装
+// （没有 overwrite 就一个目录都不动），这里负责把「哪几个插件已安装」摆给用户看：
+// 点「覆盖安装」才带 overwrite 继续，点「取消安装」连任务都不会创建。
+// ---------------------------------------------------------------------------
+
+let installConfirmResolve = null;
+let installConfirmWatchBound = false;
+
+/**
+ * 「确认安装」的关闭兜底：监听挂在 document 的捕获阶段，只绑一次。
+ * 绑在弹窗自己的按钮上不够——按钮监听一旦丢过、或者上面盖了别的浮层，
+ * 点击就再也到不了它们，表现为「弹窗关不掉、点了没反应」。捕获阶段先于任何目标元素执行，
+ * 只要页面还活着，点页面任何位置 / 按 Esc 都能把这块遮罩收掉（等同于点「取消安装」）。
+ */
+function bindInstallConfirmWatch() {
+  if (installConfirmWatchBound) return;
+  installConfirmWatchBound = true;
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    const dialog = document.getElementById("fm-install-confirm");
+    if (!dialog || dialog.hidden) return;
+    event.preventDefault();
+    event.stopPropagation();
+    settleInstallConfirm(false);
+  }, true);
+  document.addEventListener("pointerdown", (event) => {
+    const dialog = document.getElementById("fm-install-confirm");
+    if (!dialog || dialog.hidden) return;
+    const target = event.target;
+    if (target instanceof Element && target.closest(".fm-duplicate-card")) return;
+    settleInstallConfirm(false);
+  }, true);
+}
+
+function ensureInstallConfirmDialog() {
+  let dialog = document.getElementById("fm-install-confirm");
+  if (dialog) return dialog;
+  bindInstallConfirmWatch();
+  dialog = document.createElement("div");
+  dialog.id = "fm-install-confirm";
+  // 复用重复节点弹窗的样式：同一套遮罩 / 卡片 / 警示圆标 / 按钮，视觉上是一个体系
+  dialog.className = "fm-duplicate-mask";
+  dialog.hidden = true;
+  dialog.innerHTML = `
+    <div class="fm-duplicate-card" role="dialog" aria-modal="true" aria-labelledby="fm-install-confirm-title">
+      <div class="fm-duplicate-head">
+        <strong id="fm-install-confirm-title">确认安装</strong>
+        <button type="button" data-install-confirm-close title="关闭" aria-label="关闭">×</button>
+      </div>
+      <div class="fm-duplicate-body">
+        <span class="fm-duplicate-mark" aria-hidden="true">!</span>
+        <div class="fm-duplicate-copy">
+          <p>以下插件已安装，是否覆盖安装？</p>
+          <p class="fm-install-confirm-plugins" data-install-confirm-plugins></p>
+          <p class="fm-duplicate-tip" data-install-confirm-tip></p>
+        </div>
+      </div>
+      <div class="fm-duplicate-actions">
+        <button type="button" class="fm-duplicate-ghost" data-install-confirm-ok>覆盖安装</button>
+        <button type="button" class="fm-duplicate-primary" data-install-confirm-cancel>取消安装</button>
+      </div>
+    </div>`;
+  document.body.appendChild(dialog);
+  dialog.querySelector("[data-install-confirm-ok]").onclick = () => settleInstallConfirm(true);
+  // 取消是默认动作：右上角 ×、点遮罩、Esc 全走这里
+  dialog.querySelector("[data-install-confirm-cancel]").onclick = () => settleInstallConfirm(false);
+  dialog.querySelector("[data-install-confirm-close]").onclick = () => settleInstallConfirm(false);
+  dialog.onclick = (event) => {
+    if (event.target === dialog) settleInstallConfirm(false);
+  };
+  return dialog;
+}
+
+function settleInstallConfirm(confirmed) {
+  const dialog = document.getElementById("fm-install-confirm");
+  if (dialog) dialog.hidden = true;
+  const resolve = installConfirmResolve;
+  installConfirmResolve = null;
+  if (resolve) resolve(confirmed);
+}
+
+// 已安装插件的展示文案：目录名逐个列出，被禁用的单独标一下
+function installConflictNames(conflicts) {
+  return (conflicts || [])
+    .map((item) => `<code>${escapeHtml(item.directory || item.name || "")}</code>`
+      + (item.disabled ? '<span class="fm-install-confirm-flag">已禁用</span>' : ""))
+    .join('<span class="fm-install-confirm-sep">、</span>');
+}
+
+function installConflictSummary(check) {
+  const names = (check?.conflicts || []).map((item) => item.directory || item.name).filter(Boolean);
+  if (!names.length) return "custom_nodes 中";
+  const head = names.slice(0, 3).join("、");
+  return names.length > 3 ? `${head} 等 ${names.length} 个目录` : head;
+}
+
+function confirmOverwriteInstall(check) {
+  bindInstallConfirmWatch();
+  const dialog = ensureInstallConfirmDialog();
+  // 上一次的提问还挂着没人回答（重复触发）：按「取消」结掉，否则上一路安装会一直停在
+  // 「正在检查已安装插件…」的禁用态里等一个永远不会来的答案
+  if (installConfirmResolve) settleInstallConfirm(false);
+  const plugins = dialog.querySelector("[data-install-confirm-plugins]");
+  if (plugins) plugins.innerHTML = `已安装的插件：${installConflictNames(check?.conflicts)}`;
+  const tip = dialog.querySelector("[data-install-confirm-tip]");
+  if (tip) {
+    const conflicts = check?.conflicts || [];
+    const tips = ["注意：覆盖安装会更新现有插件到最新版本，不会在 custom_nodes 里新建第二个目录。"];
+    if (conflicts.some((item) => item.replaces_dir)) {
+      tips.push("同名目录属于另一个仓库：覆盖后旧目录会改名为 .replaced-….disabled 备份，不再被加载。");
+    }
+    if (conflicts.length > 1) {
+      tips.push(`检测到 ${conflicts.length} 个目录都是这个插件，覆盖安装只处理其中一个，其余请在「重复节点」提示里清理。`);
+    }
+    tip.textContent = tips.join("");
+  }
+  dialog.hidden = false;
+  // 默认焦点给「取消安装」：误按回车不能把重复目录造出来
+  dialog.querySelector("[data-install-confirm-cancel]")?.focus();
+  return new Promise((resolve) => {
+    installConfirmResolve = resolve;
+  });
+}
+
+// 安装前预检：只读目录清单，不克隆。预检自己失败时不拦人——
+// 正式安装接口里还有同一套判重，会给出明确错误。
+async function precheckInstall(payload) {
+  try {
+    return await post("/findnodes/install/precheck", payload, { timeoutMs: 60000 });
+  } catch (error) {
+    console.debug("[ComfyUI_FindModels] 安装预检未完成，交给安装接口判重", error);
+    return null;
+  }
+}
+
+function renderDuplicateBanner(panel, groups) {
+  const banner = panel?.querySelector("[data-duplicate-banner]");
+  if (!banner) return;
+  const count = (groups || []).length;
+  banner.hidden = count === 0;
+  if (!count) return;
+  const text = banner.querySelector("[data-duplicate-banner-text]");
+  if (text) {
+    text.textContent = `custom_nodes 中发现 ${count} 组重复节点，可能导致节点冲突`;
+    text.title = duplicateGroupsText(groups);
+  }
+}
+
+/** 取到插件清单后调用：同步横幅，并在这一批目录还没被确认过时弹出提示。 */
+function maybeShowDuplicateDialog() {
+  const groups = installedPlugins.duplicates || [];
+  renderDuplicateBanner(document.getElementById("find-models-panel"), groups);
+  if (!groups.length) {
+    closeDuplicateDialog({ remember: false });
+    return;
+  }
+  if (duplicateSignature(groups) === duplicateDismissedSignature) return;
+  showDuplicateDialog(groups);
+}
+
+function nodeToolbarNote(panel, text, kind = "") {
+  const note = panel.querySelector("[data-node-toolbar-note]");
+  if (!note) return;
+  if (!text) {
+    note.hidden = true;
+    note.textContent = "";
+    note.className = "fm-node-toolbar-note";
+    return;
+  }
+  note.hidden = false;
+  note.className = `fm-node-toolbar-note${kind ? ` ${kind}` : ""}`;
+  note.textContent = text;
+}
+
+/**
+ * 顶部镜像徽标：位置紧跟在镜像下拉右侧，宽度固定、单行省略。
+ * 文字就是「镜像已切换：<来源>」——切换结果只在这里显示一处，不再另起一行摘要，
+ * 所以切换时工具条高度与下方列表位置都不动。
+ */
+function updateMirrorBadge(panel, { flash = false } = {}) {
+  const badge = panel.querySelector("[data-node-mirror-state]");
+  if (!badge) return;
+  const mirror = currentMirror();
+  const linkOnly = mirror.clone === null;
+  badge.textContent = `镜像已切换：${mirror.label}`;
+  badge.classList.toggle("is-link-only", linkOnly);
+  badge.title = linkOnly
+    ? `镜像已切换：${mirror.label}（该源只能跳转搜索页，复制/打开用它，克隆插件仍走 GitHub 官方）`
+    : `镜像已切换：${mirror.label}；复制、打开仓库与克隆插件都使用该地址`;
+  if (flash) {
+    badge.classList.remove("is-flash");
+    void badge.offsetWidth; // 强制重排，连续切换也能重播高亮动画
+    badge.classList.add("is-flash");
+  }
+}
+
+// 工具栏状态：镜像下拉 + 徽标、救援模式红字提示、已安装插件的屏蔽说明
+function syncNodeToolbar(panel, extra = {}) {
+  const select = panel.querySelector("[data-node-mirror]");
+  if (select) select.value = nodeMirrorKey;
+  updateMirrorBadge(panel);
+  const rescue = rescueModeEnabled(panel);
+  const hideInstalled = hideInstalledEnabled(panel);
+  let text = extra.text || "";
+  let kind = extra.kind || "";
+  if (!text) {
+    if (rescue) {
+      text = "救援模式：只克隆代码，不安装依赖、不执行 install.py；新插件以 .disabled 后缀落盘，需手动改名启用。";
+      kind = "warn";
+    } else if (hideInstalled) {
+      if (installedPlugins.loaded) {
+        text = `已屏蔽 ${installedPlugins.count} 个已安装插件${installedPlugins.disabled ? `（其中 ${installedPlugins.disabled} 个为 .disabled）` : ""}；它们仍需重启 ComfyUI 才会加载。`;
+        kind = "ok";
+      } else {
+        text = installedPlugins.error
+          ? `读取已安装插件清单失败：${installedPlugins.error}；勾选暂不生效，可点「刷新插件列表」重试。`
+          : "正在读取已安装插件清单…";
+        kind = "warn";
+      }
+    }
+    // 默认不占用提示行：镜像信息已在下拉右侧的徽标里，切换时不会推动下方列表
+  }
+  nodeToolbarNote(panel, text, kind);
+}
+
+let pluginRefreshTimer = null;
+
+/** 「刷新插件列表」：丢掉候选缓存，重读 custom_nodes，再按需重新查找插件。 */
+async function refreshPluginList() {
+  const panel = ensurePanel();
+  const button = panel.querySelector('[data-action="refresh-plugins"]');
+  if (!button || button.classList.contains("is-busy")) return;
+  button.classList.add("is-busy");
+  button.disabled = true;
+  button.textContent = "刷新中…";
+  nodeToolbarNote(panel, "正在重新读取 custom_nodes 并丢弃插件候选缓存…");
+  nodeCandidatesCache.clear();
+  nodeCandidatesInFlight.clear();
+  try {
+    await loadInstalledPlugins({ force: true });
+    if (lastResult) render(lastResult);
+    button.classList.add("is-done");
+    button.textContent = "已刷新";
+    nodeToolbarNote(
+      panel,
+      `已重新读取插件目录：已安装 ${installedPlugins.count} 个${installedPlugins.disabled ? `，其中 ${installedPlugins.disabled} 个为 .disabled` : ""}；GitHub 候选缓存已清空（需要时点卡片里的「重新查找插件」立即重查）。`,
+      "ok",
+    );
+    const summary = panel.querySelector(".fm-summary");
+    if (summary) summary.textContent = `✓ 插件列表已刷新 · 已安装 ${installedPlugins.count} 个插件`;
+  } catch (error) {
+    button.textContent = "刷新失败，重试";
+    nodeToolbarNote(panel, `刷新插件列表失败：${requestErrorText(error)}`, "warn");
+  } finally {
+    button.disabled = false;
+    button.classList.remove("is-busy");
+    window.clearTimeout(pluginRefreshTimer);
+    pluginRefreshTimer = window.setTimeout(() => {
+      button.classList.remove("is-done");
+      button.textContent = "刷新插件列表";
+      if (!button.classList.contains("is-busy")) syncNodeToolbar(panel);
+    }, 1800);
+  }
+}
+
+
+const nodeCandidatesCache = new Map();
+const nodeCandidatesInFlight = new Map();
+
+async function loadNodeCandidates(nodeType, packageId = "") {
+  const key = `${nodeType}|${packageId || ""}`;
+  if (nodeCandidatesCache.has(key)) return nodeCandidatesCache.get(key);
+  if (nodeCandidatesInFlight.has(key)) return nodeCandidatesInFlight.get(key);
+  const task = post("/findnodes/candidates", { node_type: nodeType, package_id: packageId })
+    .then((data) => {
+      const payload = {
+        candidates: data.candidates || [],
+        githubSearchUrl: data.github_search_url || "",
+        packageId: data.package_id || packageId || "",
+      };
+      nodeCandidatesCache.set(key, payload);
+      return payload;
+    })
+    .finally(() => nodeCandidatesInFlight.delete(key));
+  nodeCandidatesInFlight.set(key, task);
+  return task;
+}
+
+function findNodeCandidatesContainer(nodeType) {
+  const containers = document.querySelectorAll("[data-node-candidates]");
+  for (const container of containers) {
+    if (container.dataset.nodeCandidates === nodeType) return container;
+  }
+  return null;
+}
+
+/** 扫描没带回候选（快速扫描）时，打开面板就自动按节点名补一次 GitHub 查找。 */
+async function autoFillNodeCandidates(packages, knownCandidates) {
+  const pending = (packages || []).filter((nodePackage) => {
+    const nodeType = nodePackage.node_types?.[0] || "";
+    if (!nodeType) return false;
+    if ((knownCandidates?.[nodeType] || []).length) return false;
+    return !nodeCandidatesCache.has(`${nodeType}|${nodePackage.known ? nodePackage.id : ""}`);
+  }).slice(0, 6);
+  for (const nodePackage of pending) {
+    const nodeType = nodePackage.node_types?.[0] || "";
+    const packageId = nodePackage.known ? nodePackage.id : "";
+    try {
+      const payload = await loadNodeCandidates(nodeType, packageId);
+      const container = findNodeCandidatesContainer(nodeType);
+      if (!container || !payload.candidates.length) continue;
+      container.innerHTML = nodeCandidatesHtml(nodeType, payload.candidates, payload.githubSearchUrl, packageId);
+    } catch (error) {
+      console.debug("[ComfyUI_FindModels] 自动查找缺失节点仓库失败", nodeType, error);
+    }
+  }
 }
 
 function setActiveTab(panel, tab) {
@@ -882,6 +2434,12 @@ function setActiveTab(panel, tab) {
     content.classList.toggle("active", content.dataset.tabPanel === tab)
   );
   panel.scrollTop = 0;
+  // 工作流清单只在真的打开「缺失节点」页签时才读盘：启动面板不做多余请求
+  if (tab === "nodes") {
+    wfSyncControls(panel);
+    wfRenderAll(panel);
+    if (!wfInstall.loaded && !wfInstall.loading && !wfInstall.error) void wfLoadWorkflows();
+  }
 }
 
 function installDependenciesEnabled(panel) {
@@ -981,7 +2539,7 @@ function ensurePanel() {
     <div class="fm-scan-state"><span class="fm-scan-dot"></span><span data-scan-status>等待扫描当前工作流</span><button data-action="scan" title="重新扫描当前工作流：识别本地已下载（含嵌套子目录）的模型">重新扫描</button></div>
     <nav class="fm-tabs">
       <button data-tab="models"><span class="fm-tab-icon">缺</span><strong class="fm-tab-label">缺失模型</strong><b data-tab-count="models">0</b></button>
-      <button data-tab="nodes"><span class="fm-tab-icon">节</span><strong class="fm-tab-label">缺失节点</strong><b data-tab-count="nodes">0</b></button>
+      <button data-tab="nodes"><span class="fm-tab-icon">节</span><strong class="fm-tab-label">缺失节点安装</strong><b data-tab-count="nodes">0</b></button>
       <button data-tab="downloads"><span class="fm-tab-icon">↓</span><strong class="fm-tab-label">下载任务</strong><b data-tab-count="downloads">0</b></button>
       <button data-tab="settings"><span class="fm-tab-icon">设</span><strong class="fm-tab-label">设置</strong></button>
     </nav>
@@ -991,12 +2549,116 @@ function ensurePanel() {
       <div class="fm-model-list"></div>
     </div>
     <div class="fm-tab-panel" data-tab-panel="nodes">
-      <div class="fm-section-toolbar"><div><strong>缺失节点 <em data-section-count="nodes">0</em></strong><span>仅显示当前工作流尚未安装的节点包</span></div><div><button class="fm-primary" data-action="install-missing-nodes">↓ 安装缺失节点</button></div></div>
-      <div class="fm-node-install-options">
-        <label><input data-install-dependencies type="checkbox" checked> 自动安装插件依赖 requirements.txt</label>
-        <div><input data-custom-github type="url" placeholder="输入自定义 GitHub 插件仓库链接"><button data-action="install-custom-github">链接安装插件</button></div>
-      </div>
-      <div class="fm-node-list"></div>
+      <section class="fm-block" data-node-block>
+        <header class="fm-block-head">
+          <span class="fm-block-index" aria-hidden="true">1</span>
+          <div class="fm-block-copy">
+            <strong>缺失节点安装 <em data-section-count="nodes">0</em></strong>
+            <span>仅显示当前工作流尚未安装的节点包，装完自动加载到当前页面</span>
+          </div>
+          <button class="fm-primary" data-action="install-missing-nodes">↓ 安装缺失节点</button>
+        </header>
+        <div class="fm-node-toolbar" data-node-toolbar>
+          <label class="fm-node-toolbar-field">镜像
+            <select data-node-mirror title="镜像只影响复制 / 打开仓库 / 克隆插件时使用的地址">
+              ${NODE_REPO_MIRRORS.map((mirror) => `<option value="${escapeHtml(mirror.key)}" title="${escapeHtml(mirror.note || mirror.label)}">${escapeHtml(mirror.label)}</option>`).join("")}
+            </select>
+          </label>
+          <span class="fm-node-mirror-state" data-node-mirror-state></span>
+          <span class="fm-node-checks">
+            <label class="fm-node-checkbox is-rescue"><input type="checkbox" data-node-rescue><span>救援模式</span></label>
+            <label class="fm-node-checkbox"><input type="checkbox" data-node-hide-installed><span>屏蔽已安装插件</span></label>
+          </span>
+          <button class="fm-node-refresh" data-action="refresh-plugins">刷新插件列表</button>
+        </div>
+        <div class="fm-node-toolbar-note" data-node-toolbar-note hidden></div>
+        <div class="fm-duplicate-banner" data-duplicate-banner hidden>
+          <span class="fm-duplicate-banner-mark" aria-hidden="true">⚠</span>
+          <strong data-duplicate-banner-text></strong>
+          <button type="button" data-duplicate-banner-open>查看重复节点</button>
+        </div>
+        <div class="fm-node-install-options">
+          <label><input data-install-dependencies type="checkbox" checked> 自动安装插件依赖 requirements.txt</label>
+          <span class="fm-install-note">安装完成后自动加载到当前页面，不重启 ComfyUI</span>
+          <div class="fm-node-progress-head" data-node-progress-head hidden>
+            <strong data-node-progress-title></strong>
+            <span data-node-progress-step></span>
+          </div>
+          <div class="fm-install-row">
+            <div class="fm-install-field">
+              <input data-custom-github type="url" placeholder="输入自定义 GitHub 插件仓库链接">
+              <span class="fm-install-source" data-install-source hidden>
+                <span class="fm-install-source-label">安装地址</span>
+                <code data-install-source-value></code>
+              </span>
+            </div>
+            <button data-action="install-custom-github">链接安装插件</button>
+          </div>
+        </div>
+        <div class="fm-node-progress" data-node-progress hidden>
+          <div class="fm-node-progress-bar">
+            <div class="fm-node-progress-track" data-node-progress-track role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="插件安装进度">
+              <i data-node-progress-fill></i>
+            </div>
+            <em class="fm-node-progress-percent" data-node-progress-percent>0%</em>
+          </div>
+          <div class="fm-node-progress-note" data-node-progress-note hidden></div>
+        </div>
+        <div class="fm-install-done" data-install-done hidden role="status" aria-live="polite">
+          <span class="fm-install-done-mark" aria-hidden="true">✓</span>
+          <div class="fm-install-done-copy">
+            <strong>节点安装完成。</strong>
+            <span data-install-done-detail></span>
+          </div>
+          <button type="button" data-install-done-close title="关闭这条提醒" aria-label="关闭提醒">×</button>
+        </div>
+        <div class="fm-node-list"></div>
+      </section>
+      <section class="fm-wf fm-block" data-wf>
+        <header class="fm-wf-head fm-block-head">
+          <span class="fm-block-index" aria-hidden="true">2</span>
+          <div class="fm-wf-head-copy fm-block-copy">
+            <strong>工作流识别安装</strong>
+            <span>选一个已保存的工作流文件，识别它缺失的插件并批量安装；不读也不动当前画布</span>
+          </div>
+          <span class="fm-wf-chip" data-wf-chip>未选择工作流</span>
+        </header>
+        <div class="fm-wf-grid">
+          <div class="fm-wf-pane">
+            <div class="fm-wf-pane-head"><strong>可用工作流列表</strong><em data-wf-workflow-count>0</em></div>
+            <input class="fm-wf-search" type="search" data-wf-workflow-search placeholder="搜索：" autocomplete="off">
+            <div class="fm-wf-scroll" data-wf-workflow-list></div>
+            <button type="button" class="fm-wf-open" data-wf-open>打开其他工作流</button>
+          </div>
+          <div class="fm-wf-pane">
+            <div class="fm-wf-pane-head"><strong>可用插件列表</strong><em data-wf-plugin-count>0</em></div>
+            <input class="fm-wf-search" type="search" data-wf-plugin-search placeholder="搜索：" autocomplete="off">
+            <div class="fm-wf-scroll" data-wf-plugin-list></div>
+            <p class="fm-wf-hint" data-wf-plugin-hint>本机 custom_nodes 里的插件。先点右侧缺失项，再点插件，即可标记「由该插件提供」。</p>
+          </div>
+          <div class="fm-wf-pane fm-wf-pane-missing">
+            <div class="fm-wf-pane-head">
+              <strong>缺失插件安装列表</strong>
+              <button type="button" class="fm-wf-refresh" data-wf-refresh>刷新插件列表</button>
+            </div>
+            <label class="fm-wf-rescue"><input type="checkbox" data-wf-rescue><span>救援模式</span></label>
+            <div class="fm-wf-table">
+              <div class="fm-wf-table-head"><span>勾选安装</span><span>插件名</span><span>状态</span></div>
+              <div class="fm-wf-rows" data-wf-missing></div>
+            </div>
+          </div>
+        </div>
+        <footer class="fm-wf-foot">
+          <label class="fm-wf-check"><input type="checkbox" data-wf-deps checked><span>自动安装插件依赖 requirements.txt</span></label>
+          <label class="fm-wf-mirror"><span>依赖镜像源</span>
+            <select data-wf-mirror title="只影响这个模块里批量安装时克隆插件的地址">
+              ${NODE_REPO_MIRRORS.map((mirror) => `<option value="${escapeHtml(mirror.key)}" title="${escapeHtml(mirror.note || mirror.label)}">${escapeHtml(mirror.label)}</option>`).join("")}
+            </select>
+          </label>
+          <span class="fm-wf-status" data-wf-status></span>
+          <button type="button" class="fm-primary" data-wf-install disabled>一键安装缺失插件</button>
+        </footer>
+      </section>
     </div>
     <div class="fm-tab-panel" data-tab-panel="downloads">
       <div class="fm-section-toolbar"><div><strong>下载任务 <em data-section-count="downloads">0</em></strong><span>模型下载与节点安装任务统一显示</span></div><div><button data-action="refresh-downloads">↻ 刷新任务</button></div></div>
@@ -1004,18 +2666,35 @@ function ensurePanel() {
     </div>
     <div class="fm-tab-panel" data-tab-panel="settings">
       <div class="fm-section-toolbar"><div><strong>设置</strong><span>配置外部模型库与夸克网盘下载能力</span></div></div>
-      <div class="fm-settings-card"><strong>外部模型库</strong><span>指定本机外部模型目录，只精确匹配当前工作流缺失的模型文件名。</span>
-        <div class="fm-external-config">
-          <input data-external-folder type="text" placeholder="请选择外部模型库文件夹" readonly>
-          <button data-action="select-external-folder">选择文件夹</button>
+      <div class="fm-settings-card fm-folder-block">
+        <div class="fm-folder-switch" role="tablist" aria-label="模型目录来源">
+          <button type="button" class="fm-folder-entry is-active" role="tab" aria-selected="true" aria-controls="fm-folder-panel-external" data-folder-entry="external">
+            <span class="fm-folder-entry-no">1</span>
+            <span class="fm-folder-entry-body"><strong>外部模型库</strong><em data-folder-entry-note="external">读取中…</em></span>
+          </button>
+          <button type="button" class="fm-folder-entry" role="tab" aria-selected="false" aria-controls="fm-folder-panel-local" data-folder-entry="local">
+            <span class="fm-folder-entry-no">2</span>
+            <span class="fm-folder-entry-body"><strong>本地扫描目录</strong><em data-folder-entry-note="local">读取中…</em></span>
+          </button>
         </div>
-      </div>
-      <div class="fm-settings-card"><strong>本地扫描根目录</strong><span>「重新扫描」会验证这些目录下的模型：文件名完全一致、位于引用节点的模型目录内（允许嵌套子目录）且魔数校验通过，才会从缺失列表排除；无法确认时保持缺失状态。</span>
-        <div class="fm-external-config">
-          <input data-local-roots type="text" placeholder="如 E:\\Project\\AIGC\\ComfyUI\\models（多个用 | 分隔）">
-          <button data-action="save-local-roots">保存</button>
-        </div>
-        <span class="fm-local-roots-status" data-local-roots-status hidden></span>
+        <section class="fm-folder-panel is-active" id="fm-folder-panel-external" data-folder-panel="external" role="tabpanel">
+          <p class="fm-folder-desc">可添加多个本机目录；扫描时逐个递归遍历（含嵌套子文件夹），只精确匹配当前工作流缺失的模型文件名。</p>
+          <div class="fm-folder-list" data-external-folders></div>
+          <div class="fm-folder-actions">
+            <button data-action="add-external-folder">+ 添加文件夹</button>
+            <span class="fm-folder-status" data-external-folder-status hidden></span>
+          </div>
+        </section>
+        <section class="fm-folder-panel" id="fm-folder-panel-local" data-folder-panel="local" role="tabpanel">
+          <p class="fm-folder-desc">「重新扫描」会验证这些目录下的模型：文件名完全一致、位于引用节点的模型目录内（允许嵌套子目录）且魔数校验通过，才会从缺失列表排除；无法确认时保持缺失状态。可添加多个目录。</p>
+          <div class="fm-folder-list" data-local-roots></div>
+          <div class="fm-folder-actions">
+            <button data-action="add-local-root">+ 添加文件夹</button>
+            <button data-action="run-local-scan">↻ 重新扫描</button>
+            <span class="fm-folder-status" data-local-roots-status hidden></span>
+          </div>
+          <div class="fm-local-scan" data-local-scan aria-live="polite" aria-busy="false" hidden></div>
+        </section>
       </div>
     </div>`;
   document.body.appendChild(panel);
@@ -1092,6 +2771,7 @@ function ensurePanel() {
           <span class="fm-quark-auth-scope" data-quark-count>读取中…</span>
         </div>
         <div class="fm-quark-libraries" data-quark-libraries><span>正在读取分享库…</span></div>
+        <p class="fm-quark-lib-check" data-quark-lib-check hidden></p>
         <div class="fm-quark-lib-add">
           <input data-quark-lib-url type="url" spellcheck="false" placeholder="https://pan.quark.cn/s/xxxxxxxx">
           <input data-quark-lib-name type="text" placeholder="备注名（可选）">
@@ -1099,7 +2779,7 @@ function ensurePanel() {
         <div class="fm-quark-input-actions">
           <button class="fm-primary" data-action="add-quark-library">添加链接</button>
           <button data-action="check-quark-libraries">检测全部链接</button>
-          <button data-action="reset-quark-libraries">恢复默认</button>
+          <button data-action="reset-quark-libraries" title="清空本机保存的模型库列表（不会删除网盘里的文件）">清空列表</button>
         </div>
         <p class="fm-quark-lib-feedback" data-quark-lib-feedback hidden></p>
       </section>
@@ -1351,32 +3031,83 @@ function ensurePanel() {
     box.className = `fm-quark-lib-feedback ${kind}`;
     box.textContent = text;
   };
+  // 自动检测结论：每个运行期启动后由后端检测一次，这里只负责把结论讲清楚
+  const renderLibraryCheckLine = (result, libraries) => {
+    const line = panel.querySelector("[data-quark-lib-check]");
+    if (!line) return;
+    const check = result?.link_check || {};
+    if (!libraries.length) {
+      line.hidden = true;
+      line.textContent = "";
+      return;
+    }
+    const failed = libraries.filter((library) => library.reachable === false);
+    const pending = libraries.filter((library) => typeof library.reachable !== "boolean");
+    const when = checkAgeText(check.at);
+    // 不管是启动时自动检测还是手动点「检测全部链接」，结论行统一说“最近一次检测”，
+    // 顶部每行状态（链接正常 / 链接失败）就是这批结论的直接反映。
+    const sourceText = "最近一次检测";
+    let kind = "ok";
+    let text = "";
+    if (check.running) {
+      kind = "idle";
+      text = "正在自动检测模型库链接…";
+    } else if (!Number(check.at) || !(check.results || []).length) {
+      // 有库但还没有对应这批链接的检测结论（例如上次检测时列表是空的）
+      kind = "idle";
+      text = "还没有这批链接的检测记录：点「检测全部链接」立即核对，之后每次启动都会自动检测。";
+    } else if (failed.length) {
+      kind = "err";
+      text = `${sourceText}：${libraries.length} 个链接中 ${failed.length} 个不可访问（${failed.map((item) => item.name).join("、")}）${when ? ` · ${when}` : ""}`;
+    } else if (pending.length) {
+      kind = "warn";
+      text = `${sourceText}：${libraries.length - pending.length} 个链接可访问，${pending.length} 个尚未检测${when ? ` · ${when}` : ""}`;
+    } else {
+      text = `${sourceText}：${libraries.length} 个链接全部可访问${when ? ` · ${when}` : ""}`;
+    }
+    if (check.error) {
+      kind = "err";
+      text = `检测出错：${check.error}`;
+    }
+    line.hidden = false;
+    line.className = `fm-quark-lib-check ${kind}`;
+    line.textContent = text;
+  };
   const renderQuarkLibraries = (result) => {
     const box = panel.querySelector("[data-quark-libraries]");
     if (!box) return;
     const libraries = Array.isArray(result?.libraries) ? result.libraries : [];
     const count = panel.querySelector("[data-quark-count]");
     if (count) count.textContent = libraries.length ? `${libraries.length} 个库` : "未配置";
+    renderLibraryCheckLine(result, libraries);
     if (!libraries.length) {
-      box.innerHTML = `<div class="fm-quark-lib-empty">还没有模型库链接：粘贴一个夸克分享链接添加，或点「恢复默认」。</div>`;
+      box.innerHTML = `<div class="fm-quark-lib-empty">还没有模型库链接（默认不内置任何库）：粘贴一个夸克分享链接添加，只保存在本机。</div>`;
       return;
     }
-    box.innerHTML = libraries.map((library, index) => `
+    box.innerHTML = libraries.map((library, index) => {
+      // 状态文案与「最近一次检测」结论行保持同一套说法：说“链接”，不说“连接”
+      const failed = library.reachable === false;
+      const statusClass = failed ? "failed" : library.reachable === true ? "ready" : "pending";
+      const statusText = failed ? "链接失败" : library.reachable === true ? "链接正常" : "已配置";
+      const statusTitle = failed ? (library.reason || "分享链接不可访问") : "";
+      return `
       <div class="fm-quark-library">
         <div class="fm-quark-library-info">
           <div class="fm-quark-library-head">
             <span class="fm-quark-lib-index">${index + 1}</span>
             <strong>${escapeHtml(library.name)}</strong>
-            ${library.custom ? '<span class="fm-quark-lib-tag">自定义</span>' : ""}
-            <span class="${library.reachable === false ? "failed" : "ready"}">${library.reachable === false ? "连接失败" : library.reachable === true ? "连接正常" : "已配置"}</span>
+            <div class="fm-quark-lib-state">
+              <span class="${statusClass}" data-quark-lib-status title="${escapeHtml(statusTitle)}">${statusText}</span>
+              <div class="fm-quark-lib-ops">
+                <button class="fm-quark-open" data-quark-browse="${escapeHtml(library.url)}" title="在新窗口打开${escapeHtml(library.name)}">打开 ↗</button>
+                <button class="fm-quark-lib-remove" data-quark-lib-remove="${escapeHtml(library.share_id || "")}" title="从列表移除（不会删除网盘里的文件）">删除</button>
+              </div>
+            </div>
           </div>
           <a href="${escapeHtml(library.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(library.url)}</a>
         </div>
-        <div class="fm-quark-lib-ops">
-          <button class="fm-quark-open" data-quark-browse="${escapeHtml(library.url)}" title="在新窗口打开${escapeHtml(library.name)}">打开 ↗</button>
-          <button class="fm-quark-lib-remove" data-quark-lib-remove="${escapeHtml(library.share_id || "")}" title="从列表移除（不会删除网盘里的文件）">删除</button>
-        </div>
-      </div>`).join("");
+      </div>`;
+    }).join("");
     // 删除要二次确认：第一次点变“确认删除”，3 秒内再点才真正删除，避免误触
     box.querySelectorAll("[data-quark-lib-remove]").forEach((button) => {
       button.onclick = async () => {
@@ -1444,11 +3175,33 @@ function ensurePanel() {
       }
     }
   };
+  // 检测结论超过 10 分钟就算过期：打开面板时静默补检一次（不阻塞、不弹错），
+  // 让每行状态始终接近“现在能不能访问”，而不是几小时前的旧结论。
+  const LIB_CHECK_STALE_SECONDS = 600;
+  const libraryCheckStale = (check) => {
+    const at = Number(check?.at || 0);
+    if (!at) return true;
+    return Date.now() / 1000 - at > LIB_CHECK_STALE_SECONDS;
+  };
+  const recheckLibrariesSilently = async () => {
+    try {
+      const result = await post("/findmodels/quark-libraries/check", {}, { timeoutMs: 60000 });
+      renderQuarkLibraries(result);
+      if (result.configured) renderQuarkAuth(result);
+    } catch (error) {
+      // 静默失败：手动「检测全部链接」按钮才是给用户看的错误出口
+    }
+  };
   const loadQuarkAuth = async () => {
     try {
       const result = await get("/findmodels/quark-auth", { timeoutMs: 20000 });
       renderQuarkLibraries(result);
       renderQuarkAuth(result);
+      const libraries = Array.isArray(result.libraries) ? result.libraries : [];
+      const check = result.link_check || {};
+      if (libraries.length && !check.running && libraryCheckStale(check)) {
+        void recheckLibrariesSilently();
+      }
       // 已配置但从没校验过（例如旧版明文 Cookie 刚迁移过来）才自动联网校验一次
       if (result.configured && result.readable !== false && !Number(result.checked_at)) {
         verifyQuarkCookie({ silent: true });
@@ -1461,6 +3214,14 @@ function ensurePanel() {
     }
   };
   loadQuarkAuth();
+  syncNodeToolbar(panel);
+  // 已安装插件清单只读文件系统，进面板先拉一次；拿到后如果开关已经勾着就重绘列表
+  void loadInstalledPlugins().then(() => {
+    syncNodeToolbar(panel);
+    if (hideInstalledEnabled(panel) && lastResult) render(lastResult);
+    // 右侧「可用插件列表」的数据就是这份清单，拿到就重绘
+    wfRenderPluginList(panel);
+  });
   panel.querySelectorAll("[data-tab]").forEach((button) => {
     button.onclick = () => setActiveTab(panel, button.dataset.tab);
   });
@@ -1472,131 +3233,317 @@ function ensurePanel() {
     button.onclick = () => rescanWorkflow();
   });
   panel.querySelector('[data-action="refresh-downloads"]').onclick = () => refreshDownloadJobs();
+  // 徽标也能当入口：点它直接展开镜像下拉，不用先去够那个小箭头
+  panel.querySelector("[data-node-mirror-state]").onclick = () => {
+    const select = panel.querySelector("[data-node-mirror]");
+    if (!select) return;
+    select.focus();
+    if (typeof select.showPicker === "function") {
+      try { select.showPicker(); } catch (error) { /* 部分浏览器要求用户手势，失败就只聚焦 */ }
+    }
+  };
+  panel.querySelector("[data-node-mirror]").onchange = (event) => {
+    setNodeMirror(event.target.value);
+    applyMirrorToDom(panel);
+    // 只更新徽标本身（它就是「镜像已切换：X」），不写摘要、不写提示行，避免任何换行位移
+    updateMirrorBadge(panel, { flash: true });
+    // 下方「工作流识别安装」的镜像下拉与这里共用一份状态
+    const wfMirror = panel.querySelector("[data-wf-mirror]");
+    if (wfMirror) wfMirror.value = nodeMirrorKey;
+  };
+  panel.querySelector("[data-node-rescue]").onchange = () => {
+    syncNodeToolbar(panel);
+    const wfRescue = panel.querySelector("[data-wf-rescue]");
+    if (wfRescue) wfRescue.checked = rescueModeEnabled(panel);
+  };
+  const installDeps = panel.querySelector("[data-install-dependencies]");
+  if (installDeps) {
+    installDeps.onchange = () => {
+      const wfDeps = panel.querySelector("[data-wf-deps]");
+      if (wfDeps) wfDeps.checked = installDeps.checked;
+    };
+  }
+  panel.querySelector("[data-node-hide-installed]").onchange = async () => {
+    const checkbox = panel.querySelector("[data-node-hide-installed]");
+    if (checkbox.checked && !installedPlugins.loaded) {
+      checkbox.disabled = true;
+      await loadInstalledPlugins();
+      checkbox.disabled = false;
+    }
+    if (lastResult) render(lastResult);
+    syncNodeToolbar(panel);
+  };
+  panel.querySelector('[data-action="refresh-plugins"]').onclick = () => refreshPluginList();
   panel.querySelector('[data-action="install-missing-nodes"]').onclick = async () => {
     const button = panel.querySelector('[data-action="install-missing-nodes"]');
     button.disabled = true;
+    bulkInstallInProgress = true;
+    const rescueMode = rescueModeEnabled(panel);
+    if (rescueMode) {
+      panel.querySelector(".fm-summary").textContent =
+        "救援模式已开启：本次只克隆代码，不装依赖、不执行 install.py，插件以 .disabled 落盘。";
+    }
     let installed = 0;
     const failures = [];
+    const activations = [];
     const packages = lastResult?.missing_node_packages || [];
-    for (const nodePackage of packages) {
-      const nodeType = nodePackage.node_types?.[0] || "";
-      const packageId = nodePackage.known ? nodePackage.id : "";
-      const activityId = packageId || nodeType;
-      nodeActivities.set(activityId, { title: nodePackage.title, status: "downloading", progress: 15, message: "正在查找可信插件来源…" });
-      await refreshDownloadJobs();
-      button.textContent = `正在查找 ${nodePackage.title}…`;
-      try {
-        const found = await post("/findnodes/candidates", { node_type: nodeType, package_id: packageId });
-        const candidate = (found.candidates || []).find((item) => [
-          "workflow_package_id",
-          "workflow_package_github",
-          "official_node_mapping",
-          "comfy_manager_node_mapping",
-          "comfy_manager_github",
-        ].includes(item.reason));
-        if (!candidate) throw new Error("没有找到由工作流 aux_id 或 ComfyUI-Manager 官方映射确认的 GitHub 仓库");
-        button.textContent = `正在安装 ${nodePackage.title}…`;
-        nodeActivities.set(activityId, { title: nodePackage.title, status: "downloading", progress: 55, message: "正在检查 requirements.txt、依赖冲突并安装…" });
+    try {
+      for (const nodePackage of packages) {
+        const nodeType = nodePackage.node_types?.[0] || "";
+        const packageId = nodePackage.known ? nodePackage.id : "";
+        const activityId = packageId || nodeType;
+        button.textContent = `正在查找 ${nodePackage.title}…`;
+        try {
+          const found = await post("/findnodes/candidates", { node_type: nodeType, package_id: packageId });
+          const candidate = (found.candidates || []).find((item) => [
+            "workflow_package_id",
+            "workflow_package_github",
+            "official_node_mapping",
+            "comfy_manager_node_mapping",
+            "comfy_manager_github",
+          ].includes(item.reason));
+          if (!candidate) throw new Error("没有找到由工作流 aux_id 或 ComfyUI-Manager 官方映射确认的 GitHub 仓库");
+          button.textContent = `正在安装 ${nodePackage.title}…`;
+          const job = await startPluginInstall({
+            nodeType,
+            packageId,
+            pluginId: candidate.id,
+            title: nodePackage.title,
+            activityKey: activityId,
+            button: null,
+          });
+          if (!job) throw new Error(
+            installCancelledByUser
+              ? "已取消安装：插件已存在，没有创建重复目录"
+              : "安装任务未能启动"
+          );
+          const finished = await waitForInstallJob(job.id);
+          if (!finished) throw new Error("等待安装结果超时，请到“下载任务”查看进度");
+          if (finished.status !== "completed") throw new Error(finished.error || "安装失败");
+          // 救援模式只是把代码放到位（.disabled 不会加载），节点仍然缺失，不能从列表移除
+          if (!rescueMode) {
+            resolvedNodePackages.add(activityId);
+            activations.push({
+              path: finished.result?.path || finished.path || "",
+              nodeTypes: nodePackage.node_types || (nodeType ? [nodeType] : []),
+              title: nodePackage.title,
+            });
+          }
+          installed += 1;
+        } catch (error) {
+          failures.push(`${nodePackage.title}: ${requestErrorText(error)}`);
+        }
         await refreshDownloadJobs();
-        await post("/findnodes/install", {
-          node_type: nodeType,
-          package_id: packageId,
-          plugin_id: candidate.id,
-          install_dependencies: installDependenciesEnabled(panel),
-        });
-        resolvedNodePackages.add(activityId);
-        nodeActivities.set(activityId, { title: nodePackage.title, status: "completed", progress: 100, message: "安装完成，重启 ComfyUI 后生效" });
-        installed += 1;
-      } catch (error) {
-        nodeActivities.set(activityId, { title: nodePackage.title, status: "failed", progress: 100, message: `安装失败：${error.message}` });
-        failures.push(`${nodePackage.title}: ${error.message}`);
       }
-      await refreshDownloadJobs();
+    } finally {
+      bulkInstallInProgress = false;
+      button.disabled = false;
+      button.textContent = "安装缺失节点";
     }
-    button.disabled = false;
-    button.textContent = "安装缺失节点";
     panel.querySelector(".fm-summary").textContent =
-      `已安装或更新 ${installed} 个精确匹配插件。${failures.length ? `失败 ${failures.length} 个：${failures.join("；")}` : "请重启 ComfyUI。"}`
+      `已安装或更新 ${installed} 个精确匹配插件。${failures.length ? `失败 ${failures.length} 个：${failures.join("；")}` : "页面状态已刷新。"}`;
     if (installed) {
       render(lastResult);
       scheduleScan(0, true);
-    }
-  };
-  panel.querySelector('[data-action="select-external-folder"]').onclick = async () => {
-    const button = panel.querySelector('[data-action="select-external-folder"]');
-    const input = panel.querySelector("[data-external-folder]");
-    button.disabled = true;
-    button.textContent = "等待选择…";
-    try {
-      const result = await post("/findmodels/external-folder/select", {});
-      if (!result.cancelled) {
-        input.value = result.path;
+      scheduleEnrichedScan();
+      // 批量装完统一热加载一次：不重启 ComfyUI，节点当场可用
+      const outcome = await activateInstalledPlugins(activations, { panel });
+      if (outcome.text) {
+        panel.querySelector(".fm-summary").textContent =
+          `已安装或更新 ${installed} 个精确匹配插件；${outcome.text}`
+          + (failures.length ? `。失败 ${failures.length} 个：${failures.join("；")}` : "");
+        if (lastResult) render(lastResult);
         scheduleScan(0, true);
-        scheduleEnrichedScan();
       }
-    } catch (error) {
-      panel.querySelector(".fm-summary").textContent = `选择外部模型库失败：${error.message}`;
-    } finally {
-      button.disabled = false;
-      button.textContent = "选择文件夹";
     }
   };
-  get("/findmodels/local-roots").then((result) => {
-    const input = panel.querySelector("[data-local-roots]");
-    if (input && Array.isArray(result.roots)) input.value = result.roots.join(" | ");
-  }).catch(() => {});
-  panel.querySelector('[data-action="save-local-roots"]').onclick = async () => {
-    const input = panel.querySelector("[data-local-roots]");
-    const status = panel.querySelector("[data-local-roots-status]");
-    const roots = String(input.value || "").split("|").map((item) => item.trim()).filter(Boolean);
+  // 外部模型库 / 本地扫描根目录：都支持任意多个目录，逐个通过系统选目录对话框添加。
+  // 两个列表结构一致，只有接口、去重键和提示文案不同，因此用同一套逻辑处理。
+  const folderLists = [
+    {
+      list: "[data-external-folders]",
+      remove: "data-external-folder-remove",
+      status: "[data-external-folder-status]",
+      addAction: "add-external-folder",
+      endpoint: "/findmodels/external-folders",
+      key: "folders",
+      title: "选择外部模型库文件夹",
+      savedText: "已保存外部模型库目录",
+    },
+    {
+      list: "[data-local-roots]",
+      remove: "data-local-root-remove",
+      status: "[data-local-roots-status]",
+      addAction: "add-local-root",
+      endpoint: "/findmodels/local-roots",
+      key: "roots",
+      title: "选择本地扫描根目录",
+      savedText: "已保存本地扫描根目录",
+    },
+  ];
+  const folderPaths = (config) => {
     try {
-      const result = await post("/findmodels/local-roots", { roots });
-      if (status) {
-        status.hidden = false;
-        status.textContent = result.roots.length
-          ? `✓ 已保存 ${result.roots.length} 个扫描根目录，下次扫描即生效`
-          : "已清空扫描根目录";
+      const raw = JSON.parse(panel.querySelector(config.list)?.dataset.paths || "[]");
+      return Array.isArray(raw) ? raw.filter((item) => typeof item === "string" && item) : [];
+    } catch (error) {
+      return [];
+    }
+  };
+  const folderStatus = (config, text, ok = true) => {
+    const status = panel.querySelector(config.status);
+    if (!status) return;
+    status.hidden = !text;
+    status.textContent = text || "";
+    status.classList.toggle("err", !ok);
+  };
+  const persistFolders = async (config, paths, okText) => {
+    try {
+      const result = await post(config.endpoint, { [config.key]: paths });
+      const saved = Array.isArray(result[config.key]) ? result[config.key] : paths;
+      renderFolderList(panel, config.list, saved, config.remove);
+      folderStatus(
+        config,
+        `${okText || config.savedText}：共 ${saved.length} 个目录${saved.length > 1 ? "，扫描时逐个递归遍历" : ""}`,
+      );
+      if (config.key === "roots") {
+        // 扫描根目录一改就直接跑一次本地扫描：用户加完目录能立刻看到命中结果，
+        // 不必再切到别的页签手动点「重新扫描」
+        void runLocalScan(panel, { force: true });
+        return saved;
       }
       scheduleScan(0, true);
       scheduleEnrichedScan();
+      return saved;
     } catch (error) {
-      if (status) {
-        status.hidden = false;
-        status.textContent = `保存失败：${error.message}`;
-      }
+      folderStatus(config, `保存失败：${requestErrorText(error)}`, false);
+      return null;
     }
   };
+  folderLists.forEach((config) => {
+    const addButton = panel.querySelector(`[data-action="${config.addAction}"]`);
+    if (addButton) {
+      addButton.onclick = async () => {
+        const label = addButton.textContent;
+        addButton.disabled = true;
+        addButton.textContent = "等待选择…";
+        try {
+          const result = await post("/findmodels/folder/select", { title: config.title }, { timeoutMs: 300000 });
+          if (result.cancelled || !result.path) return;
+          const paths = folderPaths(config);
+          if (paths.some((item) => item.toLowerCase() === String(result.path).toLowerCase())) {
+            folderStatus(config, "这个目录已经在列表里了");
+            return;
+          }
+          await persistFolders(config, [...paths, result.path]);
+        } catch (error) {
+          folderStatus(config, `选择文件夹失败：${requestErrorText(error)}`, false);
+        } finally {
+          addButton.disabled = false;
+          addButton.textContent = label;
+        }
+      };
+    }
+    const box = panel.querySelector(config.list);
+    if (box) {
+      box.onclick = async (event) => {
+        const button = event.target.closest(`[${config.remove}]`);
+        if (!button) return;
+        const index = Number(button.getAttribute(config.remove));
+        if (!Number.isInteger(index) || index < 0) return;
+        button.disabled = true;
+        await persistFolders(config, folderPaths(config).filter((_, position) => position !== index), "已移除目录");
+      };
+    }
+  });
+  get("/findmodels/external-folders")
+    .then((result) => renderFolderList(panel, folderLists[0].list, result.folders || [], folderLists[0].remove))
+    .catch(() => {});
+  get("/findmodels/local-roots")
+    .then((result) => renderFolderList(panel, folderLists[1].list, result.roots || [], folderLists[1].remove))
+    .catch(() => {});
+  // 并排的两个入口都只负责切换视图：左侧切到「外部模型库」，右侧切到「本地扫描目录」。
+  // 扫描必须由用户显式触发（面板内的「重新扫描」按钮 / 目录变更 / 失败重试），
+  // 切换视图本身绝不发起扫描 —— 否则每次切换都要等一次完整扫描，界面被长时间阻塞。
+  panel.querySelectorAll("[data-folder-entry]").forEach((entry) => {
+    const activate = () => {
+      const name = selectFolderSection(panel, entry.dataset.folderEntry);
+      if (name === "local") showLocalSection(panel);
+    };
+    entry.onclick = activate;
+    // 组内左右方向键切换（tablist 的常规键盘行为），焦点跟着选中项走
+    entry.onkeydown = (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      event.preventDefault();
+      const entries = [...panel.querySelectorAll("[data-folder-entry]")];
+      const offset = event.key === "ArrowRight" ? 1 : -1;
+      const next = entries[(entries.indexOf(entry) + offset + entries.length) % entries.length];
+      if (!next) return;
+      next.focus();
+      const name = selectFolderSection(panel, next.dataset.folderEntry);
+      if (name === "local") showLocalSection(panel);
+    };
+  });
+  const localScanButton = panel.querySelector('[data-action="run-local-scan"]');
+  if (localScanButton) localScanButton.onclick = () => void runLocalScan(panel, { force: true });
+  selectFolderSection(panel, "external");
+  renderLocalScan(panel);
+  const customGithubInput = panel.querySelector("[data-custom-github]");
+  if (customGithubInput) {
+    // 输入 / 粘贴 / 拖入文本都会走 input；paste 再补一次 rAF，保证粘贴后立刻回显
+    customGithubInput.oninput = () => renderInstallSource(panel, customGithubInput.value);
+    customGithubInput.onpaste = () => {
+      requestAnimationFrame(() => renderInstallSource(panel, customGithubInput.value));
+    };
+    // 面板重新打开时，把上一次提交的地址补显示出来
+    renderInstallSource(panel, customGithubInput.value);
+  }
+  const installDoneClose = panel.querySelector("[data-install-done-close]");
+  if (installDoneClose) installDoneClose.onclick = () => hideInstallDone(panel);
+  // 关掉弹窗后还剩这条常驻横幅，点一下就重新打开，不用重新进面板
+  const duplicateBannerOpen = panel.querySelector("[data-duplicate-banner-open]");
+  if (duplicateBannerOpen) duplicateBannerOpen.onclick = () => showDuplicateDialog(installedPlugins.duplicates);
   panel.querySelector('[data-action="install-custom-github"]').onclick = async () => {
     const button = panel.querySelector('[data-action="install-custom-github"]');
     const input = panel.querySelector("[data-custom-github]");
     const nodePackage = lastResult?.missing_node_packages?.[0];
     const nodeType = nodePackage?.node_types?.[0] || "CustomNode";
-    if (!input.value.trim()) {
+    const repoUrl = input.value.trim();
+    if (!repoUrl) {
       panel.querySelector(".fm-summary").textContent = "请输入完整的 GitHub 插件仓库链接。";
       return;
     }
-    button.disabled = true;
-    button.textContent = "正在安装…";
-    const activityId = input.value.trim();
-    nodeActivities.set(activityId, { title: activityId, status: "downloading", progress: 45, message: "正在克隆仓库并检查 requirements.txt…" });
-    await refreshDownloadJobs();
-    try {
-      const result = await post("/findnodes/install", {
-        node_type: nodeType,
-        package_id: nodePackage?.known ? nodePackage.id : "custom-github",
-        repo_url: input.value.trim(),
-        install_dependencies: installDependenciesEnabled(panel),
-      });
+    const job = await startPluginInstall({
+      nodeType,
+      packageId: nodePackage?.known ? nodePackage.id : "custom-github",
+      repoUrl,
+      title: repoUrl,
+      activityKey: repoUrl,
+      button,
+      restoreLabel: "链接安装插件",
+    });
+    if (job) {
       input.value = "";
-      nodeActivities.set(activityId, { title: result.title, status: "completed", progress: 100, message: "安装完成，重启 ComfyUI 后生效" });
-      panel.querySelector(".fm-summary").textContent = `${result.title} 已安装，请重启 ComfyUI。`;
-      await refreshDownloadJobs();
-    } catch (error) {
-      nodeActivities.set(activityId, { title: activityId, status: "failed", progress: 100, message: `安装失败：${error.message}` });
-      panel.querySelector(".fm-summary").textContent = `GitHub 插件安装失败：${error.message}`;
-    } finally {
+      lastInstallUrl = repoUrl;
+      // 输入框清空后地址回显在框内左侧；先松开焦点，免得 :focus-within 把回显挡掉（回车提交时就是这种情况）
+      if (document.activeElement === input) input.blur();
+      renderInstallSource(panel, "");
+    } else {
       button.disabled = false;
       button.textContent = "链接安装插件";
+    }
+  };
+  const refreshLibraryCheck = async () => {
+    try {
+      const result = await post("/findmodels/quark-libraries/check", {}, { timeoutMs: 45000 });
+      renderQuarkLibraries(result);
+      if (result.configured) {
+        renderQuarkAuth(result);
+        if (result.valid === false) setAuthFeedback("err", authFailureText(result));
+      }
+      return result;
+    } catch (error) {
+      setLibFeedback("err", `检测模型库链接失败：${requestErrorText(error)}`);
+      return null;
     }
   };
   panel.querySelector('[data-action="check-quark-libraries"]').onclick = async (event) => {
@@ -1605,8 +3552,8 @@ function ensurePanel() {
     button.textContent = "正在检测…";
     setLibFeedback(null);
     try {
-      const result = await post("/findmodels/quark-libraries/check", {}, { timeoutMs: 45000 });
-      renderQuarkLibraries(result);
+      const result = await refreshLibraryCheck();
+      if (!result) return;
       const libraries = result.libraries || [];
       const failed = libraries.filter((library) => library.reachable === false);
       if (failed.length) {
@@ -1650,15 +3597,31 @@ function ensurePanel() {
     if (result?.ok) {
       if (urlInput) urlInput.value = "";
       if (nameInput) nameInput.value = "";
+      // 新链接刚加进来还没有检测结论：立刻核对一次，状态不会长期停在“已配置”
+      setLibFeedback("ok", `${result.message} 正在核对新链接是否可访问…`);
+      void refreshLibraryCheck();
     }
   };
   panel.querySelector('[data-action="reset-quark-libraries"]').onclick = async (event) => {
     const button = event.currentTarget;
+    // 清空是不可撤销的本机操作：第一次点变“确认清空”，3 秒内再点才真正执行
+    if (button.dataset.confirm !== "1") {
+      button.dataset.confirm = "1";
+      button.textContent = "确认清空";
+      setTimeout(() => {
+        if (button.dataset.confirm === "1") {
+          button.dataset.confirm = "";
+          button.textContent = "清空列表";
+        }
+      }, 3000);
+      return;
+    }
+    button.dataset.confirm = "";
     button.disabled = true;
-    button.textContent = "恢复中…";
+    button.textContent = "清空中…";
     await updateQuarkLibrary({ op: "reset" });
     button.disabled = false;
-    button.textContent = "恢复默认";
+    button.textContent = "清空列表";
   };
   panel.querySelector('[data-action="close-quark-guide"]').onclick = () => setQuarkGuide(false);
   panel.querySelector('[data-action="open-quark-login"]').onclick = () => {
@@ -1786,6 +3749,18 @@ function ensurePanel() {
     }
   };
   panel.addEventListener("click", async (event) => {
+    const copyRepoButton = event.target.closest("[data-copy-repo]");
+    if (copyRepoButton) {
+      try {
+        await copyText(copyRepoButton.dataset.copyRepo);
+        markCopied(copyRepoButton);
+        panel.querySelector(".fm-summary").textContent = `已复制链接：${copyRepoButton.dataset.copyRepo}`;
+      } catch (error) {
+        panel.querySelector(".fm-summary").textContent = `复制链接失败：${error.message}`;
+      }
+      return;
+    }
+
     const copyButton = event.target.closest("[data-copy-model-name]");
     if (copyButton) {
       try {
@@ -1793,12 +3768,12 @@ function ensurePanel() {
         const original = copyButton.textContent;
         copyButton.textContent = "已复制";
         window.setTimeout(() => { copyButton.textContent = original; }, 1200);
-        // 复制后自动触发下载：库1 优先 / 库2 兜底，进度见“下载任务”页签
+        // 复制后自动触发下载：按配置顺序遍历全部模型库，进度见“下载任务”页签
         const modelName = copyButton.dataset.copyModelName;
         const model = (lastResult?.models || []).find((item) => item.name === modelName);
         const category = model?.category || "unknown";
         const summary = panel.querySelector(".fm-summary");
-        summary.textContent = `已复制 ${modelName}，正在夸克模型库 1/2 查找完全同名文件…`;
+        summary.textContent = `已复制 ${modelName}，正在全部夸克模型库中查找完全同名文件…`;
         try {
           // 后端立即返回并创建任务（查库在任务内完成），进度与结果见“下载任务”页签
           const result = await post("/findmodels/auto-fetch", { name: modelName, category });
@@ -1892,17 +3867,18 @@ function ensurePanel() {
     if (nodeRefreshButton) {
       nodeRefreshButton.disabled = true;
       nodeRefreshButton.textContent = "正在查找…";
+      const nodeType = nodeRefreshButton.dataset.nodeRefresh;
+      const packageId = nodeRefreshButton.dataset.packageId || "";
       const target = nodeRefreshButton.closest(".fm-item").querySelector(".fm-node-candidates");
       try {
-        const data = await post("/findnodes/candidates", {
-          node_type: nodeRefreshButton.dataset.nodeRefresh,
-          package_id: nodeRefreshButton.dataset.packageId,
-        });
+        // 手动重查：先清掉缓存，确保拿到的是这次的结果
+        nodeCandidatesCache.delete(`${nodeType}|${packageId}`);
+        const payload = await loadNodeCandidates(nodeType, packageId);
         target.innerHTML = nodeCandidatesHtml(
-          data.node_type,
-          data.candidates || [],
-          data.github_search_url,
-          data.package_id,
+          nodeType,
+          payload.candidates,
+          payload.githubSearchUrl,
+          payload.packageId || packageId,
         );
       } catch (error) {
         nodeRefreshButton.disabled = false;
@@ -1912,36 +3888,60 @@ function ensurePanel() {
       return;
     }
 
-    const moveButton = event.target.closest("[data-external-move]");
-    if (moveButton) {
-      moveButton.disabled = true;
-      moveButton.textContent = "正在剪切…";
+    // 外部模型库的三个动作共用一套校验：剪切 / 复制走同一个后端函数，只是搬运方式不同
+    const transferButton = event.target.closest("[data-external-move], [data-external-copy]");
+    if (transferButton) {
+      const isCopy = transferButton.hasAttribute("data-external-copy");
+      const originalText = transferButton.textContent.trim();
+      const verb = isCopy ? "复制" : "剪切";
+      const source = isCopy ? transferButton.dataset.externalCopy : transferButton.dataset.externalMove;
+      transferButton.disabled = true;
+      transferButton.textContent = isCopy ? "正在复制…" : "正在剪切…";
       try {
-        const moved = await post("/findmodels/external-move", {
-          source: moveButton.dataset.externalMove,
-          name: moveButton.dataset.name,
-          category: moveButton.dataset.category,
+        const result = await post(isCopy ? "/findmodels/external-copy" : "/findmodels/external-move", {
+          source,
+          name: transferButton.dataset.name,
+          category: transferButton.dataset.category,
         });
-        const model = (lastResult?.models || []).find((item) => item.name === moveButton.dataset.name);
+        const model = (lastResult?.models || []).find((item) => item.name === transferButton.dataset.name);
         const references = model?.referencing_nodes?.length
           ? model.referencing_nodes
-          : [{ node_id: moveButton.dataset.nodeId, widget: moveButton.dataset.widget }];
+          : [{ node_id: transferButton.dataset.nodeId, widget: transferButton.dataset.widget }];
         for (const reference of references) {
           await applyMatch({
             ...reference,
-            name: moveButton.dataset.name,
-            match: { name: moved.relative_name },
+            name: transferButton.dataset.name,
+            match: { name: result.relative_name },
           });
         }
-        removeResolvedModel(moveButton.dataset.name);
-        panel.querySelector(".fm-summary").textContent =
-          `已剪切 ${moved.relative_name} 到 ${moved.category} 模型目录。`;
+        removeResolvedModel(transferButton.dataset.name);
+        panel.querySelector(".fm-summary").textContent = isCopy
+          ? `已复制 ${result.relative_name} 到 ${result.category} 模型目录（外部目录里的原文件保留）。`
+          : `已剪切 ${result.relative_name} 到 ${result.category} 模型目录。`;
         scheduleScan(0, true);
         scheduleEnrichedScan();
       } catch (error) {
-        moveButton.disabled = false;
-        moveButton.textContent = "剪切失败，重试";
-        panel.querySelector(".fm-summary").textContent = `剪切模型失败：${error.message}`;
+        transferButton.disabled = false;
+        transferButton.textContent = originalText;
+        panel.querySelector(".fm-summary").textContent = `${verb}模型失败：${externalActionErrorText(error)}`;
+      }
+      return;
+    }
+
+    const revealButton = event.target.closest("[data-external-reveal]");
+    if (revealButton) {
+      // 只打开资源管理器并选中文件：不改文件、不动目录
+      revealButton.disabled = true;
+      try {
+        const revealed = await post("/findmodels/external-reveal", {
+          source: revealButton.dataset.externalReveal,
+        });
+        panel.querySelector(".fm-summary").textContent =
+          `已在资源管理器中定位：${revealed.path || revealButton.dataset.externalReveal}`;
+      } catch (error) {
+        panel.querySelector(".fm-summary").textContent = `定位文件失败：${externalActionErrorText(error)}`;
+      } finally {
+        revealButton.disabled = false;
       }
       return;
     }
@@ -1949,39 +3949,16 @@ function ensurePanel() {
     const installButton = event.target.closest("[data-node-install]");
     if (installButton) {
       const activityId = installButton.dataset.packageId || installButton.dataset.nodeType;
-      installButton.disabled = true;
-      installButton.textContent = "正在检查依赖并安装…";
-      nodeActivities.set(activityId, { title: activityId, status: "downloading", progress: 50, message: "正在检查 requirements.txt、依赖冲突并安装…" });
-      await refreshDownloadJobs();
-      try {
-        const result = await post("/findnodes/install", {
-          node_type: installButton.dataset.nodeType,
-          package_id: installButton.dataset.packageId,
-          plugin_id: installButton.dataset.nodeInstall,
-          install_dependencies: installDependenciesEnabled(panel),
-        });
-        resolvedNodePackages.add(activityId);
-        nodeActivities.set(activityId, {
-          title: result.title,
-          status: "completed",
-          progress: 100,
-          message: "安装完成，重启 ComfyUI 后生效",
-        });
-        installButton.textContent = result.action === "updated" ? "更新完成，需重启" : "安装完成，需重启";
-        panel.querySelector(".fm-summary").textContent =
-          `${result.title} 已${result.action === "updated" ? "更新" : "安装"}；`
-          + `${result.new_conflicts?.length ? `发现 ${result.new_conflicts.length} 个新增依赖冲突，请查看终端。` : "未发现新增依赖冲突。"}`
-          + "请重启 ComfyUI。";
-        await refreshDownloadJobs();
-        render(lastResult);
-        scheduleScan(0, true);
-      } catch (error) {
-        nodeActivities.set(activityId, { title: activityId, status: "failed", progress: 100, message: `安装失败：${error.message}` });
-        await refreshDownloadJobs();
-        installButton.disabled = false;
-        installButton.textContent = "安装失败，重试";
-        panel.querySelector(".fm-summary").textContent = `插件安装已停止：${error.message}`;
-      }
+      const title = installButton.closest(".fm-item")?.querySelector(".fm-item-title strong")?.textContent
+        || installButton.dataset.nodeInstall;
+      await startPluginInstall({
+        nodeType: installButton.dataset.nodeType,
+        packageId: installButton.dataset.packageId,
+        pluginId: installButton.dataset.nodeInstall,
+        title,
+        activityKey: activityId,
+        button: installButton,
+      });
       return;
     }
 
@@ -2049,7 +4026,254 @@ function ensurePanel() {
       panel.querySelector(".fm-summary").textContent = `下载失败：${error.message}`;
     }
   });
+  // 首次创建面板就先落一次镜像徽标，避免还没扫描时顶部切换入口没有状态
+  syncNodeToolbar(panel);
+  // 缺失节点列表下方的「工作流识别安装」：事件只在这里接一次
+  wireWorkflowInstall(panel);
   return panel;
+}
+
+/**
+ * 目录列表渲染（外部模型库 / 本地扫描根目录共用）。
+ * 路径同时写进 dataset，增删时直接读回来，不额外维护一份全局状态。
+ */
+function renderFolderList(panel, selector, paths, removeAttr) {
+  const box = panel.querySelector(selector);
+  if (!box) return;
+  const list = Array.isArray(paths) ? paths.filter((item) => typeof item === "string" && item) : [];
+  box.dataset.paths = JSON.stringify(list);
+  box.innerHTML = list.length
+    ? list.map((path, index) => `
+      <div class="fm-folder-row">
+        <span class="fm-folder-index">${index + 1}</span>
+        <code title="${escapeHtml(path)}">${escapeHtml(path)}</code>
+        <button class="fm-folder-remove" ${removeAttr}="${index}" title="从列表移除（不会删除磁盘上的文件）">移除</button>
+      </div>`).join("")
+    : `<span class="fm-folder-empty">还没有添加目录：点下面按钮选择本机文件夹，可添加多个。</span>`;
+  const key = selector === "[data-local-roots]" ? "local" : "external";
+  folderCounts[key] = list.length;
+  folderCountsLoaded.add(key);
+  renderFolderEntryNotes(panel);
+}
+
+/**
+ * 两个并排入口的副标题：外部库显示目录数，本地扫描显示扫描状态（空闲 / 扫描中 / 失败 / 已完成）。
+ */
+function renderFolderEntryNotes(panel) {
+  const externalNote = panel.querySelector('[data-folder-entry-note="external"]');
+  if (externalNote && folderCountsLoaded.has("external")) {
+    externalNote.textContent = folderCounts.external ? `${folderCounts.external} 个目录` : "未添加目录";
+  }
+  const localNote = panel.querySelector('[data-folder-entry-note="local"]');
+  if (!localNote) return;
+  const state = localScanState;
+  if (state.status === "running") {
+    localNote.textContent = "正在扫描…";
+  } else if (state.status === "error") {
+    localNote.textContent = "扫描失败，点击重试";
+  } else if (state.status === "done") {
+    const confirmed = state.ready.length + state.relink.length;
+    localNote.textContent = localScanIsStale()
+      ? `${folderCounts.local} 个根目录 · 上次结果，工作流已变化`
+      : `${folderCounts.local} 个根目录 · 确认 ${confirmed} 项`;
+  } else if (folderCountsLoaded.has("local")) {
+    localNote.textContent = folderCounts.local ? `${folderCounts.local} 个根目录 · 点击开始扫描` : "未添加目录 · 点击扫描";
+  }
+  const entry = panel.querySelector('[data-folder-entry="local"]');
+  if (entry) entry.classList.toggle("is-running", state.status === "running");
+}
+
+/**
+ * 切换设置页里两个目录入口的选中态：同一时刻只展开一个面板。
+ * 选中态同时落到 class / aria-selected / tabIndex 三处，键盘与读屏工具拿到的状态一致。
+ */
+function selectFolderSection(panel, name) {
+  const key = name === "local" ? "local" : "external";
+  panel.querySelectorAll("[data-folder-entry]").forEach((entry) => {
+    const active = entry.dataset.folderEntry === key;
+    entry.classList.toggle("is-active", active);
+    entry.setAttribute("aria-selected", String(active));
+    entry.tabIndex = active ? 0 : -1;
+  });
+  panel.querySelectorAll("[data-folder-panel]").forEach((section) => {
+    section.classList.toggle("is-active", section.dataset.folderPanel === key);
+  });
+  return key;
+}
+
+function localScanModelName(item) {
+  return String(item?.name || "").split(/[\\/]/).pop() || "";
+}
+
+/**
+ * 切换「本地扫描目录」入口：只渲染已有结果，绝不发起扫描。
+ * 结果由工作流扫描（打开面板 / 工作流变化）自动回填，用户想强制重读磁盘时才点「重新扫描」。
+ */
+function showLocalSection(panel) {
+  if (!panel) return;
+  renderLocalScan(panel);
+}
+
+function localScanIsStale() {
+  // observedWorkflowSignature 由 250ms 的工作流监视器维护，这里读取不产生额外开销
+  return Boolean(
+    localScanState.status === "done"
+    && localScanState.signature
+    && observedWorkflowSignature
+    && localScanState.signature !== observedWorkflowSignature,
+  );
+}
+
+function localScanAgeText() {
+  const seconds = Math.round((Date.now() - Number(localScanState.at || 0)) / 1000);
+  if (!Number.isFinite(seconds) || seconds < 0) return "";
+  if (seconds < 60) return "刚刚";
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟前`;
+  return `${Math.floor(seconds / 3600)} 小时前`;
+}
+
+/**
+ * 本地扫描结果面板：空闲时隐藏，扫描中显示进度，失败给原因 + 重试，成功给四项计数与命中文件名。
+ */
+function renderLocalScan(panel) {
+  if (!panel) return;
+  const state = localScanState;
+  const box = panel.querySelector("[data-local-scan]");
+  renderFolderEntryNotes(panel);
+  if (!box) return;
+  const roots = state.roots.length;
+  const seconds = Number.isFinite(state.seconds) ? `（${state.seconds.toFixed(1)} 秒）` : "";
+  if (state.status === "idle") {
+    if (!folderCounts.local) {
+      box.hidden = true;
+      box.className = "fm-local-scan";
+      box.setAttribute("aria-busy", "false");
+      box.innerHTML = "";
+      return;
+    }
+    // 有目录但还没核查过：给一个明确的入口，不自动扫描
+    box.hidden = false;
+    box.className = "fm-local-scan";
+    box.setAttribute("aria-busy", "false");
+    box.innerHTML = `
+      <div class="fm-local-scan-head"><span class="fm-local-scan-dot idle"></span><strong>还没有核查这些目录</strong><span>${folderCounts.local} 个根目录</span></div>
+      <p class="fm-local-scan-note">点下方「重新扫描」才会遍历磁盘；平时切换入口不会触发扫描，也不会阻塞当前操作。</p>`;
+    return;
+  }
+  box.hidden = false;
+  box.className = `fm-local-scan ${state.status}`;
+  box.setAttribute("aria-busy", String(state.status === "running"));
+  if (state.status === "running") {
+    box.innerHTML = `
+      <div class="fm-local-scan-head"><span class="fm-local-scan-dot"></span><strong>正在扫描本地目录…</strong><span>${roots ? `遍历 ${roots} 个根目录` : "读取已配置根目录"}</span></div>
+      <p class="fm-local-scan-note">逐个递归检查引用节点的模型目录，文件名完全一致且魔数校验通过才会从缺失列表排除。扫描期间可以继续操作，结果回来会自动更新。</p>`;
+    return;
+  }
+  if (state.status === "error") {
+    box.innerHTML = `
+      <div class="fm-local-scan-head"><span class="fm-local-scan-dot"></span><strong>扫描失败</strong><button class="fm-local-scan-retry" data-action="retry-local-scan">重试</button></div>
+      <p class="fm-local-scan-note err">${escapeHtml(state.error || "未知错误")}</p>`;
+    const retry = box.querySelector('[data-action="retry-local-scan"]');
+    if (retry) retry.onclick = () => void runLocalScan(panel, { force: true });
+    return;
+  }
+  const names = [...state.ready, ...state.relink].map(localScanModelName).filter(Boolean);
+  const shown = names.slice(0, 6);
+  const stale = localScanIsStale();
+  box.innerHTML = `
+    <div class="fm-local-scan-head"><span class="fm-local-scan-dot${stale ? " stale" : ""}"></span><strong>扫描完成${seconds}</strong><span>${roots} 个根目录 · ${escapeHtml(localScanAgeText())}</span></div>
+    <div class="fm-local-scan-metrics">
+      <span><b>${state.ready.length}</b>已确认就绪</span>
+      <span><b>${state.relink.length}</b>待改指向</span>
+      <span><b>${state.unresolved}</b>仍缺失</span>
+      <span><b>${roots}</b>根目录</span>
+    </div>
+    ${state.fallback
+      ? `<p class="fm-local-scan-note warn">当前运行的 ComfyUI 还没有加载本地扫描接口（本次改用完整扫描代替，耗时更长）：重启 ComfyUI 后即可只扫描本地目录。</p>`
+      : ""}
+    ${stale
+      ? `<p class="fm-local-scan-note warn">工作流已变化，以上数字来自上次扫描：点「重新扫描」按当前工作流重新核查。</p>`
+      : ""}
+    ${names.length
+      ? `<p class="fm-local-scan-note">${escapeHtml(shown.join("、"))}${names.length > shown.length ? ` 等 ${names.length} 项` : ""}</p>`
+      : `<p class="fm-local-scan-note">这些目录下没有命中当前工作流缺失的文件。</p>`}
+    ${roots ? "" : `<p class="fm-local-scan-note warn">还没有配置扫描根目录：点「+ 添加文件夹」选择本机目录后再扫描。</p>`}`;
+}
+
+/**
+ * 扫描结果回填到设置页：任何一次完整扫描都会带回 local_roots / local_ready / local_relink，
+ * 这里把它们转成入口副标题与结果面板的数字，避免用户为了看数字再点一次扫描。
+ */
+function updateLocalScanState(result, panel) {
+  if (!Array.isArray(result?.local_ready) || !Array.isArray(result?.local_roots)) return;
+  localScanState = {
+    status: "done",
+    roots: result.local_roots,
+    ready: result.local_ready,
+    relink: Array.isArray(result.local_relink) ? result.local_relink : [],
+    unresolved: Number.isFinite(result.unresolved) ? result.unresolved : (result.models || []).length,
+    seconds: Number(result.timings?.total) || null,
+    at: Date.now(),
+    error: "",
+    // 默认按“快速扫描”记账；scan() 会在拿到结果后按 fresh 标记改写，避免快速扫描被误当成可复用结果
+    source: "quick",
+    // 本次是不是退回完整扫描得到的（旧进程缺少本地扫描接口）
+    fallback: Boolean(result.fallback_full_scan),
+    // 记下产生这批结果时的工作流签名，用于判断切到本地面板时结果是否还对新工作流有效
+    signature: observedWorkflowSignature || "",
+  };
+  renderLocalScan(panel);
+}
+
+function failLocalScan(panel, message) {
+  localScanState = { ...localScanState, status: "error", error: message || "未知错误" };
+  renderLocalScan(panel);
+}
+
+/**
+ * 执行一次本地目录核查。
+ *
+ * 只在用户显式要求时调用：点「重新扫描」、扫描失败后点「重试」、增删扫描根目录。
+ * 切换设置页入口不调用它 —— 那会让每次切换都等一次扫描。
+ * 走的是 /findmodels/local-scan：只做工作流解析 + 本地匹配，不查外部库、不联网，
+ * 因此比完整扫描快得多（实测 1~2 秒，完整扫描 4~6 秒）。
+ */
+async function runLocalScan(panel, { force = false } = {}) {
+  if (!panel) return;
+  if (localScanState.status === "running") {
+    // 已经在跑：不叠加请求，保持当前进度
+    renderLocalScan(panel);
+    return;
+  }
+  if (!force && localScanState.status === "done" && !localScanIsStale()) {
+    renderLocalScan(panel);
+    return;
+  }
+  localScanState = { ...localScanState, status: "running", error: "", source: "pending" };
+  renderLocalScan(panel);
+  try {
+    const request = { ...workflowSnapshot(), fresh: true };
+    let result;
+    try {
+      result = await post("/findmodels/local-scan", request, { timeoutMs: RESCAN_TIMEOUT_MS });
+    } catch (error) {
+      // 405/404 = 当前进程还没注册本地扫描接口（改了插件但没重启 ComfyUI）。
+      // 直接报“扫描失败”对用户没意义，退回完整扫描：慢一些，但功能完整。
+      if (!/^40[45]\b/.test(String(error?.message || ""))) throw error;
+      const full = await post("/findmodels/scan", { ...request, quick: true }, { timeoutMs: RESCAN_TIMEOUT_MS });
+      result = { ...full, fallback_full_scan: true };
+    }
+    updateLocalScanState(result, panel);
+    localScanState = { ...localScanState, source: "fresh", signature: observedWorkflowSignature || "" };
+    renderLocalScan(panel);
+    if (Array.isArray(result.local_ready) && result.local_ready.length) {
+      // 本地确认就绪的模型要从缺失列表移出：让一次快速扫描（不联网）刷新列表，
+      // 而不是再跑一遍完整扫描，避免又等一轮外部源查询。
+      scheduleScan(0, true);
+    }
+  } catch (error) {
+    failLocalScan(panel, requestErrorText(error));
+  }
 }
 
 function render(result) {
@@ -2058,10 +4282,17 @@ function render(result) {
   result.summary = { ...result.summary, unresolved: result.models.length };
   lastResult = result;
   const summary = result.summary;
-  const missingNodePackages = (result.missing_node_packages || []).filter((nodePackage) => {
+  const pendingNodePackages = (result.missing_node_packages || []).filter((nodePackage) => {
     const nodeType = nodePackage.node_types?.[0] || "";
     return !resolvedNodePackages.has(nodePackage.id) && !resolvedNodePackages.has(nodeType);
   });
+  // 勾了「屏蔽已安装插件」：已经克隆到 custom_nodes 的包不再占列表（它们只差一次重启）
+  const hiddenInstalledPackages = hideInstalledEnabled(panel)
+    ? pendingNodePackages.filter(isInstalledPackage)
+    : [];
+  const missingNodePackages = hiddenInstalledPackages.length
+    ? pendingNodePackages.filter((nodePackage) => !isInstalledPackage(nodePackage))
+    : pendingNodePackages;
   const missingNodeCandidates = result.missing_node_candidates || {};
   updateToolbarButton(summary.unresolved + missingNodePackages.length);
   panel.querySelector('[data-tab-count="models"]').textContent = summary.unresolved;
@@ -2076,10 +4307,15 @@ function render(result) {
       ? `已快速识别${timing}，正在补充外部模型库候选…`
       : `当前工作流扫描完成${timing} · 缺失 ${result.models.length} 项`;
   }
-  const externalInput = panel.querySelector("[data-external-folder]");
-  if (externalInput && document.activeElement !== externalInput) {
-    externalInput.value = result.external_folder || "";
+  // 扫描结果带回当前生效的外部目录列表：设置页的多目录列表与服务端保持同步
+  if (Array.isArray(result.external_folders)) {
+    renderFolderList(panel, "[data-external-folders]", result.external_folders, "data-external-folder-remove");
   }
+  // 本地扫描根目录也以服务端为准；随后把本次扫描的命中数量回填到设置页的两个入口
+  if (Array.isArray(result.local_roots)) {
+    renderFolderList(panel, "[data-local-roots]", result.local_roots, "data-local-root-remove");
+  }
+  updateLocalScanState(result, panel);
   panel.querySelector(".fm-summary").innerHTML =
     `<span class="fm-summary-ok">✓</span><span>当前页面仅显示尚未解决的依赖项</span>`;
   const nodeHtml = missingNodePackages.map((nodePackage) => {
@@ -2091,7 +4327,7 @@ function render(result) {
       <div class="fm-meta"><span>${nodePackage.count} 个节点</span>${nodePackage.version ? `<span>${escapeHtml(nodePackage.version)}</span>` : ""}</div>
       <div class="fm-node-types">${(nodePackage.node_types || []).map((item) => `<span>${escapeHtml(item)}</span>`).join("")}</div>
       ${nodeIds[0] ? `<div class="fm-item-actions"><button data-locate-node="${escapeHtml(nodeIds[0])}">定位节点</button></div>` : ""}
-      <div class="fm-node-candidates">${nodeCandidatesHtml(nodeType, missingNodeCandidates[nodeType] || [], "", nodePackage.known ? nodePackage.id : "")}</div>
+      <div class="fm-node-candidates" data-node-candidates="${escapeHtml(nodeType)}">${nodeCandidatesHtml(nodeType, missingNodeCandidates[nodeType] || [], "", nodePackage.known ? nodePackage.id : "")}</div>
     </article>`;
   }).join("");
   const localReady = result.local_ready || [];
@@ -2103,10 +4339,18 @@ function render(result) {
       }).join("、")}</span><span data-relink-status hidden></span></div>`
     : "";
   const modelsHtml = (result.models || []).map(modelCardHtml).join("");
+  // 旁路（mode 4）/ 静音（mode 2）节点上的缺失：不参与这次运行，也不该混进缺失列表催人下载，
+  // 但完全不说会让人以为「没识别到」。这里单列一行，附上前几个文件名。
+  const inactiveModels = Array.isArray(result.models_inactive) ? result.models_inactive : [];
+  const inactiveHtml = inactiveModels.length
+    ? `<div class="fm-inactive-models"><strong>另有 ${inactiveModels.length} 项在已旁路 / 静音的节点上</strong><span>${
+        inactiveModels.slice(0, 6).map((item) => escapeHtml(String(item.name || "").split(/[\\/]/).pop())).join("、")
+      }${inactiveModels.length > 6 ? " 等" : ""}。这些节点本次不参与运行，取消旁路后才需要这些模型。</span></div>`
+    : "";
   const noticeHtml = localReady.length ? "" : relinkNoticeHtml();
   panel.querySelector(".fm-model-list").innerHTML = modelsHtml
-    ? `${localReadyHtml}${noticeHtml}<div class="fm-table-head fm-model-head"><span>文件名</span><span>类型 / 引用 / 本地候选</span><span>操作</span></div>${modelsHtml}<div class="fm-table-foot">共 ${result.models.length} 项</div>`
-    : `${localReadyHtml}${noticeHtml}<div class="fm-empty"><strong>未发现缺失模型</strong><span>当前工作流模型已就绪</span></div>`;
+    ? `${localReadyHtml}${noticeHtml}${inactiveHtml}<div class="fm-table-head fm-model-head"><span>文件名</span><span>类型 / 引用 / 本地候选</span><span>操作</span></div>${modelsHtml}<div class="fm-table-foot">共 ${result.models.length} 项</div>`
+    : `${localReadyHtml}${noticeHtml}${inactiveHtml}<div class="fm-empty"><strong>未发现缺失模型</strong><span>当前工作流模型已就绪</span></div>`;
   if (!result.relinkHandled) {
     // 只对服务端刚返回的结果执行一次自动改指向；列表刷新时的重复渲染不再触发
     result.relinkHandled = true;
@@ -2123,9 +4367,16 @@ function render(result) {
       }
     });
   }
+  const hiddenInstalledHtml = hiddenInstalledPackages.length
+    ? `<div class="fm-node-hidden"><strong>已屏蔽 ${hiddenInstalledPackages.length} 个已安装插件</strong><span>${hiddenInstalledPackages.map((nodePackage) => escapeHtml(nodePackage.title)).join("、")} 已在 custom_nodes 中，重启 ComfyUI 后才会加载。</span></div>`
+    : "";
   panel.querySelector(".fm-node-list").innerHTML = nodeHtml
-    ? `<div class="fm-table-head fm-node-head"><span>包名（节点集）</span><span>引用 / 来源</span><span>操作</span></div>${nodeHtml}<div class="fm-table-foot">共 ${missingNodePackages.length} 项</div>`
-    : '<div class="fm-empty"><strong>未发现缺失节点</strong><span>当前工作流节点均已注册</span></div>';
+    ? `${hiddenInstalledHtml}<div class="fm-table-head fm-node-head"><span>包名（节点集）</span><span>引用 / 来源</span><span>操作</span></div>${nodeHtml}<div class="fm-table-foot">共 ${missingNodePackages.length} 项</div>`
+    : `${hiddenInstalledHtml}<div class="fm-empty"><strong>未发现缺失节点</strong><span>当前工作流节点均已注册</span></div>`;
+  // 快速扫描不联网；等富化扫描带回候选后再按需补查，避免同一次打开重复打 GitHub 额度
+  if (!result.quick) void autoFillNodeCandidates(missingNodePackages, missingNodeCandidates);
+  syncNodeToolbar(panel);
+  applyInstallLabels();
   panel.querySelectorAll("[data-apply]").forEach((button) => {
     button.onclick = async () => {
       const model = result.models.find((item) => `${item.node_id}:${item.widget}` === button.dataset.apply);
@@ -2150,17 +4401,27 @@ async function scan(quiet = false, { quick = false, fresh = false, timeoutMs = R
       : fresh ? "正在重新扫描当前工作流（识别本地已下载模型）…" : "正在补充外部模型库候选…";
   }
   if (!quiet && !lastResult) panel.querySelector(".fm-summary").textContent = "正在扫描…";
+  scanInFlight = true;
   try {
     const result = await post("/findmodels/scan", { ...snapshot, quick, fresh }, { timeoutMs });
-    if (requestId !== scanRequestId || signature !== workflowSignature(workflowSnapshot())) return;
+    if (requestId !== scanRequestId || signature !== workflowSignature(workflowSnapshot())) {
+      // 结果已经过期：设置页若还在等这次结果，必须收尾，否则会一直停在“正在扫描…”
+      if (requestId === scanRequestId) failLocalScan(panel, "工作流在扫描期间发生变化，本次结果已丢弃，请重试。");
+      return;
+    }
     render(result);
+    // 标记这批结果是不是“显式重新扫描”来的，并记下对应的工作流签名
+    localScanState = { ...localScanState, source: fresh ? "fresh" : "quick", signature };
     if (quick) scheduleEnrichedScan();
     // 服务端已经认得、页面下拉还没跟上的模型：让节点定义重载一次，红框随之消失。
-    void syncCombosWithScan(result.models);
+    void syncCombosWithScan(result.models, result.stale_options);
   } catch (error) {
     if (requestId !== scanRequestId) return;
     updateToolbarButton(null, "扫描失败");
     if (scanStatus) scanStatus.textContent = `扫描失败：${requestErrorText(error)}`;
+    failLocalScan(panel, `${requestErrorText(error)}`);
+  } finally {
+    scanInFlight = false;
   }
 }
 
@@ -2277,6 +4538,691 @@ function watchTopToolbar() {
   toolbarObserver?.disconnect();
   toolbarObserver = new MutationObserver(() => mountToolbarButton());
   toolbarObserver.observe(document.body, { childList: true, subtree: true });
+}
+
+// ---------------------------------------------------------------------------
+// 工作流识别安装：读已保存的工作流文件 → 识别缺失插件 → 批量安装
+//
+// 与「缺失节点」的区别：那一段只看当前画布；这一段看磁盘上的 .json 文件，
+// 因此可以在不打开工作流、不打断手头画布的情况下把插件准备齐。
+// 三栏各自只读一处数据：工作流目录 / custom_nodes / 识别结果。
+// ---------------------------------------------------------------------------
+
+const WF_SOURCE_LABELS = {
+  workflow_package_github: "工作流自带仓库",
+  workflow_package_id: "工作流包名",
+  comfy_manager_github: "ComfyUI-Manager 映射",
+  comfy_manager_node_mapping: "ComfyUI-Manager 映射",
+};
+
+function wfErrorText(error) {
+  const text = requestErrorText(error);
+  // 后端没重启时新接口还是 404：说清楚原因，别让人以为是文件坏了
+  if (/\b404\b|Not Found/i.test(text)) return "识别接口还没生效：重启 ComfyUI 后即可使用";
+  return text;
+}
+
+function wfPanel() {
+  return document.getElementById("find-models-panel");
+}
+
+function wfSetStatus(text) {
+  wfInstall.status = String(text || "");
+  const box = wfPanel()?.querySelector("[data-wf-status]");
+  if (box) box.textContent = wfInstall.status;
+}
+
+function wfSetRow(key, patch) {
+  if (!key) return;
+  const current = wfInstall.rows.get(key) || {};
+  wfInstall.rows.set(key, { ...current, ...patch });
+}
+
+function wfStatusOf(nodePackage) {
+  const runtime = wfInstall.rows.get(nodePackage.key) || {};
+  if (runtime.phase === "precheck") return { tone: "busy", label: "检查中" };
+  if (runtime.phase === "installing") {
+    return { tone: "busy", label: `安装中 ${Math.round(Number(runtime.percent) || 0)}%` };
+  }
+  if (runtime.phase === "done") return { tone: "ok", label: "安装完成" };
+  if (runtime.phase === "failed") {
+    return { tone: "err", label: "失败", title: runtime.message || "安装失败" };
+  }
+  if (runtime.phase === "skipped") {
+    return { tone: "warn", label: "已存在", title: runtime.message || "custom_nodes 里已经有这个插件" };
+  }
+  if (runtime.assignedTo) {
+    return { tone: "info", label: "已在本机", title: `已标记为 ${runtime.assignedTo} 提供` };
+  }
+  if (nodePackage.status === "installed") {
+    const where = (nodePackage.installed_as || []).join("、");
+    return { tone: "ok", label: "已安装", title: where ? `custom_nodes 里已有：${where}` : "custom_nodes 里已有" };
+  }
+  if (nodePackage.status === "pending") {
+    return { tone: "todo", label: "待安装", title: nodePackage.repo_url || "" };
+  }
+  return { tone: "warn", label: "来源未知", title: "没有找到可靠的仓库来源" };
+}
+
+function wfPackageName(nodePackage) {
+  if (nodePackage.repo) return nodePackage.repo;
+  const packageId = String(nodePackage.id || "");
+  if (packageId && packageId !== "__unknown__") return packageId;
+  const types = nodePackage.node_types || [];
+  if (!types.length) return "未知插件";
+  const head = types.slice(0, 2).join(" · ");
+  return types.length > 2 ? `${head} +${types.length - 2}` : head;
+}
+
+function wfPackageSub(nodePackage) {
+  const types = nodePackage.node_types || [];
+  const parts = [`${types.length} 个节点`];
+  if (Number(nodePackage.count) > 1) parts.push(`引用 ${nodePackage.count} 次`);
+  if (nodePackage.status === "installed" && (nodePackage.installed_as || []).length) {
+    parts.push(`目录：${nodePackage.installed_as.join("、")}`);
+  } else if (nodePackage.source && WF_SOURCE_LABELS[nodePackage.source]) {
+    parts.push(WF_SOURCE_LABELS[nodePackage.source]);
+  }
+  return parts.join(" · ");
+}
+
+function wfRows() {
+  const packages = wfInstall.inspection?.packages || [];
+  return packages.map((nodePackage) => {
+    const runtime = wfInstall.rows.get(nodePackage.key) || {};
+    // 来源未知的项可以「采用备选」：GitHub 搜索出来的候选仓库要用户自己点头才用
+    const candidate = runtime.candidate || null;
+    const repo = candidate ? String(candidate.id || "") : String(nodePackage.repo || "");
+    const repoUrl = candidate ? String(candidate.repo_url || "") : String(nodePackage.repo_url || "");
+    const baseStatus = wfStatusOf(nodePackage);
+    const status = (!runtime.phase && !runtime.assignedTo && candidate)
+      ? { tone: "todo", label: "备选来源", title: repoUrl }
+      : baseStatus;
+    const checked = typeof runtime.checked === "boolean"
+      ? runtime.checked
+      : Boolean(candidate) || (nodePackage.status === "pending" && !runtime.assignedTo);
+    // 只有「还没装、有来源、没被人工指派」的行可以勾选；安装中/已完成/已存在都锁住
+    const phaseLocked = ["precheck", "installing", "done", "skipped"].includes(runtime.phase);
+    const enabled = Boolean(repoUrl)
+      && nodePackage.status !== "installed"
+      && !runtime.assignedTo
+      && !phaseLocked;
+    return {
+      key: nodePackage.key,
+      name: wfPackageName(nodePackage),
+      sub: wfPackageSub(nodePackage),
+      tone: status.tone,
+      label: status.label,
+      statusTitle: status.title || "",
+      checked,
+      enabled,
+      selected: wfInstall.selectedRow === nodePackage.key,
+      repo,
+      repoUrl,
+      id: String(nodePackage.id || ""),
+      known: Boolean(nodePackage.known),
+      nodeTypes: (nodePackage.node_types || []).map(String),
+      candidates: candidate ? [] : (nodePackage.candidates || []),
+      fullTitle: [wfPackageName(nodePackage), (nodePackage.node_types || []).join("、")]
+        .filter(Boolean).join("："),
+    };
+  });
+}
+
+function wfTimeText(seconds) {
+  const value = Number(seconds);
+  if (!Number.isFinite(value) || value <= 0) return "";
+  const date = new Date(value * 1000);
+  const pad = (number) => String(number).padStart(2, "0");
+  return `${date.getMonth() + 1}月${date.getDate()}日 ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function wfRenderChip(panel) {
+  const chip = panel.querySelector("[data-wf-chip]");
+  if (!chip) return;
+  chip.classList.remove("is-ok", "is-busy", "is-warn");
+  if (wfInstall.inspecting) {
+    chip.textContent = "识别中…";
+    chip.classList.add("is-busy");
+    return;
+  }
+  if (wfInstall.inspectError) {
+    chip.textContent = "识别失败";
+    chip.classList.add("is-warn");
+    return;
+  }
+  const inspection = wfInstall.inspection;
+  if (!inspection) {
+    chip.textContent = "未选择工作流";
+    return;
+  }
+  const count = (inspection.packages || []).length;
+  const name = inspection.file?.name || "工作流";
+  chip.textContent = count ? `${name} · 缺 ${count} 个插件` : `${name} · 没有缺失`;
+  chip.title = `${name}：${inspection.node_count || 0} 个节点`;
+  if (!count) chip.classList.add("is-ok");
+}
+
+function wfRenderWorkflowList(panel) {
+  const list = panel.querySelector("[data-wf-workflow-list]");
+  if (!list) return;
+  const count = panel.querySelector("[data-wf-workflow-count]");
+  if (count) count.textContent = String(wfInstall.items.length);
+  if (wfInstall.loading && !wfInstall.items.length) {
+    list.innerHTML = '<p class="fm-wf-empty">正在读取工作流目录…</p>';
+    return;
+  }
+  if (wfInstall.error) {
+    list.innerHTML = `<p class="fm-wf-empty err">${escapeHtml(wfInstall.error)}</p>`;
+    return;
+  }
+  const keyword = wfInstall.search.trim().toLowerCase();
+  const items = wfInstall.items.filter((item) => !keyword
+    || item.name.toLowerCase().includes(keyword)
+    || item.rel.toLowerCase().includes(keyword));
+  const outside = wfInstall.selectedPath && !wfInstall.selectedRel
+    ? `<button type="button" class="fm-wf-item is-active is-outside" data-wf-workflow=""
+         title="${escapeHtml(wfInstall.selectedPath)}"><span>${escapeHtml(wfInstall.selectedPath.split(/[\\\\/]/).pop() || "")}</span><em>外部</em></button>`
+    : "";
+  if (!items.length) {
+    list.innerHTML = outside
+      + `<p class="fm-wf-empty">${wfInstall.items.length ? "没有匹配的工作流" : "工作流目录里还没有 .json 文件"}</p>`;
+    return;
+  }
+  list.innerHTML = outside + items.map((item) => {
+    const active = !wfInstall.selectedPath && item.rel === wfInstall.selectedRel ? " is-active" : "";
+    return `<button type="button" class="fm-wf-item${active}" data-wf-workflow="${escapeHtml(item.rel)}"
+      title="${escapeHtml(item.rel)}${item.modified ? ` · ${wfTimeText(item.modified)}` : ""}">
+      <span>${escapeHtml(item.name)}</span></button>`;
+  }).join("");
+}
+
+function wfRenderPluginList(panel) {
+  const list = panel.querySelector("[data-wf-plugin-list]");
+  if (!list) return;
+  const count = panel.querySelector("[data-wf-plugin-count]");
+  if (count) count.textContent = String(installedPlugins.count || installedPlugins.items.length);
+  if (!installedPlugins.loaded) {
+    list.innerHTML = `<p class="fm-wf-empty">${installedPlugins.error ? escapeHtml(installedPlugins.error) : "正在读取插件目录…"}</p>`;
+    return;
+  }
+  const keyword = wfInstall.pluginSearch.trim().toLowerCase();
+  const items = installedPlugins.items.filter((plugin) => !keyword
+    || plugin.name.toLowerCase().includes(keyword)
+    || plugin.repo.toLowerCase().includes(keyword));
+  if (!items.length) {
+    list.innerHTML = '<p class="fm-wf-empty">没有匹配的插件</p>';
+    return;
+  }
+  list.innerHTML = items.map((plugin) => {
+    const active = plugin.name === wfInstall.selectedPlugin ? " is-active" : "";
+    const title = [plugin.name, plugin.repo, plugin.disabled ? "已禁用（.disabled）" : ""]
+      .filter(Boolean).join(" · ");
+    return `<button type="button" class="fm-wf-item${active}" data-wf-plugin="${escapeHtml(plugin.name)}"
+      title="${escapeHtml(title)}"><span>${escapeHtml(plugin.name)}</span>${plugin.disabled ? "<em>.disabled</em>" : ""}</button>`;
+  }).join("");
+}
+
+function wfRenderMissing(panel) {
+  const box = panel.querySelector("[data-wf-missing]");
+  if (!box) return;
+  if (wfInstall.inspecting) {
+    box.innerHTML = '<p class="fm-wf-empty">正在识别…（首次识别要查节点来源，稍等几秒）</p>';
+    return;
+  }
+  if (wfInstall.inspectError) {
+    box.innerHTML = `<p class="fm-wf-empty err">${escapeHtml(wfInstall.inspectError)}</p>`;
+    return;
+  }
+  if (!wfInstall.inspection) {
+    box.innerHTML = '<p class="fm-wf-empty">先在左边选一个工作流，或点「打开其他工作流」</p>';
+    return;
+  }
+  const rows = wfRows();
+  if (!rows.length) {
+    box.innerHTML = '<p class="fm-wf-empty ok">这个工作流没有缺失插件</p>';
+    return;
+  }
+  box.innerHTML = rows.map((row) => {
+    // 没有可靠来源时，把 GitHub 搜索到的第一个候选摆在行内，点一下才采用
+    const alternative = (!row.repoUrl && (row.candidates || []).length)
+      ? `<button type="button" class="fm-wf-alt" data-wf-alt="${escapeHtml(row.key)}"
+           title="GitHub 搜索的候选仓库，采用前请自行确认：${escapeHtml((row.candidates || []).map((item) => item.id).join("、"))}"
+         >备选：${escapeHtml(String(row.candidates[0].id || "").split("/").pop() || "")}</button>`
+      : "";
+    return `
+    <div class="fm-wf-row${row.selected ? " is-selected" : ""}${row.checked ? " is-checked" : ""}"
+         data-wf-row="${escapeHtml(row.key)}" title="${escapeHtml(row.fullTitle)}">
+      <input type="checkbox" data-wf-check="${escapeHtml(row.key)}"
+             ${row.checked ? "checked" : ""} ${row.enabled ? "" : "disabled"}
+             aria-label="勾选安装 ${escapeHtml(row.name)}">
+      <div class="fm-wf-row-main">
+        <strong>${escapeHtml(row.name)}</strong>
+        <em>${escapeHtml(row.sub)}</em>
+        ${alternative}
+      </div>
+      <span class="fm-wf-badge ${row.tone}" title="${escapeHtml(row.statusTitle)}">${escapeHtml(row.label)}</span>
+    </div>`;
+  }).join("");
+}
+
+function wfMarkScroll(panel) {
+  if (!panel) return;
+  panel.querySelectorAll(".fm-wf-scroll, .fm-wf-rows").forEach((box) => {
+    const scrollable = box.scrollHeight > box.clientHeight + 2;
+    box.classList.toggle("is-scrollable", scrollable);
+    box.classList.toggle(
+      "is-at-end",
+      !scrollable || box.scrollTop + box.clientHeight >= box.scrollHeight - 2,
+    );
+  });
+}
+
+function wfRenderFooter(panel) {
+  const button = panel.querySelector("[data-wf-install]");
+  const status = panel.querySelector("[data-wf-status]");
+  if (status) status.textContent = wfInstall.status;
+  if (!button) return;
+  const pending = wfRows().filter((row) => row.checked && row.enabled).length;
+  button.disabled = wfInstall.running || pending === 0;
+  button.textContent = wfInstall.running
+    ? "安装中…"
+    : (pending ? `一键安装缺失插件（${pending}）` : "一键安装缺失插件");
+}
+
+function wfSyncControls(panel) {
+  const rescue = panel.querySelector("[data-wf-rescue]");
+  if (rescue) rescue.checked = rescueModeEnabled(panel);
+  const deps = panel.querySelector("[data-wf-deps]");
+  if (deps) deps.checked = installDependenciesEnabled(panel);
+  const mirror = panel.querySelector("[data-wf-mirror]");
+  if (mirror) mirror.value = nodeMirrorKey;
+  const toolbarMirror = panel.querySelector("[data-node-mirror]");
+  if (toolbarMirror) toolbarMirror.value = nodeMirrorKey;
+}
+
+function wfRenderAll(panel) {
+  wfRenderChip(panel);
+  wfRenderWorkflowList(panel);
+  wfRenderPluginList(panel);
+  wfRenderMissing(panel);
+  wfRenderFooter(panel);
+  wfMarkScroll(panel);
+}
+
+async function wfLoadWorkflows({ force = false } = {}) {
+  const panel = wfPanel();
+  if (!panel || wfInstall.loading) return;
+  if (wfInstall.loaded && !force) return;
+  wfInstall.loading = true;
+  wfInstall.error = "";
+  wfRenderWorkflowList(panel);
+  try {
+    const data = await get("/findnodes/workflows", { timeoutMs: 30000 });
+    wfInstall.items = Array.isArray(data.items) ? data.items : [];
+    wfInstall.roots = Array.isArray(data.roots) ? data.roots : [];
+    wfInstall.loaded = true;
+  } catch (error) {
+    wfInstall.error = wfErrorText(error);
+  } finally {
+    wfInstall.loading = false;
+    wfRenderAll(panel);
+  }
+}
+
+async function wfInspect(panel, target) {
+  if (!panel || wfInstall.inspecting) return;
+  wfInstall.inspecting = true;
+  wfInstall.inspectError = "";
+  wfInstall.inspection = null;
+  wfInstall.rows.clear();
+  wfSetStatus("正在识别缺失插件…");
+  wfRenderAll(panel);
+  try {
+    const data = await post("/findnodes/workflow/inspect", target, { timeoutMs: 180000 });
+    if (!data || data.ok === false) throw new Error(data?.message || "识别失败");
+    wfInstall.inspection = data;
+    const file = data.file || {};
+    if (file.rel) {
+      wfInstall.selectedRel = file.rel;
+      wfInstall.selectedPath = "";
+    } else if (file.path) {
+      wfInstall.selectedPath = file.path;
+      wfInstall.selectedRel = "";
+    }
+    const packages = data.packages || [];
+    // 不默认选中任何一行：选中态是「要给谁指派来源」的开关，自动选中会让第一次点击变成取消
+    wfInstall.selectedRow = "";
+    const missing = packages.filter((item) => item.status !== "installed").length;
+    wfSetStatus(packages.length
+      ? `识别完成：${data.node_count || 0} 个节点里有 ${missing} 个插件缺失${packages.length - missing ? `，${packages.length - missing} 个已安装` : ""}`
+      : `识别完成：${data.node_count || 0} 个节点都用本机已有的插件`);
+  } catch (error) {
+    wfInstall.inspectError = wfErrorText(error);
+    wfSetStatus(`识别失败：${wfInstall.inspectError}`);
+  } finally {
+    wfInstall.inspecting = false;
+    wfRenderAll(panel);
+    wfHintForSelection(panel);
+  }
+}
+
+function wfHintForSelection(panel) {
+  const hint = panel?.querySelector("[data-wf-plugin-hint]");
+  if (!hint) return;
+  const selected = wfRows().find((row) => row.selected);
+  if (!selected) {
+    hint.textContent = "本机 custom_nodes 里的插件。先点右侧缺失项，再点插件，即可标记「由该插件提供」。";
+    return;
+  }
+  hint.textContent = `已选中「${selected.name}」：点下面任一个插件，即可把它标记为「该插件已在本机提供」。`;
+}
+
+async function wfSelectWorkflow(panel, rel) {
+  if (!panel) return;
+  if (wfInstall.running) {
+    wfSetStatus("正在安装，等这一轮结束再切换工作流");
+    return;
+  }
+  if (!rel) return;
+  wfInstall.selectedRel = rel;
+  wfInstall.selectedPath = "";
+  wfInstall.selectedRow = "";
+  wfRenderWorkflowList(panel);
+  await wfInspect(panel, { rel });
+}
+
+async function wfPickWorkflow(panel) {
+  if (!panel || wfInstall.inspecting) return;
+  wfSetStatus("正在打开文件选择框…");
+  try {
+    const data = await post("/findnodes/workflows/pick", {}, { timeoutMs: 300000 });
+    if (!data?.ok) throw new Error(data?.message || "没有选中文件");
+    if (data.canceled) {
+      wfSetStatus("已取消选择工作流");
+      return;
+    }
+    wfInstall.selectedPath = data.path || "";
+    wfInstall.selectedRel = data.rel || "";
+    wfInstall.selectedRow = "";
+    wfRenderWorkflowList(panel);
+    await wfInspect(panel, data.rel ? { rel: data.rel } : { path: data.path });
+  } catch (error) {
+    wfSetStatus(`打开工作流失败：${wfErrorText(error)}`);
+  }
+}
+
+async function wfRefreshAll(panel) {
+  if (!panel || wfInstall.running) return;
+  wfSetStatus("正在刷新工作流与插件目录…");
+  await loadInstalledPlugins({ force: true });
+  await wfLoadWorkflows({ force: true });
+  wfRenderAll(panel);
+  if (wfInstall.selectedRel) await wfInspect(panel, { rel: wfInstall.selectedRel });
+  else if (wfInstall.selectedPath) await wfInspect(panel, { path: wfInstall.selectedPath });
+}
+
+function wfAssignPlugin(panel, name) {
+  const plugin = installedPlugins.items.find((item) => item.name === name);
+  wfInstall.selectedPlugin = name;
+  const hint = panel.querySelector("[data-wf-plugin-hint]");
+  const row = wfRows().find((item) => item.selected);
+  const detail = [name, plugin?.repo, plugin?.disabled ? "已禁用" : ""].filter(Boolean).join(" · ");
+  if (!row) {
+    if (hint) hint.textContent = `${detail}；先在右侧点中一个缺失项，再点插件就能标记来源。`;
+    wfRenderPluginList(panel);
+    return;
+  }
+  const runtime = wfInstall.rows.get(row.key) || {};
+  if (runtime.phase === "installing" || runtime.phase === "precheck") {
+    if (hint) hint.textContent = "这一项正在安装，等它结束再指派来源。";
+    wfRenderPluginList(panel);
+    return;
+  }
+  wfSetRow(row.key, { assignedTo: name, checked: false, candidate: null });
+  wfSetStatus(`已标记「${row.name}」由 ${name} 提供；若节点仍然缺失，重启 ComfyUI 后再试`);
+  wfRenderPluginList(panel);
+  wfRenderMissing(panel);
+  wfRenderFooter(panel);
+  wfHintForSelection(panel);
+}
+
+async function wfWaitJob(jobId, key, timeoutMs = 1800000) {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < timeoutMs) {
+    await new Promise((resolve) => window.setTimeout(resolve, 700));
+    let data;
+    try {
+      data = await get("/findnodes/install/jobs", { timeoutMs: 20000 });
+    } catch (error) {
+      continue; // 后端重启期间轮询失败不作结论
+    }
+    const job = (data.jobs || []).find((item) => item.id === jobId);
+    if (!job) return null;
+    const percent = Math.max(0, Math.min(100, Number(job.progress) || 0));
+    if (job.status === "running" || job.status === "queued") {
+      wfSetRow(key, { phase: "installing", percent, message: job.message || "" });
+      const panel = wfPanel();
+      if (panel) {
+        wfRenderMissing(panel);
+        wfRenderFooter(panel);
+      }
+      wfSetStatus(`${job.title || "插件"}：${job.stage_label || job.message || "安装中"} ${percent}%`);
+      continue;
+    }
+    if (job.status === "completed" || job.status === "failed") return job;
+  }
+  return null;
+}
+
+async function wfInstallChecked(panel) {
+  if (!panel || wfInstall.running) return;
+  const targets = wfRows().filter((row) => row.checked && row.enabled);
+  if (!targets.length) {
+    wfSetStatus("没有勾选可安装的插件");
+    wfRenderFooter(panel);
+    return;
+  }
+  wfInstall.running = true;
+  // 让 finishPluginInstall 跳过逐个热加载：整批装完统一激活一次，避免反复重扫
+  bulkInstallInProgress = true;
+  const activations = [];
+  const failures = [];
+  let done = 0;
+  wfSetStatus(`准备安装 ${targets.length} 个插件…`);
+  wfRenderAll(panel);
+  try {
+    for (let index = 0; index < targets.length; index += 1) {
+      const row = targets[index];
+      wfSetRow(row.key, { phase: "precheck", percent: 0 });
+      wfSetStatus(`正在检查 ${row.name}（${index + 1}/${targets.length}）`);
+      wfRenderAll(panel);
+      let check = null;
+      try {
+        check = await precheckInstall({
+          node_type: row.nodeTypes[0] || "",
+          package_id: row.known ? row.id : "",
+          repo_url: row.repoUrl,
+        });
+      } catch (error) {
+        // 预检本身失败不拦人：安装接口里还有同一套判重
+      }
+      if (check?.blocking) {
+        wfSetRow(row.key, { phase: "skipped", message: `已存在：${installConflictSummary(check)}` });
+        wfRenderAll(panel);
+        continue;
+      }
+      let job = null;
+      try {
+        job = await startPluginInstall({
+          nodeType: row.nodeTypes[0] || "",
+          packageId: row.known ? row.id : "",
+          pluginId: row.repo,
+          repoUrl: row.repoUrl,
+          title: row.name,
+          activityKey: `wf:${row.key}`,
+          button: null,
+          overwrite: false,
+        });
+      } catch (error) {
+        job = null;
+      }
+      if (!job) {
+        const message = installCancelledByUser ? "已存在，未创建重复目录" : "安装任务未能启动";
+        wfSetRow(row.key, { phase: "failed", message });
+        failures.push(`${row.name}：${message}`);
+        wfRenderAll(panel);
+        continue;
+      }
+      const finished = await wfWaitJob(job.id, row.key);
+      if (!finished) {
+        wfSetRow(row.key, { phase: "failed", message: "等待安装结果超时" });
+        failures.push(`${row.name}：等待超时，请到「下载任务」查看`);
+      } else if (finished.status === "completed") {
+        wfSetRow(row.key, { phase: "done", percent: 100 });
+        done += 1;
+        activations.push({
+          path: finished.result?.path || "",
+          nodeTypes: row.nodeTypes,
+          title: row.name,
+        });
+      } else {
+        const message = finished.message || finished.error || "安装失败";
+        wfSetRow(row.key, { phase: "failed", message });
+        failures.push(`${row.name}：${message}`);
+      }
+      wfRenderAll(panel);
+    }
+  } finally {
+    bulkInstallInProgress = false;
+    wfInstall.running = false;
+  }
+  wfSetStatus(`本轮结束：安装 ${done} 个${failures.length ? `，失败 ${failures.length} 个（${failures[0]}）` : ""}`);
+  await loadInstalledPlugins({ force: true });
+  wfRenderAll(panel);
+  if (activations.length) {
+    const outcome = await activateInstalledPlugins(activations, { panel });
+    if (outcome?.text) wfSetStatus(`本轮结束：安装 ${done} 个 · ${outcome.text}`);
+  }
+  // 重新识别：装好的项会变成「已安装」或直接消失，勾选状态跟着归零
+  if (wfInstall.selectedRel) await wfInspect(panel, { rel: wfInstall.selectedRel });
+  else if (wfInstall.selectedPath) await wfInspect(panel, { path: wfInstall.selectedPath });
+  scheduleScan(0, true);
+}
+
+function wireWorkflowInstall(panel) {
+  const section = panel.querySelector("[data-wf]");
+  if (!section) return;
+  // 列表内容一变就重算「还能不能往下滚」，底部渐隐跟着出现/收起
+  let scrollMarkQueued = false;
+  const queueScrollMark = () => {
+    if (scrollMarkQueued) return;
+    scrollMarkQueued = true;
+    requestAnimationFrame(() => {
+      scrollMarkQueued = false;
+      wfMarkScroll(panel);
+    });
+  };
+  section.addEventListener("scroll", queueScrollMark, true);
+  if (typeof MutationObserver === "function") {
+    new MutationObserver(queueScrollMark).observe(section, { childList: true, subtree: true });
+  }
+  const workflowSearch = section.querySelector("[data-wf-workflow-search]");
+  if (workflowSearch) {
+    workflowSearch.oninput = () => {
+      wfInstall.search = workflowSearch.value;
+      wfRenderWorkflowList(panel);
+    };
+  }
+  const pluginSearch = section.querySelector("[data-wf-plugin-search]");
+  if (pluginSearch) {
+    pluginSearch.oninput = () => {
+      wfInstall.pluginSearch = pluginSearch.value;
+      wfRenderPluginList(panel);
+    };
+  }
+  const workflowList = section.querySelector("[data-wf-workflow-list]");
+  if (workflowList) {
+    workflowList.onclick = (event) => {
+      const item = event.target.closest("[data-wf-workflow]");
+      if (item) void wfSelectWorkflow(panel, item.dataset.wfWorkflow || "");
+    };
+  }
+  const pluginList = section.querySelector("[data-wf-plugin-list]");
+  if (pluginList) {
+    pluginList.onclick = (event) => {
+      const item = event.target.closest("[data-wf-plugin]");
+      if (item) wfAssignPlugin(panel, item.dataset.wfPlugin || "");
+    };
+  }
+  const openButton = section.querySelector("[data-wf-open]");
+  if (openButton) openButton.onclick = () => void wfPickWorkflow(panel);
+  const refreshButton = section.querySelector("[data-wf-refresh]");
+  if (refreshButton) refreshButton.onclick = () => void wfRefreshAll(panel);
+  const installButton = section.querySelector("[data-wf-install]");
+  if (installButton) installButton.onclick = () => void wfInstallChecked(panel);
+  const missingBox = section.querySelector("[data-wf-missing]");
+  if (missingBox) {
+    missingBox.onclick = (event) => {
+      const alternative = event.target.closest("[data-wf-alt]");
+      if (alternative) {
+        event.stopPropagation();
+        const key = alternative.dataset.wfAlt || "";
+        const row = wfRows().find((item) => item.key === key);
+        const candidate = row?.candidates?.[0];
+        if (!candidate) return;
+        // 采用了备选来源就不再算「已在本机提供」
+        wfSetRow(key, { candidate, checked: true, assignedTo: null });
+        wfSetStatus(`已采用备选来源 ${candidate.id}；安装前请确认它确实提供这些节点`);
+        wfRenderMissing(panel);
+        wfRenderFooter(panel);
+        return;
+      }
+      const check = event.target.closest("[data-wf-check]");
+      if (check) {
+        wfSetRow(check.dataset.wfCheck || "", { checked: check.checked });
+        const row = event.target.closest("[data-wf-row]");
+        if (row) row.classList.toggle("is-checked", check.checked);
+        wfRenderFooter(panel);
+        return;
+      }
+      const row = event.target.closest("[data-wf-row]");
+      if (!row) return;
+      const key = row.dataset.wfRow || "";
+      wfInstall.selectedRow = wfInstall.selectedRow === key ? "" : key;
+      wfRenderMissing(panel);
+      wfHintForSelection(panel);
+    };
+  }
+  // 救援模式 / 依赖开关与上方工具条共用同一份状态：在这里改，上面跟着变，反之亦然
+  const rescue = section.querySelector("[data-wf-rescue]");
+  if (rescue) {
+    rescue.onchange = () => {
+      const toolbar = panel.querySelector("[data-node-rescue]");
+      if (toolbar) toolbar.checked = rescue.checked;
+      syncNodeToolbar(panel);
+    };
+  }
+  const deps = section.querySelector("[data-wf-deps]");
+  if (deps) {
+    deps.onchange = () => {
+      const toolbar = panel.querySelector("[data-install-dependencies]");
+      if (toolbar) toolbar.checked = deps.checked;
+    };
+  }
+  const mirror = section.querySelector("[data-wf-mirror]");
+  if (mirror) {
+    mirror.onchange = () => {
+      setNodeMirror(mirror.value);
+      const toolbar = panel.querySelector("[data-node-mirror]");
+      if (toolbar) toolbar.value = nodeMirrorKey;
+      applyMirrorToDom(panel);
+      updateMirrorBadge(panel, { flash: true });
+      wfSyncControls(panel);
+    };
+  }
+  wfSyncControls(panel);
+  wfRenderAll(panel);
 }
 
 app.registerExtension({
