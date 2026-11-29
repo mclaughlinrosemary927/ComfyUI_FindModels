@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.46.0`
+> 当前项目版本：`1.46.1`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -194,6 +194,20 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **历史归档清退与二次复查（1.46.1）**：
+  - 删除 `.workbuddy/cleanup-archive-2026-11-27.tar.gz`（2.6 MB）。**这是本机唯一一处明文夸克登录态**：
+    `_cookie.txt` / `_cookie_fresh.txt` 内含 `ctoken` / `__pus` / `__puus` / `b-user-id` / `grey-id` / `__kp`，
+    拿到即可直接登录。归档里还有 42 个日志与临时探测文件、2 个 `preview_quark_auth*.html`、以及
+    `backup/findmodels-20261126-091913/`（249 KB 的 11-26 代码全量备份，已被仓库 48 个提交完整覆盖）。
+  - **以后不要再把 Cookie 落到工作区文件里再打包存档**。夸克登录态的唯一落盘位置是插件的 `quark_auth/<key>.json`
+    （AES-256-GCM 或 HMAC-CTR 加密，`.key` 由 DPAPI 包裹），明文 cookie 只应在内存里传给 `--save-cookie` 后立即丢弃。
+  - 复查并确认无需处理的项：插件仓 `models/`（6 个空子目录、0 文件，代码里没有任何 `mkdir` 创建它，
+    只有 `find_models.py:1105` 读 `root/"models"/alias`；`.gitignore` 已排除且 `PROJECT_HANDOFF.md` 登记为运行时目录，
+    保留）；`custom_nodes/` 下无 `.disabled` / `.replaced-*` / `*.bak` / `*.old`；ComfyUI 主目录无 `*findmodels*` 杂项；
+    `E:/Project/AIGC/ComfyUI/custom_nodes/ComfyUI_FindModels` 是同一份目录（同一 `.git`），不是重复副本。
+  - 按用户要求保留、不视为垃圾：工作区 5 份分析/报告 `.md` 与 `quark_autofetch.py`（`TE启动器-节点安装改造方案.md`
+    是 `node_installer.py` 的设计依据）、`.workbuddy/memory/` 的记忆与日志。
+  - 本版仓库侧无代码改动，只为留档复查结论；逐项原因见 `scratch/CLEANUP-2026-11-29.md` 的「第二轮复查」段。
 - **页签提示文案与工作区整理（1.46.0）**：
   - 四页签摘要栏的提示语由 `TAB_SUMMARY_HINTS` 统一提供（`web/find_models.js`），`setActiveTab()` 调
     `syncSummaryHint(panel, tab)`，`applyMatch()` 不再写死同一句话。**只在摘要栏处于 `.fm-summary-ok` 时改写**：
