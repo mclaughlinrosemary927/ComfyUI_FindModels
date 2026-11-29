@@ -10,6 +10,7 @@ quark_auth/
 local_scan_roots.json
 quark_library_index.json
 quark_libraries.json
+quark_library_check.json
 
 # 临时产物与系统垃圾
 *.log

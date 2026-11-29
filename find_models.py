@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import hashlib
+import importlib
 import inspect
 import json
+import logging
 import os
 import re
 import shutil
@@ -28,13 +30,28 @@ from server import PromptServer
 from .model_finder import MODEL_EXTENSIONS, analyze, basename, is_model_name, normalize_path, normalized_stem
 from .node_installer import (
     COMFY_MANAGER_NODE_MAP_URL,
+    GITHUB_SEARCH_URL,
+    MIRROR_CLONE_PREFIXES,
+    STAGE_LABELS,
     allowed_repo_url,
     github_fallback_candidates,
+    install_conflicts,
     install_plugin,
+    installed_plugins,
     missing_workflow_node_packages,
     missing_workflow_node_types,
+    node_search_terms,
+    rank_github_repos,
+    resolve_activation_target,
 )
 from .quark_library_index import LibraryIndexError, QuarkLibraryIndex
+from .workflow_files import (
+    WorkflowError,
+    list_workflow_files,
+    parse_workflow,
+    read_workflow_json,
+    workflow_roots,
+)
 from . import quark_auth_crypto
 
 
@@ -48,10 +65,9 @@ ALLOWED_DOWNLOAD_HOSTS = {
     "cdn-lfs-eu-1.hf.co",
     "cas-bridge.xethub.hf.co",
 }
-QUARK_MODEL_LIBRARIES = (
-    {"name": "夸克模型库 1", "share_id": "fb913d649b18", "url": "https://pan.quark.cn/s/fb913d649b18"},
-    {"name": "夸克模型库 2", "share_id": "4680ac866516", "url": "https://pan.quark.cn/s/4680ac866516"},
-)
+# 默认不内置任何模型库：插件不再替用户预置分享链接，列表完全由用户在本机添加。
+# 配置落盘在 quark_libraries.json（.gitignore 已排除），不会随仓库提交或上传。
+QUARK_MODEL_LIBRARIES: tuple[dict[str, str], ...] = ()
 QUARK_API = "https://drive-pc.quark.cn/1/clouddrive"
 QUARK_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -123,7 +139,17 @@ KNOWN_MODEL_SOURCES = {
 }
 DOWNLOAD_JOBS: dict[str, dict[str, Any]] = {}
 DOWNLOAD_TASKS: dict[str, asyncio.Task[Any]] = {}
+# 节点插件安装任务：克隆 + pip 装依赖动辄几分钟，远超前端 fetch 的 60 秒超时，
+# 因此安装改为后台任务，由界面轮询拿真实进度（阶段 + 百分比 + 当前包名）。
+INSTALL_JOBS: dict[str, dict[str, Any]] = {}
+INSTALL_TASKS: dict[str, asyncio.Task[Any]] = {}
+INSTALL_JOB_KEEP_SECONDS = 1800.0
+INSTALL_ACTIVE_STATUSES = {"queued", "running"}
+INSTALL_FINISHED_STATUSES = {"completed", "failed"}
 EXTERNAL_FOLDER_CONFIG = Path(__file__).with_name("external_model_folder.json")
+# 外部模型库支持任意多个目录：配置里存 {"version": 2, "paths": [...]}，
+# 旧版单目录 {"path": "..."} 读取时自动兼容（不改用户已有配置）。
+EXTERNAL_FOLDER_LIMIT = 32
 LOCAL_SCAN_ROOTS_CONFIG = Path(__file__).with_name("local_scan_roots.json")
 # 夸克登录态：多用户隔离。
 # - QUARK_AUTH_DIR 下每个访问者一份文件，文件名是身份哈希（不含账号信息）；
@@ -135,15 +161,34 @@ CLIENT_ID_HEADER = "X-FindModels-Client"
 LOCAL_USER_KEY = "local"
 _CURRENT_USER: contextvars.ContextVar[str] = contextvars.ContextVar("findmodels_user_key", default="")
 QUARK_INDEX_CONFIG = Path(__file__).with_name("quark_library_index.json")
-# 模型库分享链接（用户可增删）：落盘文件不存在时使用 QUARK_MODEL_LIBRARIES 作为默认值
+# 模型库分享链接（用户可增删）：只落盘在用户本机，缺省为空，不内置任何默认库
 QUARK_LIBRARIES_CONFIG = Path(__file__).with_name("quark_libraries.json")
+# 模型库链接可达性检测结果：启动时自动检测一次，结果落盘供界面显示上次结论
+QUARK_LIBRARY_CHECK_CONFIG = Path(__file__).with_name("quark_library_check.json")
+# 检测的瞬时状态（是否正在跑、最近一次异常）；持久结论落在上面的 JSON 里
+LIBRARY_CHECK_STATE: dict[str, Any] = {"running": False, "started_at": 0.0, "error": ""}
+LIBRARY_CHECK_STARTUP_DELAY = 8.0
 EXTERNAL_INDEX_CACHE: dict[str, list[dict[str, Any]]] = {}
-EXTERNAL_INDEX_ROOT: str | None = None
+EXTERNAL_INDEX_KEY: tuple[str, ...] | None = None
 EXTERNAL_INDEX_TASK: asyncio.Task[Any] | None = None
 EXTERNAL_INDEX_BUILT_AT = 0.0
 EXTERNAL_INDEX_MAX_AGE = 120.0
 LOCAL_SCAN_CACHE: dict[str, Any] = {"key": None, "index": {}, "built_at": 0.0, "seconds": 0.0}
-LOCAL_SCAN_TTL_SECONDS = 5.0
+# 全盘同名索引只用于“本地别处也有这个文件”的提示，属于锦上添花。
+# 扫描根目录常常是整个 ComfyUI 便携包（实测 16 万文件、约 2 秒），5 秒 TTL 等于每次扫描都重建，
+# 所以这里把 TTL 拉到 5 分钟，只有显式「重新扫描」（fresh=true）或目录变更才失效。
+LOCAL_SCAN_TTL_SECONDS = 300.0
+# 遍历时整棵跳过的目录：这些位置不可能放 ComfyUI 模型，却往往是文件数最多的部分
+# （python_embeded 一个目录就占 16 万文件里的绝大部分）。
+LOCAL_SCAN_SKIP_DIRS = frozenset({
+    "python_embeded",
+    "__pycache__",
+    "site-packages",
+    "node_modules",
+    ".git",
+    ".venv",
+    "venv",
+})
 # 节点控件 → 模型分类 的解析结果缓存：(确定分类, 候选分类列表, 时间)
 # 解析一次要遍历全部已注册模型目录，单个控件可达数百毫秒
 _NODE_CATEGORY_CACHE: dict[tuple[str, str, str], tuple[str | None, list[str], float]] = {}
@@ -652,6 +697,49 @@ def _node_category_candidates(node_type: Any, widget_name: Any, widget_value: An
     return _node_category_cache_entry(node_type, widget_name, widget_value)[1]
 
 
+def _spec_option_values(spec: Any) -> list[str] | None:
+    """控件规格里的下拉选项。
+
+    ComfyUI 有两套写法：
+    - 旧式：``[[option, ...], {"default": ...}]``
+    - V3（io.Combo.Input）：``["COMBO", {"options": [...], ...}]``
+    只解析出字符串选项，动态选项（函数）不在此处理。
+    """
+    if not isinstance(spec, (tuple, list)) or not spec:
+        return None
+    head = spec[0]
+    if isinstance(head, (tuple, list)):
+        return [item for item in head if isinstance(item, str)]
+    if isinstance(head, str) and head.upper() == "COMBO" and len(spec) > 1 and isinstance(spec[1], dict):
+        options = spec[1].get("options")
+        if isinstance(options, (tuple, list)):
+            return [item for item in options if isinstance(item, str)]
+    return None
+
+
+def _model_categories_from_schema_source(node_class: Any) -> set[str]:
+    """从节点类的方法源码里找出它读取的模型目录。
+
+    V3 节点（``io.ComfyNode`` + ``define_schema``）没有 v1 ``INPUT_TYPES`` 的选项列表，
+    下拉内容只写在 schema 定义里（``io.Combo.Input(..., options=folder_paths.get_filename_list("vae_approx"))``），
+    对这类节点只能读源码；否则分类会退化成按控件名猜，把 vae 目录里的同名文件当成已安装。
+    """
+    categories: set[str] = set()
+    for attribute in ("INPUT_TYPES", "define_schema", "get_schema"):
+        method = getattr(node_class, attribute, None)
+        if method is None:
+            continue
+        try:
+            source = inspect.getsource(method)
+        except (OSError, TypeError):
+            continue
+        for raw in re.findall(r"get_filename_list\(\s*['\"]([^'\"]+)['\"]", source):
+            category = _registered_category(raw)
+            if category:
+                categories.add(category)
+    return categories
+
+
 def _resolve_node_registered_categories(node_type: Any, widget_name: Any, widget_value: Any = None) -> tuple[str | None, list[str]]:
     """Resolve model categories from the installed node's actual INPUT_TYPES registration."""
     candidates: list[str] = []
@@ -659,9 +747,17 @@ def _resolve_node_registered_categories(node_type: Any, widget_name: Any, widget
         import nodes
 
         node_class = nodes.NODE_CLASS_MAPPINGS.get(str(node_type or ""))
-        input_types = node_class.INPUT_TYPES()
     except Exception:
         return None, []
+    if node_class is None:
+        return None, []
+    try:
+        # V3 节点（io.ComfyNode）可能没有 v1 的 INPUT_TYPES，不能因此提前放弃
+        input_types = node_class.INPUT_TYPES()
+    except Exception:
+        input_types = {}
+    if not isinstance(input_types, dict):
+        input_types = {}
     widget = str(widget_name or "")
     sections = tuple(
         section
@@ -687,9 +783,9 @@ def _resolve_node_registered_categories(node_type: Any, widget_name: Any, widget
             ),
             None,
         )
-    values = spec[0] if isinstance(spec, (tuple, list)) and spec else None
-    if isinstance(values, (tuple, list)):
-        normalized = {normalize_path(str(item)).lower() for item in values if isinstance(item, str)}
+    values = _spec_option_values(spec)
+    if values:
+        normalized = {normalize_path(str(item)).lower() for item in values}
         if normalized:
             registered = getattr(folder_paths, "folder_names_and_paths", {})
             matches = []
@@ -712,15 +808,11 @@ def _resolve_node_registered_categories(node_type: Any, widget_name: Any, widget
                     candidates = containing
             if len(candidates) == 1:
                 return candidates[0], candidates
-    try:
-        source = inspect.getsource(node_class.INPUT_TYPES)
-    except (OSError, TypeError):
+    # V3 节点（io.ComfyNode + define_schema）没有 v1 INPUT_TYPES，选项只存在于 schema 定义里；
+    # 对这类节点直接从源码找 folder_paths.get_filename_list("...")，否则分类会退化成按控件名猜。
+    categories = _model_categories_from_schema_source(node_class)
+    if not categories:
         return None, candidates
-    categories = {
-        category
-        for raw in re.findall(r"get_filename_list\(\s*['\"]([^'\"]+)['\"]", source)
-        if (category := _registered_category(raw))
-    }
     # 源码里显式读取的目录优先于选项推断（例如 unet → diffusion_models）
     if len(categories) == 1:
         resolved = next(iter(categories))
@@ -818,28 +910,83 @@ def _clear_filename_cache(category: str) -> None:
     _new_listing_generation()
 
 
-def _load_external_folder() -> Path | None:
+def _normalize_folders(value: Any) -> list[Path]:
+    """把“单个路径 / 路径列表”统一成去重后的真实目录列表。
+
+    不存在的目录、无法解析的字符串直接丢弃 —— 外部目录是可选的加分项，
+    一个路径失效不能连累其余目录的匹配。
+    """
+    if value is None:
+        return []
+    items = value if isinstance(value, (list, tuple, set)) else [value]
+    folders: list[Path] = []
+    seen: set[str] = set()
+    for item in items:
+        if item is None or str(item).strip() == "":
+            continue
+        try:
+            path = Path(str(item)).expanduser().resolve()
+        except (OSError, ValueError, RuntimeError):
+            continue
+        key = os.path.normcase(str(path))
+        if key in seen or not path.is_dir():
+            continue
+        seen.add(key)
+        folders.append(path)
+    return folders
+
+
+def _load_external_folders() -> list[Path]:
+    """外部模型库目录列表。
+
+    新版配置 ``{"version": 2, "paths": [...]}``；旧版 ``{"path": "..."}`` 自动兼容，
+    下次保存时才写成新格式（不改动用户已有的单目录设置）。
+    """
     try:
         data = json.loads(EXTERNAL_FOLDER_CONFIG.read_text(encoding="utf-8"))
-        path = Path(str(data.get("path", ""))).expanduser().resolve()
-        return path if path.is_dir() else None
     except (OSError, ValueError, TypeError):
-        return None
+        return []
+    if not isinstance(data, dict):
+        return []
+    raw = data.get("paths")
+    if not isinstance(raw, list):
+        raw = [data.get("path")] if data.get("path") else []
+    return _normalize_folders(raw)
 
 
-def _save_external_folder(path: Path) -> None:
-    global EXTERNAL_INDEX_CACHE, EXTERNAL_INDEX_ROOT
-    EXTERNAL_FOLDER_CONFIG.write_text(
-        json.dumps({"path": str(path)}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+def _load_external_folder() -> Path | None:
+    """第一个外部模型库目录（单目录调用方的兼容入口）。"""
+    folders = _load_external_folders()
+    return folders[0] if folders else None
+
+
+def _save_external_folders(values: list[Any]) -> list[Path]:
+    """原子写入全部外部模型库目录，并让外部索引缓存失效。"""
+    global EXTERNAL_INDEX_CACHE, EXTERNAL_INDEX_KEY, EXTERNAL_INDEX_BUILT_AT
+    folders = _normalize_folders(values)[:EXTERNAL_FOLDER_LIMIT]
+    payload = {"version": 2, "paths": [str(path) for path in folders]}
+    try:
+        EXTERNAL_FOLDER_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        temp = EXTERNAL_FOLDER_CONFIG.with_suffix(".tmp")
+        temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        temp.replace(EXTERNAL_FOLDER_CONFIG)
+    except OSError as error:
+        raise web.HTTPInternalServerError(text=f"写入外部模型库配置失败：{error}") from error
     EXTERNAL_INDEX_CACHE = {}
-    EXTERNAL_INDEX_ROOT = None
+    EXTERNAL_INDEX_KEY = None
+    EXTERNAL_INDEX_BUILT_AT = 0.0
+    return folders
 
 
-def _choose_external_folder() -> Path | None:
+def _save_external_folder(path: Path) -> list[Path]:
+    """兼容旧接口：把单个目录追加进列表（重复的只保留一份）。"""
+    return _save_external_folders([*_load_external_folders(), path])
+
+
+def _choose_external_folder(description: str = "选择外部模型库文件夹") -> Path | None:
     if os.name != "nt":
         raise RuntimeError("Native folder selection is currently supported on Windows only")
+    label = str(description or "选择文件夹").replace("'", "’")
     script = (
         "Add-Type -AssemblyName System.Windows.Forms; "
         "$owner = New-Object System.Windows.Forms.Form; "
@@ -852,7 +999,7 @@ def _choose_external_folder() -> Path | None:
         "$owner.Activate(); "
         "$owner.BringToFront(); "
         "$dialog = New-Object System.Windows.Forms.FolderBrowserDialog; "
-        "$dialog.Description = '选择外部模型库文件夹'; "
+        f"$dialog.Description = '{label}'; "
         "$dialog.ShowNewFolderButton = $true; "
         "try { "
         "if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) "
@@ -880,45 +1027,47 @@ def _choose_external_folder() -> Path | None:
     return path
 
 
-def _external_model_index(root: Path | None) -> dict[str, list[dict[str, Any]]]:
+def _external_model_index(roots: Any) -> dict[str, list[dict[str, Any]]]:
+    """全部外部目录（每个目录都递归含嵌套子目录）的模型文件索引。"""
     index: dict[str, list[dict[str, Any]]] = {}
-    if root is None or not root.is_dir():
-        return index
     extensions = _registered_model_extensions()
-    for directory, _, files in os.walk(root, onerror=lambda _: None):
-        for filename in files:
-            if Path(filename).suffix.lower() not in extensions:
-                continue
-            path = (Path(directory) / filename).resolve()
-            try:
-                size = path.stat().st_size
-            except OSError:
-                continue
-            index.setdefault(filename.lower(), []).append(
-                {
-                    "name": filename,
-                    "path": str(path),
-                    "size": size,
-                    "category_hint": _external_category_hint(path, root),
-                }
-            )
+    for root in _normalize_folders(roots):
+        for directory, _, files in os.walk(root, onerror=lambda _: None):
+            for filename in files:
+                if Path(filename).suffix.lower() not in extensions:
+                    continue
+                path = (Path(directory) / filename).resolve()
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    continue
+                index.setdefault(filename.lower(), []).append(
+                    {
+                        "name": filename,
+                        "path": str(path),
+                        "size": size,
+                        "category_hint": _external_category_hint(path, root),
+                        "root": str(root),
+                    }
+                )
     return index
 
 
 def _external_model_index_for_names(
-    root: Path | None,
+    roots: Any,
     wanted_names: set[str],
     category_hints: dict[str, str] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Quickly find only the exact model filenames required by the current workflow."""
     index: dict[str, list[dict[str, Any]]] = {}
     wanted = {basename(name).lower() for name in wanted_names if basename(name)}
-    if root is None or not root.is_dir() or not wanted:
+    folders = _normalize_folders(roots)
+    if not folders or not wanted:
         return index
     extensions = _registered_model_extensions()
     remaining = set(wanted)
 
-    def scan(search_root: Path, names: set[str]) -> None:
+    def scan(search_root: Path, names: set[str], category_root: Path) -> None:
         for directory, _, files in os.walk(search_root, onerror=lambda _: None):
             for filename in files:
                 key = filename.lower()
@@ -934,7 +1083,8 @@ def _external_model_index_for_names(
                         "name": filename,
                         "path": str(path),
                         "size": size,
-                        "category_hint": _external_category_hint(path, root),
+                        "category_hint": _external_category_hint(path, category_root),
+                        "root": str(category_root),
                     }
                 )
 
@@ -947,28 +1097,36 @@ def _external_model_index_for_names(
         if not category:
             continue
         category_names = {name for name in remaining if normalized_hints.get(name) == category}
-        category_roots = []
-        for alias in DOWNLOAD_CATEGORY_ALIASES[category]:
-            category_roots.extend((root / alias, root / "models" / alias, root / "ComfyUI" / "models" / alias))
-        for category_root in dict.fromkeys(category_roots):
-            if category_root.is_dir() and category_names:
-                scan(category_root, category_names)
-                category_names.difference_update(index)
-                remaining.difference_update(index)
-        if not remaining:
-            return index
+        if not category_names:
+            continue
+        for root in folders:
+            category_roots = []
+            for alias in DOWNLOAD_CATEGORY_ALIASES[category]:
+                category_roots.extend((root / alias, root / "models" / alias, root / "ComfyUI" / "models" / alias))
+            for category_root in dict.fromkeys(category_roots):
+                if category_root.is_dir() and category_names:
+                    scan(category_root, category_names, root)
+                    category_names.difference_update(index)
+                    remaining.difference_update(index)
+            if not remaining:
+                return index
 
-    if remaining:
-        scan(root, remaining)
+    # 命中不了的再按整个目录扫一遍：分类目录不在预期位置时也不至于漏掉（多层嵌套同理）
+    for root in folders:
+        if not remaining:
+            break
+        scan(root, remaining, root)
+        remaining.difference_update(index)
     return index
 
 
-async def _refresh_external_index(root: Path) -> None:
-    global EXTERNAL_INDEX_CACHE, EXTERNAL_INDEX_ROOT, EXTERNAL_INDEX_TASK, EXTERNAL_INDEX_BUILT_AT
+async def _refresh_external_index(roots: Any) -> None:
+    global EXTERNAL_INDEX_CACHE, EXTERNAL_INDEX_KEY, EXTERNAL_INDEX_TASK, EXTERNAL_INDEX_BUILT_AT
+    folders = _normalize_folders(roots)
     try:
-        fresh_index = await asyncio.to_thread(_external_model_index, root)
+        fresh_index = await asyncio.to_thread(_external_model_index, folders)
         EXTERNAL_INDEX_CACHE = fresh_index
-        EXTERNAL_INDEX_ROOT = str(root)
+        EXTERNAL_INDEX_KEY = tuple(str(path) for path in folders)
         EXTERNAL_INDEX_BUILT_AT = time.time()
     finally:
         EXTERNAL_INDEX_TASK = None
@@ -1041,7 +1199,7 @@ def _reset_local_scan_cache() -> None:
 
 
 def _iter_files(root: Path, budget: list[int]):
-    """迭代 root 下（跳过隐藏目录）的全部文件：yield (绝对路径, 文件名, 大小)。"""
+    """迭代 root 下（跳过隐藏目录与无关的大目录）的全部文件：yield (绝对路径, 文件名, 大小)。"""
     stack = [str(root)]
     while stack and budget[0] > 0:
         current = stack.pop()
@@ -1053,7 +1211,7 @@ def _iter_files(root: Path, budget: list[int]):
                     except OSError:
                         continue
                     if is_directory:
-                        if not entry.name.startswith("."):
+                        if not entry.name.startswith(".") and entry.name.casefold() not in LOCAL_SCAN_SKIP_DIRS:
                             stack.append(entry.path)
                         continue
                     try:
@@ -1106,14 +1264,22 @@ def _trusted_expected_size(model: dict[str, Any]) -> int:
     return _size_value(model.get("source_size")) or _size_value(known.get("size")) or 0
 
 
-def _loadable_exact_files(category: str, wanted: str, expected: int) -> list[tuple[str, str, int]]:
+def _loadable_exact_files(
+    category: str,
+    wanted: str,
+    expected: int,
+    filename_list: Any = None,
+) -> list[tuple[str, str, int]]:
     """在该节点模型分类的注册目录下（含任意层级嵌套子目录）找出文件名完全一致、且真实有效的文件。
 
     以 ComfyUI 自己的 get_filename_list 为准：能被列出来，节点就一定能加载。
+    ``filename_list`` 传入本次扫描共享的目录列表记忆函数：缺失模型多时同一个分类只列一次，
+    否则每个引用都会重新递归读盘（模型目录上万文件时这是扫描变慢的主因）。
     返回 [(相对模型目录的路径, 绝对路径, 大小)]。
     """
+    lister = filename_list or folder_paths.get_filename_list
     try:
-        listing = folder_paths.get_filename_list(category)
+        listing = lister(category)
         folder_roots = [Path(path) for path in folder_paths.get_folder_paths(category)]
     except Exception:
         return []
@@ -1131,7 +1297,9 @@ def _loadable_exact_files(category: str, wanted: str, expected: int) -> list[tup
             except OSError:
                 continue
             if size > 0 and (not expected or size == expected) and _model_payload_ok(path):
-                found[entry.casefold()] = (entry, str(path), size)
+                # 写回控件的必须是 get_filename_list 给的原样字符串（Windows 上是反斜杠），
+                # 它才是下拉选项里的字面值；normalize 后的正斜杠写法过不了组合框校验。
+                found[entry.casefold()] = (str(raw), str(path), size)
                 break
     return list(found.values())
 
@@ -1170,6 +1338,7 @@ def _match_local_models(
     payload: dict[str, Any],
     models: list[dict[str, Any]],
     roots: list[Path],
+    filename_list: Any = None,
 ) -> dict[str, Any]:
     """在本地识别“已经下载到模型目录、只是嵌套在子目录里”的模型，并给出可直接加载的相对路径。
 
@@ -1203,6 +1372,9 @@ def _match_local_models(
         if not references:
             continue
         expected = _trusted_expected_size(model)
+        # 写法本身就不在下拉选项里（path_spelling）时，即便归一化后指向同一个文件，
+        # 也要把控件值改成选项里的字面写法，否则组合框校验依旧判它缺失。
+        spelling_hint = (model.get("match") or {}).get("reason") == "path_spelling"
         matched: list[dict[str, Any]] = []
         for reference in references:
             reference_type = reference.get("node_type")
@@ -1214,7 +1386,7 @@ def _match_local_models(
                 categories = [resolved, *(category for category in categories if category != resolved)]
             found: dict[str, tuple[str, str, str, int]] = {}
             for category in categories:
-                for relative_name, path, size in _loadable_exact_files(category, wanted, expected):
+                for relative_name, path, size in _loadable_exact_files(category, wanted, expected, filename_list):
                     # 同一个物理文件经多个候选目录列出（如 unet 与 diffusion_models）只算一个候选
                     found.setdefault(os.path.normcase(path), (category, relative_name, path, size))
             if len(found) != 1:
@@ -1228,7 +1400,7 @@ def _match_local_models(
                 "category": category,
                 "relative_name": relative_name,
                 "current_value": current if isinstance(current, str) else None,
-                "needs_relink": not _value_already_targets(current, relative_name),
+                "needs_relink": spelling_hint or not _value_already_targets(current, relative_name),
                 "path": path,
                 "size": size,
             })
@@ -1252,54 +1424,104 @@ def _match_local_models(
     return result
 
 
-def _local_elsewhere(index: dict[str, list[dict[str, Any]]], model: dict[str, Any], limit: int = 5) -> list[dict[str, Any]]:
+def _local_elsewhere(
+    index: dict[str, list[dict[str, Any]]],
+    model: dict[str, Any],
+    limit: int = 5,
+    validity: dict[str, bool] | None = None,
+) -> list[dict[str, Any]]:
     """同名文件存在于扫描根目录的其他位置（节点读不到），只作提示，不自动处理。"""
     wanted = basename(str(model.get("name") or "")).casefold()
     items = []
     for candidate in index.get(wanted, [])[:limit]:
-        path = Path(candidate["path"])
+        path = candidate["path"]
+        cached = (validity or {}).get(path)
+        if cached is None:
+            cached = _model_payload_ok(Path(path))
+            if validity is not None:
+                validity[path] = cached
         items.append({
-            "path": candidate["path"],
-            "relative": candidate.get("rel", candidate["path"]),
+            "path": path,
+            "relative": candidate.get("rel", path),
             "size": candidate.get("size"),
-            "valid": _model_payload_ok(path),
+            "valid": cached,
         })
     return items
 
 
+def _local_elsewhere_many(
+    index: dict[str, list[dict[str, Any]]],
+    models: list[dict[str, Any]],
+    limit: int = 5,
+) -> list[list[dict[str, Any]]]:
+    """批量算“别处同名”提示：一次线程调度算完，魔数校验结果按路径复用。"""
+    validity: dict[str, bool] = {}
+    return [_local_elsewhere(index, model, limit, validity) for model in models]
+
+
 async def _external_candidates_index(
-    root: Path | None,
+    roots: Any,
     wanted_names: set[str],
     category_hints: dict[str, str] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Return exact external matches immediately, while refreshing the complete cache in the background."""
     global EXTERNAL_INDEX_TASK
-    if root is None:
+    folders = _normalize_folders(roots)
+    if not folders:
         return {}
-    if EXTERNAL_INDEX_ROOT == str(root):
+    key = tuple(str(path) for path in folders)
+    if EXTERNAL_INDEX_KEY == key:
         # 已有完整索引：直接返回。超过 120 秒在后台刷新一次，新下载进外部库的文件不用重启也能被发现。
         if (
             time.time() - EXTERNAL_INDEX_BUILT_AT > EXTERNAL_INDEX_MAX_AGE
             and (EXTERNAL_INDEX_TASK is None or EXTERNAL_INDEX_TASK.done())
         ):
-            EXTERNAL_INDEX_TASK = asyncio.create_task(_refresh_external_index(root))
+            EXTERNAL_INDEX_TASK = asyncio.create_task(_refresh_external_index(folders))
         return EXTERNAL_INDEX_CACHE
-    exact_index = await asyncio.to_thread(_external_model_index_for_names, root, wanted_names, category_hints)
-    if EXTERNAL_INDEX_TASK is None and EXTERNAL_INDEX_ROOT != str(root):
-        EXTERNAL_INDEX_TASK = asyncio.create_task(_refresh_external_index(root))
+    exact_index = await asyncio.to_thread(_external_model_index_for_names, folders, wanted_names, category_hints)
+    if EXTERNAL_INDEX_KEY != key and (EXTERNAL_INDEX_TASK is None or EXTERNAL_INDEX_TASK.done()):
+        EXTERNAL_INDEX_TASK = asyncio.create_task(_refresh_external_index(folders))
     return exact_index
 
 
-def _move_external_model(source_value: str, wanted_name: str, category: str, root: Path | None) -> dict[str, Any]:
-    global EXTERNAL_INDEX_CACHE, EXTERNAL_INDEX_ROOT
-    if root is None or not root.is_dir():
+def _external_source_file(source_value: str, roots: Any) -> tuple[Path, Any]:
+    """校验源文件确实落在已配置的外部模型目录内，返回 (源路径, 目录清单)。"""
+    folders = _normalize_folders(roots)
+    if not folders:
         raise web.HTTPBadRequest(text="External model folder is not configured")
     source = Path(source_value).expanduser().resolve()
-    try:
-        source.relative_to(root)
-    except ValueError as error:
-        raise web.HTTPBadRequest(text="Source file is outside the configured external model folder") from error
-    if not source.is_file() or basename(wanted_name).casefold() != source.name.casefold():
+    # 允许的源：配置里的任意一个外部目录（含其嵌套子目录）
+    inside = False
+    for root in folders:
+        try:
+            source.relative_to(root)
+        except ValueError:
+            continue
+        inside = True
+        break
+    if not inside:
+        raise web.HTTPBadRequest(text="Source file is outside the configured external model folders")
+    if not source.is_file():
+        raise web.HTTPBadRequest(text="External model file no longer exists")
+    return source, folders
+
+
+def _transfer_external_model(
+    source_value: str,
+    wanted_name: str,
+    category: str,
+    roots: Any,
+    action: str = "move",
+) -> dict[str, Any]:
+    """把外部模型库里的文件搬进（或复制进）官方模型目录。
+
+    action="move" 与旧行为完全一致；action="copy" 只复制，源文件留在原处。
+    """
+    global EXTERNAL_INDEX_CACHE, EXTERNAL_INDEX_KEY
+    if action not in {"move", "copy"}:
+        raise web.HTTPBadRequest(text="Unknown transfer action")
+    source, _folders = _external_source_file(source_value, roots)
+    if basename(wanted_name).casefold() != source.name.casefold():
         raise web.HTTPBadRequest(text="External model file no longer matches the missing model")
     if not _is_model_payload(source):
         raise web.HTTPBadRequest(text="External file is not a valid model payload")
@@ -1315,18 +1537,50 @@ def _move_external_model(source_value: str, wanted_name: str, category: str, roo
         raise web.HTTPConflict(text=f"Model already exists: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
     size = source.stat().st_size
-    shutil.move(str(source), str(target))
+    if action == "copy":
+        try:
+            shutil.copy2(str(source), str(target))
+        except OSError:
+            # 复制中断时不能留下半截文件，否则下次会被当成“已存在的模型”
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    else:
+        shutil.move(str(source), str(target))
     EXTERNAL_INDEX_CACHE = {}
-    EXTERNAL_INDEX_ROOT = None
+    EXTERNAL_INDEX_KEY = None
     _clear_filename_cache(category)
     return {
-        "moved": True,
+        "moved": action == "move",
+        "copied": action == "copy",
+        "action": action,
         "filename": target.name,
         "relative_name": relative_name.as_posix(),
         "category": category,
         "path": str(target),
+        "source_path": str(source),
         "size": size,
     }
+
+
+def _move_external_model(source_value: str, wanted_name: str, category: str, roots: Any) -> dict[str, Any]:
+    return _transfer_external_model(source_value, wanted_name, category, roots, "move")
+
+
+def _reveal_external_model(source_value: str, roots: Any) -> dict[str, Any]:
+    """在资源管理器中定位外部模型文件（不移动、不复制，只打开所在目录并选中）。"""
+    source, _folders = _external_source_file(source_value, roots)
+    if os.name != "nt":
+        raise web.HTTPBadRequest(text="Revealing files in Explorer is only supported on Windows")
+    try:
+        # explorer 的 /select 必须整体带引号，否则含空格的路径会被截断；它的退出码恒为 1，不能拿来判成败。
+        # 这里传字符串命令行走 CreateProcess，路径里的空格不会被 list2cmdline 折成 “/select,” 一起加引号。
+        subprocess.Popen(f'explorer /select,"{source}"')
+    except OSError as error:
+        raise web.HTTPInternalServerError(text=f"Cannot open Explorer: {error}") from error
+    return {"ok": True, "path": str(source), "name": source.name}
 
 
 async def _get_json(session: aiohttp.ClientSession, url: str) -> Any:
@@ -1574,23 +1828,24 @@ def _normalize_quark_library(item: Any, index: int = 0) -> dict[str, str] | None
 
 
 def _quark_libraries() -> list[dict[str, str]]:
-    """当前生效的模型库列表：用户配置优先，无配置文件时用内置默认库。"""
+    """当前生效的模型库列表：只读用户本机配置，缺省为空（不内置任何库）。"""
     global _QUARK_LIB_CACHE
     try:
         mtime = QUARK_LIBRARIES_CONFIG.stat().st_mtime
     except OSError:
-        return [dict(item) for item in QUARK_MODEL_LIBRARIES]
+        return []
     cached = _QUARK_LIB_CACHE
     if cached is not None and cached[0] == mtime:
         return [dict(item) for item in cached[1]]
     try:
         raw = json.loads(QUARK_LIBRARIES_CONFIG.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        # 文件读不出来不等于“用户清空了库”：退回默认值，别让下载能力整体失效
-        return [dict(item) for item in QUARK_MODEL_LIBRARIES]
+    except (OSError, ValueError) as error:
+        # 读不出来按“未配置”处理：默认列表本来就是空的，回退不会凭空多出分享链接
+        print(f"[ComfyUI_FindModels] 读取模型库配置失败，按未配置处理：{error}", flush=True)
+        return []
     items = raw.get("libraries") if isinstance(raw, dict) else raw
     if not isinstance(items, list):
-        return [dict(item) for item in QUARK_MODEL_LIBRARIES]
+        return []
     libraries: list[dict[str, str]] = []
     seen: set[str] = set()
     for index, item in enumerate(items):
@@ -1624,16 +1879,162 @@ def _save_quark_libraries(libraries: list[dict[str, str]]) -> None:
     _QUARK_INDEX = None
 
 
-def _quark_library_payload(libraries: list[dict[str, str]] | None = None) -> dict[str, Any]:
-    current = libraries if libraries is not None else _quark_libraries()
-    defaults = {str(item["share_id"]) for item in QUARK_MODEL_LIBRARIES}
+def _load_library_check() -> dict[str, Any]:
+    """读取上一次模型库链接检测的落盘结论（读不到就当没检测过）。"""
+    try:
+        raw = json.loads(QUARK_LIBRARY_CHECK_CONFIG.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _save_library_check(state: dict[str, Any]) -> None:
+    try:
+        QUARK_LIBRARY_CHECK_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        temp = QUARK_LIBRARY_CHECK_CONFIG.with_suffix(".tmp")
+        temp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        temp.replace(QUARK_LIBRARY_CHECK_CONFIG)
+    except OSError as error:
+        print(f"[ComfyUI_FindModels] 写入模型库检测结果失败：{error}", flush=True)
+
+
+def _library_check_snapshot() -> dict[str, Any]:
+    """界面用的检测摘要：结论 + 时间 + 是否正在检测 + 上次异常。"""
+    saved = _load_library_check()
+    results = saved.get("results")
     return {
-        "libraries": [
-            {**item, "custom": str(item["share_id"]) not in defaults} for item in current
-        ],
-        "defaults": [dict(item) for item in QUARK_MODEL_LIBRARIES],
-        "max": 12,
+        "at": float(saved.get("at") or 0),
+        "source": str(saved.get("source") or ""),
+        "skipped": str(saved.get("skipped") or ""),
+        "results": [item for item in results if isinstance(item, dict)] if isinstance(results, list) else [],
+        "running": bool(LIBRARY_CHECK_STATE.get("running")),
+        "error": str(LIBRARY_CHECK_STATE.get("error") or ""),
     }
+
+
+def _library_probe_reason(token_data: Any) -> str:
+    """把分享 token 的响应翻成一句人话；可达时返回空串。"""
+    data = (token_data or {}).get("data") or {}
+    if isinstance(data, dict) and data.get("stoken"):
+        return ""
+    if token_data is None:
+        return "请求失败：无法访问夸克接口（网络或代理异常）"
+    message = str((token_data or {}).get("message") or "").strip()
+    lowered = message.lower()
+    if "passcode" in lowered or "提取码" in message:
+        return "需要提取码，无法自动读取"
+    if message:
+        return message[:80]
+    return "分享链接不可访问（可能已失效或已取消分享）"
+
+
+async def _probe_library_links(libraries: list[dict[str, str]]) -> list[dict[str, Any]]:
+    """逐个请求分享 token，判断链接是否仍可访问；不读目录、不建索引。"""
+    results: list[dict[str, Any]] = []
+    async with aiohttp.ClientSession(timeout=SOURCE_TIMEOUT, trust_env=True) as session:
+        for position, library in enumerate(libraries):
+            token_data = await _quark_json(
+                session,
+                "POST",
+                "/share/sharepage/token?pr=ucpro&fr=pc&uc_param_str=",
+                share_id=library["share_id"],
+                data={"pwd_id": library["share_id"], "passcode": ""},
+            )
+            reason = _library_probe_reason(token_data)
+            results.append({
+                "index": position,
+                "name": library["name"],
+                "share_id": library["share_id"],
+                "url": library["url"],
+                "reachable": not reason,
+                "reason": reason,
+                "checked_at": time.time(),
+            })
+    return results
+
+
+async def _run_library_check(source: str) -> dict[str, Any]:
+    """检测全部已添加的模型库链接并落盘结论（启动自动检测与「检测全部链接」共用）。"""
+    if LIBRARY_CHECK_STATE.get("running"):
+        return _library_check_snapshot()
+    libraries = _quark_libraries()
+    LIBRARY_CHECK_STATE.update({"running": True, "started_at": time.time(), "error": ""})
+    try:
+        if not libraries:
+            state = {"at": time.time(), "source": source, "skipped": "empty", "results": []}
+        else:
+            state = {
+                "at": time.time(),
+                "source": source,
+                "skipped": "",
+                "results": await _probe_library_links(libraries),
+            }
+        await asyncio.to_thread(_save_library_check, state)
+    except Exception as error:  # noqa: BLE001 - 检测失败不能影响插件启动
+        LIBRARY_CHECK_STATE["error"] = f"{type(error).__name__}: {error}"
+    finally:
+        # 先落 running=False 再取快照，否则界面会一直显示“正在检测”
+        LIBRARY_CHECK_STATE["running"] = False
+    return _library_check_snapshot()
+
+
+def _start_library_check_thread(delay: float = LIBRARY_CHECK_STARTUP_DELAY) -> None:
+    """ComfyUI 启动后自动检测所有模型库链接（后台线程，不阻塞启动）。"""
+    if getattr(sys, "_findmodels_library_check_started", False):
+        return
+    sys._findmodels_library_check_started = True  # 热重载时避免重复起线程
+
+    def runner() -> None:
+        time.sleep(max(0.0, delay))
+        try:
+            state = asyncio.run(_run_library_check("startup"))
+        except Exception as error:  # noqa: BLE001
+            print(f"[ComfyUI_FindModels] 启动时模型库检测失败：{type(error).__name__}: {error}", flush=True)
+            return
+        if state.get("results"):
+            failed = [item for item in state["results"] if not item.get("reachable")]
+            scope = f"{len(state['results'])} 个模型库链接，{len(failed)} 个不可访问"
+            if failed:
+                scope += "：" + "、".join(str(item.get("name") or "") for item in failed)
+            print(f"[ComfyUI_FindModels] 启动检测完成：{scope}", flush=True)
+
+    threading.Thread(target=runner, name="findmodels-library-check", daemon=True).start()
+
+
+def _quark_library_payload(libraries: list[dict[str, str]] | None = None) -> dict[str, Any]:
+    """模型库列表的统一响应体。
+
+    所有库（用户添加的、第 3 个之后的）在结构上完全一致：
+    只带序号 / 名称 / share_id / 链接，不区分“内置”与“自定义”。
+    匹配与下载逻辑只认这个列表的顺序，因此新增库自动获得与库 1、库 2 相同的能力。
+    列表里同时带上最近一次链接检测结论（reachable / reason / checked_at）。
+    """
+    current = libraries if libraries is not None else _quark_libraries()
+    check = _library_check_snapshot()
+    by_share = {
+        str(item.get("share_id") or ""): item for item in check["results"] if item.get("share_id")
+    }
+    entries: list[dict[str, Any]] = []
+    for position, item in enumerate(current):
+        entry: dict[str, Any] = {**item, "index": position}
+        probed = by_share.get(item["share_id"])
+        if probed:
+            entry["reachable"] = bool(probed.get("reachable"))
+            entry["reason"] = str(probed.get("reason") or "")
+            entry["checked_at"] = float(probed.get("checked_at") or check["at"] or 0)
+        entries.append(entry)
+    return {
+        "libraries": entries,
+        "count": len(entries),
+        "max": 12,
+        "link_check": check,
+    }
+
+
+def _quark_library_scope_text(count: int | None = None) -> str:
+    """查库范围的统一文案：数量取自当前配置，不再写死“库 1/2”。"""
+    total = len(_quark_libraries()) if count is None else int(count)
+    return f"{total} 个夸克模型库" if total else "当前配置的夸克模型库"
 
 
 def _quark_index() -> QuarkLibraryIndex:
@@ -1694,9 +2095,9 @@ async def _quark_candidates(
     category: str,
     library: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """夸克模型库候选：完全同名 + 高置信相似文件，按库 1 → 库 2 排序。
+    """夸克模型库候选：完全同名 + 高置信相似文件，按配置里的库顺序排序。
 
-    走持久化文件索引，单次查询毫秒级。旧的逐层遍历在库 1 找不到时要把两个库翻一遍，
+    走持久化文件索引，单次查询毫秒级。旧的逐层遍历在第一个库找不到时要把所有库翻一遍，
     单次 1~2 分钟，超过前端 60 秒请求超时 —— 这正是“自动下载未启动：Fetch timeout”的根因。
     索引不可用时才回退到逐层遍历。
     """
@@ -1712,13 +2113,18 @@ async def _quark_candidates(
     return [*exact, *similar]
 
 
-def _memoized_filename_list(ttl: float = 2.0):
-    """短时间内复用各模型目录列表（快速扫描 + 完整扫描相隔约 180ms，不必重复读盘）。"""
+def _memoized_filename_list(ttl: float | None = None):
+    """一次扫描内复用各模型目录列表。
+
+    默认（``ttl=None``）在整个请求生命周期内不过期：同一份工作流的缺失模型很多时，
+    每个引用都要在某几个分类里找同名文件，重复调 ``get_filename_list`` 会在模型目录
+    mtime 变化时反复递归读盘，扫描耗时随缺失模型数量线性膨胀。
+    """
     cache: dict[str, list[str]] = {}
-    state = {"deadline": time.perf_counter() + ttl}
+    state: dict[str, float] = {"deadline": 0.0 if ttl is None else time.perf_counter() + ttl}
 
     def get(category: str) -> list[str]:
-        if time.perf_counter() > state["deadline"]:
+        if ttl is not None and time.perf_counter() > state["deadline"]:
             cache.clear()
             state["deadline"] = time.perf_counter() + ttl
         if category not in cache:
@@ -1740,15 +2146,16 @@ async def scan_models(request: web.Request) -> web.Response:
         # 手动“重新扫描”：本地文件索引强制重读，刚下载完成的文件立即参与匹配
         _reset_local_scan_cache()
     registered_categories = getattr(folder_paths, "folder_names_and_paths", {})
+    filename_list = _memoized_filename_list()
     result = analyze(
         payload,
-        _memoized_filename_list(),
+        filename_list,
         registered_categories.keys() if isinstance(registered_categories, dict) else (),
     )
     timings["analyze"] = round(time.perf_counter() - started - sum(timings.values()), 3)
-    external_root = _load_external_folder()
+    external_roots = _load_external_folders()
     external_index = await _external_candidates_index(
-        external_root,
+        external_roots,
         {str(model.get("name") or "") for model in result["models"]},
         {
             str(model.get("name") or ""): str(model.get("category") or "")
@@ -1785,7 +2192,7 @@ async def scan_models(request: web.Request) -> web.Response:
     timings["external_index"] = round(time.perf_counter() - started - sum(timings.values()), 3)
     # 本地模型识别：已下载到模型目录、只是嵌套在子目录里的同名文件，确认可加载后从缺失列表移出
     local_roots = _load_local_scan_roots()
-    local = await asyncio.to_thread(_match_local_models, payload, result["models"], local_roots)
+    local = await asyncio.to_thread(_match_local_models, payload, result["models"], local_roots, filename_list)
     if local["ready"]:
         # 按引用名精确移出（不能用 basename：不同目录下同名但未确认的引用要留在列表里）
         ready_keys = {str(item.get("name") or "").replace("\\", "/").casefold() for item in local["ready"]}
@@ -1795,18 +2202,24 @@ async def scan_models(request: web.Request) -> web.Response:
             if str(model.get("name") or "").replace("\\", "/").casefold() not in ready_keys
         ]
         result["summary"] = {**result.get("summary", {}), "unresolved": len(result["models"])}
-    if result["models"] and local_roots:
-        # 同名文件存在于扫描目录的其他位置（该节点读不到）：只提示位置，不自动处理
+    if result["models"] and local_roots and not quick:
+        # 同名文件存在于扫描目录的其他位置（该节点读不到）：只提示位置，不自动处理。
+        # 这份全盘索引是纯提示，代价却是一次全盘遍历 —— 快速扫描不付这份成本，
+        # 等紧随其后的完整扫描再补（构建后的索引有 5 分钟缓存，后续扫描不再遍历）。
         elsewhere_index = await asyncio.to_thread(_local_scan_index, local_roots)
-        for model in result["models"]:
-            hints = await asyncio.to_thread(_local_elsewhere, elsewhere_index, model)
+        for model, hints in zip(
+            result["models"],
+            await asyncio.to_thread(_local_elsewhere_many, elsewhere_index, result["models"]),
+        ):
             if hints:
                 model["local_elsewhere"] = hints
     timings["local_match"] = round(time.perf_counter() - started - sum(timings.values()), 3)
     result["local_ready"] = local["ready"]
     result["local_relink"] = local["relink"]
     result["local_roots"] = [str(root) for root in local_roots]
-    result["external_folder"] = str(external_root) if external_root else ""
+    result["external_folders"] = [str(path) for path in external_roots]
+    # 兼容字段：只给第一个目录（旧前端 / 旧调用方读这个键）
+    result["external_folder"] = str(external_roots[0]) if external_roots else ""
     try:
         import nodes
 
@@ -1825,13 +2238,59 @@ async def scan_models(request: web.Request) -> web.Response:
         ]
         for node_type in result["missing_nodes"]
     }
-    result["missing_node_candidates"] = {}
+    result["missing_node_candidates"] = (
+        {} if quick else await _missing_node_candidates(result["missing_node_packages"])
+    )
     result["quick"] = quick
     timings["total"] = round(time.perf_counter() - started, 3)
     result["timings"] = timings
     if timings["total"] > 5:
         print(f"[ComfyUI_FindModels] 扫描耗时 {timings['total']}s（阶段耗时 {timings}）", flush=True)
     return web.json_response(result)
+
+
+@PromptServer.instance.routes.post("/findmodels/local-scan")
+async def local_scan(request: web.Request) -> web.Response:
+    """只跑本地目录核查：不做外部库索引、不查缺失节点候选、不发任何网络请求。
+
+    设置页「重新扫描」用它：完整扫描要 4~6 秒（其中大部分花在外部源与节点候选上），
+    而用户此刻只关心本机目录里到底有没有这些文件 —— 这里把链路收敛到
+    analyze + 本地匹配，实测 1~2 秒返回。
+    """
+    started = time.perf_counter()
+    _bind_request_user(request)
+    _new_listing_generation()
+    payload = _annotate_registered_widget_categories(await request.json())
+    timings: dict[str, float] = {"annotate": round(time.perf_counter() - started, 3)}
+    if payload.get("fresh"):
+        # 手动「重新扫描」：本地文件索引强制重读，刚下载完成的文件立即参与匹配
+        _reset_local_scan_cache()
+    registered_categories = getattr(folder_paths, "folder_names_and_paths", {})
+    filename_list = _memoized_filename_list()
+    result = analyze(
+        payload,
+        filename_list,
+        registered_categories.keys() if isinstance(registered_categories, dict) else (),
+    )
+    timings["analyze"] = round(time.perf_counter() - started - sum(timings.values()), 3)
+    roots = _load_local_scan_roots()
+    local = await asyncio.to_thread(_match_local_models, payload, result["models"], roots, filename_list)
+    ready_keys = {str(item.get("name") or "").replace("\\", "/").casefold() for item in local["ready"]}
+    remaining = [
+        model
+        for model in result["models"]
+        if str(model.get("name") or "").replace("\\", "/").casefold() not in ready_keys
+    ]
+    timings["total"] = round(time.perf_counter() - started, 3)
+    return web.json_response({
+        "local_ready": local["ready"],
+        "local_relink": local["relink"],
+        "local_roots": [str(root) for root in roots],
+        # 仍缺失的数量：设置页的计数直接用它，不必再跑一次完整扫描
+        "unresolved": len(remaining),
+        "models_total": len(result["models"]),
+        "timings": timings,
+    })
 
 
 @PromptServer.instance.routes.get("/findmodels/local-roots")
@@ -1851,16 +2310,60 @@ async def set_local_roots(request: web.Request) -> web.Response:
     return web.json_response({"roots": [str(path) for path in roots], "saved": True})
 
 
+@PromptServer.instance.routes.get("/findmodels/external-folders")
+async def get_external_folders(request: web.Request) -> web.Response:
+    """外部模型库目录列表（可多个，扫描时逐个递归遍历嵌套子目录）。"""
+    return web.json_response({"folders": [str(path) for path in _load_external_folders()]})
+
+
+@PromptServer.instance.routes.post("/findmodels/external-folders")
+async def set_external_folders(request: web.Request) -> web.Response:
+    payload = await request.json()
+    raw = payload.get("folders", payload.get("paths", []))
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        raise web.HTTPBadRequest(text="folders 必须是目录列表")
+    folders = await asyncio.to_thread(_save_external_folders, [str(item) for item in raw])
+    return web.json_response(
+        {"folders": [str(path) for path in folders], "saved": True, "count": len(folders)}
+    )
+
+
+@PromptServer.instance.routes.post("/findmodels/folder/select")
+async def select_folder(request: web.Request) -> web.Response:
+    """打开系统选目录对话框，只返回路径、不落盘（由前端决定加到哪个列表）。"""
+    try:
+        payload = await request.json()
+    except (ValueError, TypeError):
+        payload = {}
+    title = str((payload or {}).get("title") or "选择文件夹").strip()[:60]
+    try:
+        path = await asyncio.to_thread(_choose_external_folder, title)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        raise web.HTTPBadRequest(text=str(error)) from error
+    if path is None:
+        return web.json_response({"path": "", "cancelled": True})
+    return web.json_response({"path": str(path), "cancelled": False})
+
+
 @PromptServer.instance.routes.post("/findmodels/external-folder/select")
 async def select_external_folder(request: web.Request) -> web.Response:
+    """兼容旧前端：选一个目录并追加进外部模型库列表。"""
     try:
         path = await asyncio.to_thread(_choose_external_folder)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         raise web.HTTPBadRequest(text=str(error)) from error
     if path is None:
         return web.json_response({"path": "", "cancelled": True})
-    await asyncio.to_thread(_save_external_folder, path)
-    return web.json_response({"path": str(path), "cancelled": False})
+    folders = await asyncio.to_thread(_save_external_folder, path)
+    return web.json_response(
+        {
+            "path": str(path),
+            "cancelled": False,
+            "folders": [str(item) for item in folders],
+        }
+    )
 
 
 QUARK_COOKIE_PAGE = "https://pan.quark.cn/"
@@ -1871,8 +2374,11 @@ def _auth_payload(state: dict[str, Any], **extra: Any) -> dict[str, Any]:
     body = dict(state)
     body["quark_login_url"] = QUARK_COOKIE_PAGE
     body["encryption_available"] = quark_auth_crypto.available_algorithm()
-    body["libraries"] = _quark_library_payload()["libraries"]
-    body.update(extra)  # 允许调用方覆盖 libraries（如“检测分享链接”的实测结果）
+    libraries_payload = _quark_library_payload()
+    body["libraries"] = libraries_payload["libraries"]
+    # 启动时的自动检测结论：界面不必再发一次请求就能显示“上次检测结果”
+    body["link_check"] = libraries_payload["link_check"]
+    body.update(extra)  # 允许调用方覆盖 libraries / link_check（如“检测分享链接”的实测结果）
     return body
 
 
@@ -2056,12 +2562,15 @@ async def quark_libraries_update(request: web.Request) -> web.Response:
         await asyncio.to_thread(_save_quark_libraries, remaining)
         message = "已删除该链接；索引已失效，下次查询会按当前列表重建。"
         if not remaining:
-            message = "已删除全部链接：夸克模型库自动查源已停用，可随时点「恢复默认」加回来。"
+            message = "已删除全部链接：夸克模型库自动查源已停用，之后可随时手动添加。"
         return web.json_response({"ok": True, "message": message, **_quark_library_payload()})
 
-    if op == "reset":
-        await asyncio.to_thread(_save_quark_libraries, [dict(item) for item in QUARK_MODEL_LIBRARIES])
-        return web.json_response({"ok": True, "message": "已恢复内置默认模型库。", **_quark_library_payload()})
+    if op in {"reset", "clear"}:
+        # 默认列表为空，所以“恢复默认”等价于清空；保留 reset 这个操作名兼容旧前端
+        await asyncio.to_thread(_save_quark_libraries, [])
+        return web.json_response(
+            {"ok": True, "message": "已清空模型库列表（不会删除网盘里的文件）。", **_quark_library_payload()}
+        )
 
     return web.json_response({"ok": False, "message": f"不支持的操作：{op}", **_quark_library_payload(current)})
 
@@ -2069,25 +2578,7 @@ async def quark_libraries_update(request: web.Request) -> web.Response:
 @PromptServer.instance.routes.post("/findmodels/quark-libraries/check")
 async def check_quark_libraries(request: web.Request) -> web.Response:
     user_key = _bind_request_user(request)
-    results = []
-    libraries = _quark_libraries()
-    default_ids = {str(item["share_id"]) for item in QUARK_MODEL_LIBRARIES}
-    async with aiohttp.ClientSession(timeout=SOURCE_TIMEOUT, trust_env=True) as session:
-        for library in libraries:
-            token_data = await _quark_json(
-                session,
-                "POST",
-                "/share/sharepage/token?pr=ucpro&fr=pc&uc_param_str=",
-                share_id=library["share_id"],
-                data={"pwd_id": library["share_id"], "passcode": ""},
-            )
-            results.append({
-                "name": library["name"],
-                "share_id": library["share_id"],
-                "url": library["url"],
-                "custom": str(library["share_id"]) not in default_ids,
-                "reachable": bool(((token_data or {}).get("data") or {}).get("stoken")),
-            })
+    state = await _run_library_check("manual")
     cookie = _load_quark_cookie(user_key)
     if cookie:
         # 顺手刷新一次登录态并回写，让“检测分享链接”和 Cookie 状态卡保持一致
@@ -2095,7 +2586,9 @@ async def check_quark_libraries(request: web.Request) -> web.Response:
             await _verify_and_store(user_key, cookie)
         except (OSError, quark_auth_crypto.AuthCryptoError):
             pass
-    return web.json_response(_auth_payload(_quark_auth_state(user_key), libraries=results))
+    return web.json_response(
+        _auth_payload(_quark_auth_state(user_key), libraries=state["results"], link_check=state)
+    )
 
 
 @PromptServer.instance.routes.post("/findmodels/external-move")
@@ -2106,7 +2599,32 @@ async def move_external_model(request: web.Request) -> web.Response:
         str(payload.get("source", "")),
         str(payload.get("name", "")),
         str(payload.get("category", "")),
-        _load_external_folder(),
+        _load_external_folders(),
+    )
+    return web.json_response(result)
+
+
+@PromptServer.instance.routes.post("/findmodels/external-copy")
+async def copy_external_model(request: web.Request) -> web.Response:
+    payload = await request.json()
+    result = await asyncio.to_thread(
+        _transfer_external_model,
+        str(payload.get("source", "")),
+        str(payload.get("name", "")),
+        str(payload.get("category", "")),
+        _load_external_folders(),
+        "copy",
+    )
+    return web.json_response(result)
+
+
+@PromptServer.instance.routes.post("/findmodels/external-reveal")
+async def reveal_external_model(request: web.Request) -> web.Response:
+    payload = await request.json()
+    result = await asyncio.to_thread(
+        _reveal_external_model,
+        str(payload.get("source", "")),
+        _load_external_folders(),
     )
     return web.json_response(result)
 
@@ -2116,6 +2634,149 @@ async def _official_node_map(session: aiohttp.ClientSession) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+NODE_MAP_CACHE: dict[str, Any] = {"data": None, "at": 0.0}
+NODE_MAP_CACHE_TTL = 600.0
+GITHUB_SEARCH_TIMEOUT = aiohttp.ClientTimeout(total=9, connect=5, sock_read=7)
+_GITHUB_SEARCH_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_GITHUB_SEARCH_OK_TTL = 600.0
+_GITHUB_SEARCH_FAIL_TTL = 90.0
+_GITHUB_REPO_EXISTS_CACHE: dict[str, tuple[float, bool]] = {}
+_NODE_CANDIDATE_BUDGET = 12.0
+
+
+async def _official_node_map_cached(session: aiohttp.ClientSession) -> dict[str, Any]:
+    """ComfyUI-Manager 的节点映射表有几 MB，扫描里不能每次都重新下载。"""
+    if NODE_MAP_CACHE["data"] is not None and time.time() - float(NODE_MAP_CACHE["at"]) < NODE_MAP_CACHE_TTL:
+        return NODE_MAP_CACHE["data"]
+    data = await _official_node_map(session)
+    if data:
+        NODE_MAP_CACHE["data"] = data
+        NODE_MAP_CACHE["at"] = time.time()
+    return NODE_MAP_CACHE["data"] or {}
+
+
+async def _github_search_repos(
+    session: aiohttp.ClientSession,
+    node_type: str,
+    package_id: str = "",
+) -> list[dict[str, Any]]:
+    """按节点名在 GitHub 搜索仓库（未认证接口 10 次/分钟，结果按节点缓存）。"""
+    key = f"{node_type.lower()}|{package_id.lower()}"
+    cached = _GITHUB_SEARCH_CACHE.get(key)
+    if cached is not None:
+        ttl = _GITHUB_SEARCH_OK_TTL if cached[1] else _GITHUB_SEARCH_FAIL_TTL
+        if time.time() - cached[0] < ttl:
+            return list(cached[1])
+    terms = node_search_terms(node_type, package_id)
+    found: dict[str, dict[str, Any]] = {}
+    if terms:
+        for term in terms[:2]:
+            url = f"{GITHUB_SEARCH_URL}?q={quote(f'{term} comfyui')}&sort=stars&order=desc&per_page=10"
+            data = await _get_json(session, url)
+            if not isinstance(data, dict):
+                continue
+            for candidate in rank_github_repos(data.get("items") or [], term, limit=5):
+                found.setdefault(candidate["id"].lower(), candidate)
+            if len(found) >= 4:
+                break
+    ordered = sorted(found.values(), key=lambda item: (-item["confidence"], -item["stars"]))[:4]
+    if len(_GITHUB_SEARCH_CACHE) > 512:
+        _GITHUB_SEARCH_CACHE.clear()
+    _GITHUB_SEARCH_CACHE[key] = (time.time(), ordered)
+    return ordered
+
+
+_CANDIDATE_REASON_ORDER = {
+    "github_search": 0,
+    "comfy_manager_node_mapping": 0,
+    "comfy_manager_github": 1,
+    "workflow_package_github": 2,
+    "workflow_package_id": 3,
+}
+
+
+async def _github_repo_exists(session: aiohttp.ClientSession, repo_id: str) -> bool | None:
+    """工作流里写的 aux_id 不一定是真实仓库（拼错、改名、私有），HEAD 一次给出确定答案。"""
+    key = repo_id.strip().strip("/").lower()
+    if not key:
+        return None
+    cached = _GITHUB_REPO_EXISTS_CACHE.get(key)
+    if cached is not None and time.time() - cached[0] < _GITHUB_SEARCH_OK_TTL:
+        return cached[1]
+    url = f"https://api.github.com/repos/{key}"
+    exists: bool | None = None
+    try:
+        async with session.get(
+            url,
+            headers={"User-Agent": "ComfyUI_FindModels/1.0", "Accept": "application/vnd.github+json"},
+        ) as response:
+            if response.status == 404:
+                exists = False
+            elif response.status == 200:
+                exists = True
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        exists = None
+    if exists is not None:
+        if len(_GITHUB_REPO_EXISTS_CACHE) > 512:
+            _GITHUB_REPO_EXISTS_CACHE.clear()
+        _GITHUB_REPO_EXISTS_CACHE[key] = (time.time(), exists)
+    return exists
+
+
+def _order_node_candidates(candidates: list[dict[str, Any]], limit: int = 6) -> list[dict[str, Any]]:
+    """GitHub 上真实存在的仓库排在只凭工作流字符串推断出来的条目前面。"""
+    merged: dict[str, dict[str, Any]] = {}
+    for candidate in candidates:
+        merged.setdefault(str(candidate.get("id", "")).lower(), candidate)
+    ordered = sorted(
+        merged.values(),
+        key=lambda item: (
+            0 if item.get("exists") is not False else 1,
+            _CANDIDATE_REASON_ORDER.get(str(item.get("reason")), 5),
+            -float(item.get("confidence") or 0),
+            -int(item.get("stars") or 0),
+            str(item.get("id", "")).lower(),
+        ),
+    )
+    return ordered[:limit]
+
+
+async def _missing_node_candidates(packages: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """为每个缺失节点包找出 GitHub 仓库：官方映射优先，其次按节点名搜索。"""
+    if not packages:
+        return {}
+    result: dict[str, list[dict[str, Any]]] = {}
+    deadline = time.monotonic() + _NODE_CANDIDATE_BUDGET
+    try:
+        async with aiohttp.ClientSession(timeout=GITHUB_SEARCH_TIMEOUT, trust_env=True) as session:
+            node_map = await _official_node_map_cached(session)
+            for package in packages:
+                node_types = [str(item) for item in (package.get("node_types") or []) if item]
+                if not node_types:
+                    continue
+                package_id = str(package.get("id") or "")
+                if package_id == "__unknown__":
+                    package_id = ""
+                node_type = node_types[0]
+                candidates = github_fallback_candidates(package_id, node_type, node_map)
+                precise = [
+                    item
+                    for item in candidates
+                    if item.get("reason") in {"comfy_manager_github", "comfy_manager_node_mapping"}
+                ]
+                if not precise and time.monotonic() < deadline:
+                    candidates = [*(await _github_search_repos(session, node_type, package_id)), *candidates]
+                for candidate in candidates:
+                    if candidate.get("reason") == "workflow_package_github" and "exists" not in candidate:
+                        candidate["exists"] = await _github_repo_exists(session, str(candidate.get("id", "")))
+                ordered = _order_node_candidates(candidates)
+                for item in node_types:
+                    result[item] = ordered
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        return result
+    return result
+
+
 @PromptServer.instance.routes.post("/findnodes/candidates")
 async def find_node_candidates(request: web.Request) -> web.Response:
     payload = await request.json()
@@ -2123,35 +2784,304 @@ async def find_node_candidates(request: web.Request) -> web.Response:
     package_id = str(payload.get("package_id", "")).strip()
     if not node_type and not package_id:
         raise web.HTTPBadRequest(text="Missing node type or package id")
-    async with aiohttp.ClientSession(timeout=SOURCE_TIMEOUT, trust_env=True) as session:
-        node_map = await _official_node_map(session)
+    async with aiohttp.ClientSession(timeout=GITHUB_SEARCH_TIMEOUT, trust_env=True) as session:
+        node_map = await _official_node_map_cached(session)
         candidates = github_fallback_candidates(package_id, node_type, node_map)
+        precise = [
+            item
+            for item in candidates
+            if item.get("reason") in {"comfy_manager_github", "comfy_manager_node_mapping"}
+        ]
+        if not precise:
+            candidates = [*(await _github_search_repos(session, node_type, package_id)), *candidates]
+        for candidate in candidates:
+            if candidate.get("reason") == "workflow_package_github" and "exists" not in candidate:
+                candidate["exists"] = await _github_repo_exists(session, str(candidate.get("id", "")))
     search_term = package_id or node_type
     return web.json_response(
         {
             "node_type": node_type,
             "package_id": package_id,
-            "candidates": candidates[:8],
+            "candidates": _order_node_candidates(candidates, limit=8),
             "github_search_url": f"https://github.com/search?q={quote(f'{search_term} ComfyUI')}&type=repositories",
         }
     )
 
 
-@PromptServer.instance.routes.post("/findnodes/install")
-async def install_node_plugin(request: web.Request) -> web.Response:
-    payload = await request.json()
-    node_type = str(payload.get("node_type", "")).strip()
-    package_id = str(payload.get("package_id", "")).strip()
-    plugin_id = str(payload.get("plugin_id", "")).strip()
-    custom_url = str(payload.get("repo_url", "")).strip().rstrip("/")
-    install_dependencies = bool(payload.get("install_dependencies", True))
-    if (not node_type and not package_id) or (not plugin_id and not custom_url):
-        raise web.HTTPBadRequest(text="Missing node type, package id, or plugin id")
+@PromptServer.instance.routes.get("/findnodes/plugins")
+async def list_installed_node_plugins(request: web.Request) -> web.Response:
+    """已落盘的插件目录清单：界面上的「屏蔽已安装插件」与「刷新插件列表」都读这里。
+
+    只读文件系统（.git/config + 目录名），毫秒级，可以随取随用。
+    """
+    try:
+        state = installed_plugins(folder_paths)
+    except OSError as error:
+        raise web.HTTPInternalServerError(text=f"读取 custom_nodes 失败：{error}") from error
+    return web.json_response(state)
+
+
+# ---------------------------------------------------------------------------
+# 工作流识别安装：读已保存的工作流文件，识别其中缺失的插件（不动当前画布）
+# ---------------------------------------------------------------------------
+
+# 「打开其他工作流」选过的文件：接口只读用户亲手点过的路径，不做任意文件读取
+_PICKED_WORKFLOW_PATHS: set[str] = set()
+
+
+def _workflow_roots() -> list[Path]:
+    return workflow_roots(folder_paths)
+
+
+def _workflow_rel(path: Path) -> str:
+    for root in _workflow_roots():
+        try:
+            return path.relative_to(root).as_posix()
+        except ValueError:
+            continue
+    return ""
+
+
+def _resolve_workflow_path(payload: dict[str, Any]) -> Path:
+    """把界面传来的 rel / 绝对路径落成一个真实文件，越界一律拒绝。"""
+    rel = str(payload.get("rel") or "").strip()
+    absolute = str(payload.get("path") or "").strip()
+    if rel:
+        for root in _workflow_roots():
+            candidate = (root / rel).resolve()
+            try:
+                candidate.relative_to(root)
+            except ValueError:
+                continue
+            if candidate.is_file():
+                return candidate
+        raise WorkflowError("这个工作流已经不在原来的目录里了，请点「刷新插件列表」重新选择")
+    if absolute:
+        candidate = Path(absolute).resolve()
+        if str(candidate) not in _PICKED_WORKFLOW_PATHS:
+            raise WorkflowError("请用「打开其他工作流」选择文件后再识别")
+        return candidate
+    raise WorkflowError("没有指定要识别的工作流")
+
+
+def _choose_workflow_file() -> Path | None:
+    if os.name != "nt":
+        raise RuntimeError("当前系统没有内置的文件选择对话框，请把工作流放进 user/default/workflows 后重试")
+    script = (
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        "$owner = New-Object System.Windows.Forms.Form; "
+        "$owner.TopMost = $true; "
+        "$owner.ShowInTaskbar = $false; "
+        "$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen; "
+        "$owner.Size = New-Object System.Drawing.Size(1, 1); "
+        "$owner.Opacity = 0; "
+        "$owner.Show(); "
+        "$owner.Activate(); "
+        "$owner.BringToFront(); "
+        "$dialog = New-Object System.Windows.Forms.OpenFileDialog; "
+        "$dialog.Title = '选择工作流文件'; "
+        "$dialog.Filter = 'ComfyUI 工作流 (*.json)|*.json|所有文件 (*.*)|*.*'; "
+        "$dialog.CheckFileExists = $true; "
+        "$dialog.Multiselect = $false; "
+        "try { "
+        "if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) "
+        "{ [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $dialog.FileName } "
+        "} finally { $dialog.Dispose(); $owner.Close(); $owner.Dispose(); }"
+    )
+    completed = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-STA", "-Command", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    selected = completed.stdout.strip().lstrip("\ufeff")
+    if completed.returncode != 0:
+        raise RuntimeError(completed.stderr.strip() or "文件选择对话框没有正常返回")
+    if not selected:
+        return None
+    path = Path(selected).resolve()
+    if not path.is_file():
+        raise RuntimeError("选中的工作流文件不存在")
+    return path
+
+
+def _installed_lookup(state: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """已安装插件的两种索引：目录名（去掉 .disabled）与 git 仓库地址。"""
+    by_dir: dict[str, dict[str, Any]] = {}
+    by_repo: dict[str, dict[str, Any]] = {}
+    for plugin in state.get("plugins") or []:
+        if not isinstance(plugin, dict):
+            continue
+        directory = str(plugin.get("directory") or plugin.get("name") or "")
+        base = directory.removesuffix(".disabled").lower()
+        if base:
+            by_dir.setdefault(base, plugin)
+        repo = str(plugin.get("repo") or "").lower()
+        if repo:
+            by_repo.setdefault(repo, plugin)
+    return by_dir, by_repo
+
+
+def _installed_matches(
+    package: dict[str, Any],
+    by_dir: dict[str, dict[str, Any]],
+    by_repo: dict[str, dict[str, Any]],
+) -> list[str]:
+    package_id = str(package.get("id") or "").strip()
+    if not package_id or package_id == "__unknown__":
+        return []
+    lower = package_id.lower()
+    plugin = by_repo.get(lower) or by_dir.get(lower) or by_dir.get(lower.rsplit("/", 1)[-1])
+    if not plugin:
+        return []
+    return [str(plugin.get("directory") or plugin.get("name") or "")]
+
+
+def _enrich_workflow_packages(
+    packages: list[dict[str, Any]],
+    candidates: dict[str, list[dict[str, Any]]],
+    installed: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """给每个缺失包补上：可用候选仓库、已安装匹配、以及界面直接用的状态。"""
+    by_dir, by_repo = _installed_lookup(installed)
+    for package in packages:
+        node_types = [str(item) for item in (package.get("node_types") or []) if item]
+        package_id = str(package.get("id") or "")
+        package["key"] = (
+            package_id.lower()
+            if package_id and package_id != "__unknown__"
+            else f"__unknown__:{(node_types[0] if node_types else '').lower()}"
+        )
+        merged: list[dict[str, Any]] = []
+        for node_type in node_types:
+            merged.extend(candidates.get(node_type) or [])
+        ordered = _order_node_candidates(merged)
+        package["candidates"] = ordered[:4]
+        # 只有「官方映射 / 工作流自带仓库」这类有依据的来源才自动勾选；
+        # GitHub 搜索出来的猜测留给用户在界面上自己挑，不默认安装
+        precise = [
+            item
+            for item in ordered
+            if item.get("reason") != "github_search" and item.get("exists") is not False
+        ]
+        chosen = precise[0] if precise else None
+        package["repo"] = str(chosen.get("id") or "") if chosen else ""
+        package["repo_url"] = str(chosen.get("repo_url") or "") if chosen else ""
+        package["source"] = str(chosen.get("reason") or "") if chosen else ""
+        package["installed_as"] = _installed_matches(package, by_dir, by_repo)
+        package["status"] = (
+            "installed" if package["installed_as"] else ("pending" if package["repo"] else "unknown")
+        )
+        if not node_types:
+            package["title"] = package_id or "未知插件"
+    return packages
+
+
+@PromptServer.instance.routes.get("/findnodes/workflows")
+async def list_saved_workflows(request: web.Request) -> web.Response:
+    """已保存的工作流清单：只读 user/default/workflows 下的 .json。"""
+    roots = _workflow_roots()
+    items = await asyncio.to_thread(list_workflow_files, roots)
+    return web.json_response(
+        {"ok": True, "roots": [str(root) for root in roots], "items": items, "count": len(items)}
+    )
+
+
+@PromptServer.instance.routes.post("/findnodes/workflows/pick")
+async def pick_saved_workflow(request: web.Request) -> web.Response:
+    try:
+        path = await asyncio.to_thread(_choose_workflow_file)
+    except RuntimeError as error:
+        return web.json_response({"ok": False, "message": str(error)}, status=400)
+    if path is None:
+        return web.json_response({"ok": True, "canceled": True})
+    _PICKED_WORKFLOW_PATHS.add(str(path))
+    while len(_PICKED_WORKFLOW_PATHS) > 20:
+        _PICKED_WORKFLOW_PATHS.pop()
+    return web.json_response(
+        {"ok": True, "canceled": False, "path": str(path), "name": path.name, "rel": _workflow_rel(path)}
+    )
+
+
+@PromptServer.instance.routes.post("/findnodes/workflow/inspect")
+async def inspect_saved_workflow(request: web.Request) -> web.Response:
+    """识别一个工作流文件里缺哪些插件：只读文件与插件目录，不安装、不改画布。"""
+    _bind_request_user(request)
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return web.json_response({"ok": False, "message": "请求内容不是合法的 JSON"}, status=400)
+    try:
+        path = _resolve_workflow_path(payload if isinstance(payload, dict) else {})
+        data = await asyncio.to_thread(read_workflow_json, path)
+        parsed = parse_workflow(data)
+    except WorkflowError as error:
+        return web.json_response({"ok": False, "message": str(error)}, status=400)
+    try:
+        import nodes
+
+        registered = list(nodes.NODE_CLASS_MAPPINGS.keys())
+    except (ImportError, AttributeError):
+        registered = []
+    # 子图实例与组节点实例的 type 是本地定义的名字，不是需要安装的插件
+    local_types = set(parsed["local_types"])
+    node_dicts = [node for node in parsed["nodes"] if node["type"] not in local_types]
+    missing_types = missing_workflow_node_types(node_dicts, registered)
+    packages = missing_workflow_node_packages(node_dicts, registered)
+    candidates = await _missing_node_candidates(packages)
+    try:
+        installed = await asyncio.to_thread(installed_plugins, folder_paths)
+    except OSError:
+        installed = {"plugins": []}
+    _enrich_workflow_packages(packages, candidates, installed)
+    return web.json_response(
+        {
+            "ok": True,
+            "file": {"name": path.name, "path": str(path), "rel": _workflow_rel(path)},
+            "format": parsed["format"],
+            "node_count": parsed["node_count"],
+            "type_count": parsed["type_count"],
+            "missing_nodes": missing_types,
+            "packages": packages,
+            "installed_count": len(installed.get("plugins") or []),
+        }
+    )
+
+
+def _purge_install_jobs() -> None:
+    """清掉结束超过半小时的安装任务，避免长期占用内存。"""
+    now = time.time()
+    for job_id, job in list(INSTALL_JOBS.items()):
+        if job.get("status") not in INSTALL_FINISHED_STATUSES:
+            continue
+        if now - _float_value(job.get("updated_at"), now) > INSTALL_JOB_KEEP_SECONDS:
+            INSTALL_JOBS.pop(job_id, None)
+
+
+def _public_install_job(job: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in job.items()
+        if key not in {"owner", "dedupe"} and not key.startswith("_")
+    }
+
+
+def _install_candidate(payload: dict[str, Any], node_map: dict[str, Any]) -> dict[str, Any] | None:
+    custom_url = str(payload.get("repo_url") or "").strip().rstrip("/")
     if custom_url:
-        if not allowed_repo_url(custom_url):
-            raise web.HTTPBadRequest(text="自定义地址必须是完整的 GitHub 仓库 HTTPS 链接")
-        repo_id = "/".join(urlparse(custom_url).path.strip("/").split("/")[:2])
-        candidate = {
+        parts = [part for part in urlparse(custom_url).path.strip("/").split("/") if part]
+        if len(parts) < 2:
+            return None
+        owner, repo = parts[0], parts[1]
+        # 用户经常直接粘贴 …/repo.git：展示名与目录名都按去掉后缀的仓库名走
+        if repo.lower().endswith(".git"):
+            repo = repo[:-4]
+        repo_id = f"{owner}/{repo}"
+        return {
             "id": repo_id,
             "title": repo_id,
             "repo_url": custom_url,
@@ -2159,23 +3089,359 @@ async def install_node_plugin(request: web.Request) -> web.Response:
             "pip": [],
             "apt_dependency": [],
         }
-    else:
-        async with aiohttp.ClientSession(timeout=SOURCE_TIMEOUT, trust_env=True) as session:
-            node_map = await _official_node_map(session)
-            candidates = github_fallback_candidates(package_id, node_type, node_map)
-        candidate = next((item for item in candidates if item["id"] == plugin_id), None)
-    if not candidate:
-        raise web.HTTPBadRequest(text="插件不在工作流 aux_id 或 ComfyUI-Manager 官方映射的可信结果中")
+    candidates = github_fallback_candidates(
+        str(payload.get("package_id") or ""), str(payload.get("node_type") or ""), node_map
+    )
+    plugin_id = str(payload.get("plugin_id") or "")
+    return next((item for item in candidates if item["id"] == plugin_id), None)
+
+
+async def _run_install_job(job_id: str, payload: dict[str, Any]) -> None:
+    job = INSTALL_JOBS.get(job_id)
+    if job is None:
+        return
+
+    def report(percent: int, message: str) -> None:
+        # 工作线程直接写 job 字典：轮询接口只读这几个字段，够用且不必加锁
+        job["progress"] = max(0, min(100, int(percent)))
+        job["message"] = str(message)
+        job["updated_at"] = time.time()
+
+    def stage_hook(stage: str) -> None:
+        job["stage"] = str(stage)
+        job["stage_label"] = STAGE_LABELS.get(str(stage), str(stage))
+        job["updated_at"] = time.time()
+
     try:
+        job["status"] = "running"
+        if payload.get("repo_url"):
+            report(1, "正在校验自定义仓库地址")
+            candidate = _install_candidate(payload, {})
+        else:
+            report(1, "正在查询 ComfyUI-Manager 官方节点映射")
+            async with aiohttp.ClientSession(timeout=SOURCE_TIMEOUT, trust_env=True) as session:
+                node_map = await _official_node_map(session)
+            report(3, "正在匹配可信插件来源")
+            candidate = _install_candidate(payload, node_map)
+            if not candidate:
+                raise RuntimeError("插件不在工作流 aux_id 或 ComfyUI-Manager 官方映射的可信结果中")
+        job["title"] = str(candidate.get("title") or job.get("title") or "")
+        job["repo_url"] = str(candidate.get("repo_url") or payload.get("repo_url") or "")
         result = await asyncio.to_thread(
-            install_plugin, folder_paths, candidate, install_dependencies
+            install_plugin,
+            folder_paths,
+            candidate,
+            bool(payload.get("install_dependencies", True)),
+            report,
+            mirror=str(payload.get("mirror") or ""),
+            rescue=bool(payload.get("rescue")),
+            stage_hook=stage_hook,
+            # 只有前端在「确认安装」弹窗里点过「覆盖安装」才会带这一位；
+            # 没带就代表用户没同意，后端直接拒绝再造一份重复节点
+            overwrite=bool(payload.get("overwrite")),
         )
-    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-        raise web.HTTPBadRequest(text=str(error)) from error
-    return web.json_response(result)
+        job["result"] = result
+        job["title"] = str(result.get("title") or job.get("title") or "")
+        job["path"] = result.get("path")
+        job["dir_name"] = result.get("dir_name")
+        job["progress"] = 100
+        job["status"] = "completed"
+        job["stage"] = "done"
+        job["stage_label"] = STAGE_LABELS["done"]
+        # 结果文案固定成一条：<名> 安装完成 · 耗时 · 依赖 —— 界面不再自己拼句子
+        job["message"] = _install_success_text(job, result)
+    except asyncio.CancelledError:
+        job["status"] = "failed"
+        job["error"] = "安装任务被中断"
+        job["stage"] = job.get("stage") or "resolve"
+        job["message"] = f"{job.get('title') or '插件'} 安装失败 · 阶段：{job.get('stage_label') or '解析仓库'} · 任务被中断"
+        raise
+    except Exception as error:  # noqa: BLE001 - 安装失败原因必须原样回到界面
+        stage = str(getattr(error, "stage", "") or job.get("stage") or "resolve")
+        reason = str(error)
+        job["status"] = "failed"
+        job["stage"] = stage
+        job["stage_label"] = STAGE_LABELS.get(stage, stage)
+        job["error"] = reason
+        job["log_tail"] = str(getattr(error, "log_tail", "") or "")[:4000]
+        job["message"] = (
+            f"{job.get('title') or '插件'} 安装失败 · 阶段：{job['stage_label']} · {_first_line(reason)}"
+        )
+    finally:
+        job["updated_at"] = time.time()
+        INSTALL_TASKS.pop(job_id, None)
 
 
-SOURCE_PROVIDER_RANK = {"Hugging Face": 0, "Civitai": 1, "夸克模型库 1": 2, "夸克模型库 2": 3}
+_ERROR_MARKERS = (
+    "fatal:", "error:", "error ", "traceback", "exception", "cannot", "could not",
+    "not found", "denied", "timed out", "失败", "超时",
+)
+
+
+def _first_line(text: str, limit: int = 160) -> str:
+    """失败原因取“最像错误”的那一行：git/pip 的第一行经常只是 `Cloning into …` 这类噪声。"""
+    lines = [str(part).strip() for part in str(text or "").splitlines() if str(part).strip()]
+    if not lines:
+        return "未知错误"
+    for line in lines:
+        lowered = line.lower()
+        if any(marker in lowered for marker in _ERROR_MARKERS):
+            return line[:limit]
+    return lines[-1][:limit]
+
+
+def _install_success_text(job: dict[str, Any], result: dict[str, Any]) -> str:
+    title = str(result.get("title") or job.get("title") or "插件")
+    if result.get("rescue"):
+        text = f"{title} 安装完成（救援模式）· 插件以 .disabled 落盘，未安装依赖"
+    else:
+        action = "更新" if result.get("action") == "updated" else "安装"
+        parts = [f"{title} {action}完成"]
+        if result.get("duration") is not None:
+            parts.append(f"耗时 {result['duration']}s")
+        parts.append(f"依赖 {result.get('dependencies', 0)} 个")
+        if result.get("install_py"):
+            parts.append("已执行 install.py")
+        if result.get("renamed_from"):
+            parts.append(f"目录已从 {result['renamed_from']} 改名")
+        if result.get("replaced_from"):
+            parts.append(f"旧目录已备份为 {result['replaced_from']}")
+        text = " · ".join(parts)
+    leftover = int(result.get("duplicate_left") or 0)
+    if leftover > 0:
+        # 覆盖安装只收拾了一个目录：其余的仍在注册节点，必须明确告诉用户去清
+        text += f" · 另有 {leftover} 个重复目录未处理，请到重复节点提示里清理"
+    return text
+
+
+@PromptServer.instance.routes.post("/findnodes/install/precheck")
+async def precheck_node_plugin(request: web.Request) -> web.Response:
+    """安装前的重复检查：这次安装会不会在 custom_nodes 里再造一份同一插件。
+
+    只读文件系统，不克隆、不建目录、不改名——前端拿到 ``blocking`` 才弹「确认安装」，
+    用户点「取消安装」时磁盘上什么都没发生。预检本身失败时返回 ``blocking: false``，
+    让正式安装流程去报具体错误，不能因为预检坏了就装不了插件。
+    """
+    _bind_request_user(request)
+    payload = await request.json()
+    node_type = str(payload.get("node_type", "")).strip()
+    package_id = str(payload.get("package_id", "")).strip()
+    plugin_id = str(payload.get("plugin_id", "")).strip()
+    custom_url = str(payload.get("repo_url", "")).strip().rstrip("/")
+    if (not node_type and not package_id) or (not plugin_id and not custom_url):
+        raise web.HTTPBadRequest(text="Missing node type, package id, or plugin id")
+    if custom_url and not allowed_repo_url(custom_url):
+        raise web.HTTPBadRequest(text="自定义地址必须是完整的 GitHub 仓库 HTTPS 链接")
+    try:
+        if custom_url:
+            candidate = _install_candidate(payload, {})
+        else:
+            async with aiohttp.ClientSession(timeout=SOURCE_TIMEOUT, trust_env=True) as session:
+                node_map = await _official_node_map(session)
+            candidate = _install_candidate(payload, node_map)
+        if not candidate:
+            return web.json_response(
+                {"resolved": False, "blocking": False, "conflicts": [], "count": 0}
+            )
+        check = await asyncio.to_thread(install_conflicts, folder_paths, candidate)
+    except (RuntimeError, OSError) as error:
+        logging.debug("[ComfyUI_FindModels] 安装预检未完成", exc_info=True)
+        return web.json_response(
+            {"resolved": False, "blocking": False, "conflicts": [], "count": 0, "error": str(error)}
+        )
+    return web.json_response(
+        {
+            "resolved": True,
+            "title": candidate.get("title") or "",
+            "repo_url": candidate.get("repo_url") or custom_url,
+            **check,
+        }
+    )
+
+
+@PromptServer.instance.routes.post("/findnodes/install")
+async def install_node_plugin(request: web.Request) -> web.Response:
+    user_key = _bind_request_user(request)
+    payload = await request.json()
+    node_type = str(payload.get("node_type", "")).strip()
+    package_id = str(payload.get("package_id", "")).strip()
+    plugin_id = str(payload.get("plugin_id", "")).strip()
+    custom_url = str(payload.get("repo_url", "")).strip().rstrip("/")
+    install_dependencies = bool(payload.get("install_dependencies", True))
+    mirror = str(payload.get("mirror") or "").strip().lower()
+    rescue = bool(payload.get("rescue"))
+    overwrite = bool(payload.get("overwrite"))
+    if mirror not in MIRROR_CLONE_PREFIXES:
+        mirror = "github"
+    if rescue:
+        install_dependencies = False
+    if (not node_type and not package_id) or (not plugin_id and not custom_url):
+        raise web.HTTPBadRequest(text="Missing node type, package id, or plugin id")
+    if custom_url and not allowed_repo_url(custom_url):
+        raise web.HTTPBadRequest(text="自定义地址必须是完整的 GitHub 仓库 HTTPS 链接")
+    _purge_install_jobs()
+    dedupe = (plugin_id or custom_url).lower()
+    existing = next(
+        (
+            job
+            for job in INSTALL_JOBS.values()
+            if job.get("dedupe") == dedupe
+            and job.get("owner", LOCAL_USER_KEY) == user_key
+            and job.get("status") in INSTALL_ACTIVE_STATUSES
+        ),
+        None,
+    )
+    if existing:
+        return web.json_response({"status": "duplicate", "job": _public_install_job(existing)})
+
+    job_id = uuid.uuid4().hex
+    now = time.time()
+    INSTALL_JOBS[job_id] = {
+        "id": job_id,
+        "status": "queued",
+        "progress": 0,
+        "message": "已加入安装队列",
+        "title": package_id or custom_url or plugin_id or node_type,
+        "node_type": node_type,
+        "package_id": package_id,
+        "plugin_id": plugin_id,
+        "repo_url": custom_url,
+        "install_dependencies": install_dependencies,
+        "mirror": mirror,
+        "rescue": rescue,
+        "overwrite": overwrite,
+        "created_at": now,
+        "updated_at": now,
+        "owner": user_key,
+        "dedupe": dedupe,
+    }
+    job_payload = {
+        "node_type": node_type,
+        "package_id": package_id,
+        "plugin_id": plugin_id,
+        "repo_url": custom_url,
+        "install_dependencies": install_dependencies,
+        "mirror": mirror,
+        "rescue": rescue,
+        "overwrite": overwrite,
+    }
+    INSTALL_TASKS[job_id] = asyncio.create_task(_run_install_job(job_id, job_payload))
+    return web.json_response({"status": "started", "job": _public_install_job(INSTALL_JOBS[job_id])})
+
+
+@PromptServer.instance.routes.get("/findnodes/install/jobs")
+async def install_node_jobs(request: web.Request) -> web.Response:
+    """安装进度轮询：只返回当前访问者自己的任务。"""
+    user_key = _bind_request_user(request)
+    _purge_install_jobs()
+    jobs = sorted(INSTALL_JOBS.values(), key=lambda job: _float_value(job.get("created_at")), reverse=True)
+    return web.json_response(
+        {"jobs": [_public_install_job(job) for job in jobs if job.get("owner", LOCAL_USER_KEY) == user_key]}
+    )
+
+
+# 热加载新装插件：同一时刻只允许一个插件在进程里 import（导入会把事件循环占住）
+_ACTIVATION_LOCK = threading.Lock()
+# 已经补挂过 /extensions/<name> 静态目录的插件（启动时只挂一次，新插件要补）
+_MOUNTED_EXTENSION_DIRS: set[str] = set()
+
+
+def _mount_extension_dir(module_name: str, web_dir: Any) -> bool:
+    """把热加载插件的 web 目录补挂到 ``/extensions/<name>``。
+
+    ComfyUI 只在启动时遍历 ``nodes.EXTENSION_WEB_DIRS`` 建静态路由，运行期新注册的插件
+    默认拿不到自己的前端资源；这里补一条静态路由，前端刷新页面后仍能加载插件的 JS。
+    """
+    if not web_dir or module_name in _MOUNTED_EXTENSION_DIRS:
+        return False
+    directory = Path(str(web_dir))
+    if not directory.is_dir():
+        return False
+    try:
+        PromptServer.instance.app.add_routes([web.static(f"/extensions/{module_name}", str(directory))])
+    except Exception:  # noqa: BLE001 - 路由已存在或名称冲突时保持原状，不影响后端节点注册
+        logging.warning("[ComfyUI_FindModels] 无法补挂扩展目录 %s", module_name, exc_info=True)
+        return False
+    _MOUNTED_EXTENSION_DIRS.add(module_name)
+    return True
+
+
+@PromptServer.instance.routes.post("/findnodes/activate")
+async def activate_node_plugin(request: web.Request) -> web.Response:
+    """把刚装好的插件加载进当前进程，让新节点不用重启 ComfyUI 就能用。
+
+    ComfyUI 的 ``nodes.load_custom_node`` 本身就是运行期可调用的：它把节点类写进
+    ``NODE_CLASS_MAPPINGS``，而 ``/object_info`` 每次请求都重新遍历这张表。所以这里
+    直接复用官方加载器，前端随后重新拉一次节点定义即可，不需要重启进程、也不会断 WS。
+    """
+    _bind_request_user(request)
+    payload = await request.json()
+    requested = [str(item).strip() for item in (payload.get("node_types") or []) if str(item).strip()]
+    target, reason = resolve_activation_target(folder_paths, payload.get("path"))
+    if target is None:
+        return web.json_response({"status": "rejected", "reason": reason})
+
+    try:
+        import nodes as comfy_nodes  # noqa: PLC0415 - 只有 ComfyUI 进程里才有这个模块
+    except Exception as error:  # noqa: BLE001
+        return web.json_response({"status": "unavailable", "reason": f"无法导入 ComfyUI 节点模块：{error}"})
+
+    module_name = target.name
+    before = set(comfy_nodes.NODE_CLASS_MAPPINGS)
+    already = getattr(comfy_nodes, "LOADED_MODULE_DIRS", {}).get(module_name)
+    if already and Path(str(already)).resolve() == target:
+        return web.json_response(
+            {
+                "status": "already",
+                "path": str(target),
+                "module": module_name,
+                "satisfied": [name for name in requested if name in before],
+                "still_missing": [name for name in requested if name not in before],
+            }
+        )
+    if not _ACTIVATION_LOCK.acquire(blocking=False):
+        return web.json_response({"status": "busy", "reason": "另一个插件正在加载，请稍后再试"})
+
+    started = time.time()
+    try:
+        importlib.invalidate_caches()  # pip 刚装进 site-packages 的包要刷新 import 缓存
+        loaded = await comfy_nodes.load_custom_node(str(target))
+        after = set(comfy_nodes.NODE_CLASS_MAPPINGS)
+        web_dir = getattr(comfy_nodes, "EXTENSION_WEB_DIRS", {}).get(module_name)
+        mounted = _mount_extension_dir(module_name, web_dir)
+    except Exception as error:  # noqa: BLE001 - 插件自身 import 失败必须原样回到界面
+        logging.warning("[ComfyUI_FindModels] 热加载插件失败：%s", target, exc_info=True)
+        return web.json_response({"status": "failed", "reason": f"插件加载失败：{error}", "path": str(target)})
+    finally:
+        _ACTIVATION_LOCK.release()
+
+    new_types = sorted(after - before)
+    return web.json_response(
+        {
+            "status": "activated" if loaded else "unsupported",
+            "reason": "" if loaded else "插件没有注册任何节点类（可能不是节点包，或依赖缺失）",
+            "path": str(target),
+            "module": module_name,
+            "registered": len(new_types),
+            "new_node_types": new_types[:40],
+            "satisfied": [name for name in requested if name in after],
+            "still_missing": [name for name in requested if name not in after],
+            "web_dir": bool(web_dir),
+            "web_mounted": mounted,
+            "duration_ms": int((time.time() - started) * 1000),
+        }
+    )
+
+
+SOURCE_PROVIDER_RANK = {"Hugging Face": 0, "Civitai": 1}
+# 夸克模型库统一排在这一档：不按库名枚举，用户新加的第 3、第 4…个库同样处理
+QUARK_PROVIDER_RANK = 2
+
+
+def _provider_rank(candidate: dict[str, Any]) -> int:
+    if candidate.get("quark"):
+        return QUARK_PROVIDER_RANK
+    return SOURCE_PROVIDER_RANK.get(str(candidate.get("provider") or ""), 9)
 
 
 def _exact_source_sort_key(candidate: dict[str, Any]) -> tuple:
@@ -2189,13 +3455,13 @@ def _exact_source_sort_key(candidate: dict[str, Any]) -> tuple:
     return (
         0 if candidate.get("quark") else 1,
         -float(candidate.get("confidence") or 0),
-        SOURCE_PROVIDER_RANK.get(provider, 9),
+        _provider_rank(candidate),
+        provider,
     )
 
 
 def _similarity_sort_key(candidate: dict[str, Any]) -> tuple:
-    provider = str(candidate.get("provider") or "")
-    return (-float(candidate.get("confidence") or 0), SOURCE_PROVIDER_RANK.get(provider, 9))
+    return (-float(candidate.get("confidence") or 0), _provider_rank(candidate))
 
 
 @PromptServer.instance.routes.post("/findmodels/sources")
@@ -2655,7 +3921,7 @@ async def _download_model_payload(payload: dict[str, Any], progress: dict[str, A
 
 
 async def _auto_search_hit(name: str, progress: dict[str, Any]) -> dict[str, Any] | None:
-    """自动下载第一步：按持久化模型库索引找完全同名文件（库 1 → 库 2），刷新 token 后返回可下载的文件信息。
+    """自动下载第一步：按持久化模型库索引找完全同名文件（按配置顺序遍历全部模型库）。
 
     首次建索引约 40 秒，之后查询单次毫秒级；全部在任务内异步完成，接口立即返回，不再触发前端 60 秒超时。
     找不到返回 None；索引不可用 / 网络失败抛 LibraryIndexError（带真实原因）。
@@ -2701,12 +3967,17 @@ async def _run_download_job(job_id: str, payload: dict[str, Any]) -> None:
             progress.update(status="searching", error=None, phase="building_index", updated_at=time.time())
             hit = await _auto_search_hit(name, progress)
             if hit is None:
+                libraries = _quark_libraries()
+                if not libraries:
+                    raise web.HTTPNotFound(
+                        text="还没有配置任何夸克模型库链接：请到「设置 → 模型库链接」添加分享链接后再试"
+                    )
                 status = _quark_index().status()
                 age = status.get("age_seconds")
                 age_text = f"{int(age) // 60} 分钟前" if isinstance(age, (int, float)) else "未知时间"
                 raise web.HTTPNotFound(
                     text=(
-                        f"夸克模型库 1/2 中均未找到文件名完全一致的模型，已停止自动下载"
+                        f"{len(libraries)} 个夸克模型库中均未找到文件名完全一致的模型，已停止自动下载"
                         f"（索引 {status.get('files', 0)} 个文件，建于 {age_text}）"
                     )
                 )
@@ -2851,7 +4122,7 @@ async def auto_fetch_model(request: web.Request) -> web.Response:
     - 目标文件已存在 → status=exists，不覆盖；
     - 同名任务正在查库 / 排队 / 下载中 / 已暂停 → status=duplicate，返回现有任务，不重复创建；
     - 同名任务上次已失败 → 丢弃旧失败记录，重新查库（允许重试）；
-    - 两库均无精确同名 → 任务 status=failed，error 给出真实原因；
+    - 全部已配置的库都没有精确同名 → 任务 status=failed，error 给出真实原因；
     - 命中后走既有 job 管道（夸克客户端下载、魔数校验、大小比对）。
     接口本身不再等待查库结果（旧实现同步查库 1~2 分钟，超过前端 60 秒超时，表现为“自动下载未启动：Fetch timeout”）。
     """
@@ -2925,7 +4196,7 @@ async def auto_fetch_model(request: web.Request) -> web.Response:
     return web.json_response({
         "status": "started",
         "job": _public_download_job(DOWNLOAD_JOBS[job_id]),
-        "message": "已开始在夸克模型库 1/2 中查找完全同名文件",
+        "message": f"已开始在 {len(_quark_libraries()) or 0} 个夸克模型库中查找完全同名文件",
     })
 
 
@@ -3068,3 +4339,7 @@ async def cancel_download_model(request: web.Request) -> web.Response:
             temp_path.unlink()
     job.update(downloaded=0, updated_at=time.time())
     return web.json_response(_public_download_job(job))
+
+# 启动自动检测：ComfyUI 起来后逐个确认所有已添加模型库的分享链接是否还可达。
+# 走独立线程 + 独立事件循环，失败只记在状态里，绝不影响插件加载或工作流运行。
+_start_library_check_thread()

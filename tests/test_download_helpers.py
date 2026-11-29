@@ -42,16 +42,24 @@ from ComfyUI_FindModels.find_models import (
     _content_range_total,
     _direct_web_fallback,
     _exact_model_name,
+    _exact_source_sort_key,
     _external_model_index,
     _external_model_index_for_names,
+    _first_line,
+    _install_success_text,
+    _load_external_folders,
+    _provider_rank,
+    _quark_library_payload,
+    _save_external_folders,
     _registered_model_extensions,
     _resolve_model_category,
     _is_model_payload,
     _move_external_model,
     _official_relative_model_name,
     _public_download_job,
-    _quark_candidates,
     _quark_candidates_walk,
+    _reveal_external_model,
+    _transfer_external_model,
     _load_quark_cookie,
     _quark_download_url,
     _quark_token,
@@ -67,7 +75,12 @@ import ComfyUI_FindModels.find_models as fm_module
 # 模块级保险：任何用例忘记 patch 登录态路径时，也只会写到临时目录，
 # 绝不允许碰到真实的 quark_auth/<key>.json（一次 _save_quark_cookie("") 就能删掉用户的真 Cookie）。
 _AUTH_HOME = Path(tempfile.mkdtemp(prefix="fm-test-auth-"))
-_AUTH_ORIGINAL = (fm_module.QUARK_AUTH_DIR, fm_module.QUARK_AUTH_CONFIG, fm_module.QUARK_LIBRARIES_CONFIG)
+_AUTH_ORIGINAL = (
+    fm_module.QUARK_AUTH_DIR,
+    fm_module.QUARK_AUTH_CONFIG,
+    fm_module.QUARK_LIBRARIES_CONFIG,
+    fm_module.EXTERNAL_FOLDER_CONFIG,
+)
 
 
 def setUpModule():
@@ -75,10 +88,17 @@ def setUpModule():
     fm_module.QUARK_AUTH_CONFIG = _AUTH_HOME / "legacy_absent.json"
     # 模型库配置同样指向临时目录：用例里写配置不会污染插件目录，也不会被真实配置干扰
     fm_module.QUARK_LIBRARIES_CONFIG = _AUTH_HOME / "quark_libraries.json"
+    # 外部模型库配置也隔离：用例里增删目录不会改动用户真实的 external_model_folder.json
+    fm_module.EXTERNAL_FOLDER_CONFIG = _AUTH_HOME / "external_model_folder.json"
 
 
 def tearDownModule():
-    fm_module.QUARK_AUTH_DIR, fm_module.QUARK_AUTH_CONFIG, fm_module.QUARK_LIBRARIES_CONFIG = _AUTH_ORIGINAL
+    (
+        fm_module.QUARK_AUTH_DIR,
+        fm_module.QUARK_AUTH_CONFIG,
+        fm_module.QUARK_LIBRARIES_CONFIG,
+        fm_module.EXTERNAL_FOLDER_CONFIG,
+    ) = _AUTH_ORIGINAL
     shutil.rmtree(_AUTH_HOME, ignore_errors=True)
 
 
@@ -100,7 +120,7 @@ class DownloadHelperTests(unittest.TestCase):
         with (
             patch("ComfyUI_FindModels.find_models.analyze", return_value=analyzed),
             patch("ComfyUI_FindModels.find_models._external_candidates_index", return_value={}) as external_search,
-            patch("ComfyUI_FindModels.find_models._load_external_folder", return_value=None),
+            patch("ComfyUI_FindModels.find_models._load_external_folders", return_value=[]),
         ):
             response = asyncio.run(scan_models(Request()))
 
@@ -282,12 +302,10 @@ class DownloadHelperTests(unittest.TestCase):
         self.assertNotIn("loras", folder_paths.filename_list_cache)
         self.assertIn("vae", folder_paths.filename_list_cache)
 
-    def test_contains_requested_quark_libraries(self):
-        urls = [item["url"] for item in QUARK_MODEL_LIBRARIES]
-        self.assertEqual(urls, [
-            "https://pan.quark.cn/s/fb913d649b18",
-            "https://pan.quark.cn/s/4680ac866516",
-        ])
+    def test_default_libraries_are_empty(self):
+        # 模型库默认必须为空：不替用户预置任何分享链接，列表只来自本机手动添加
+        self.assertEqual(tuple(QUARK_MODEL_LIBRARIES), ())
+        self.assertEqual(fm_module._quark_libraries(), [])
 
     def test_quark_download_uses_refreshed_singular_fid_token(self):
         calls = []
@@ -452,6 +470,73 @@ class DownloadHelperTests(unittest.TestCase):
 
             self.assertEqual(index, {})
 
+    def test_external_model_index_scans_every_root_and_nested_subfolder(self):
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            one = Path(first) / "a" / "b" / "one.safetensors"
+            two = Path(second) / "deep" / "deeper" / "two.safetensors"
+            one.parent.mkdir(parents=True)
+            two.parent.mkdir(parents=True)
+            one.write_bytes(b"x" * 2048)
+            two.write_bytes(b"x" * 2048)
+
+            index = _external_model_index([Path(first), Path(second)])
+
+        self.assertEqual(sorted(index), ["one.safetensors", "two.safetensors"])
+        self.assertEqual(index["two.safetensors"][0]["root"], str(Path(second).resolve()))
+
+    def test_external_priority_scan_uses_later_roots_too(self):
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            Path(first).joinpath("loras").mkdir()
+            wanted = Path(second) / "loras" / "nested" / "Qwen" / "wanted.safetensors"
+            wanted.parent.mkdir(parents=True)
+            wanted.write_bytes(b"x" * 2048)
+
+            index = _external_model_index_for_names(
+                [Path(first), Path(second)],
+                {"wanted.safetensors"},
+                {"wanted.safetensors": "loras"},
+            )
+
+        self.assertEqual(index["wanted.safetensors"][0]["path"], str(wanted.resolve()))
+        self.assertEqual(index["wanted.safetensors"][0]["category_hint"], "loras")
+
+    def test_external_folders_roundtrip_and_legacy_single_path(self):
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            saved = _save_external_folders([first, second, first, ""])
+            self.assertEqual([str(path) for path in saved], [str(Path(first).resolve()), str(Path(second).resolve())])
+            self.assertEqual([str(path) for path in _load_external_folders()], [str(Path(first).resolve()), str(Path(second).resolve())])
+
+            # 旧版单目录配置必须照读：用户已有设置不能因为升级而失效
+            fm_module.EXTERNAL_FOLDER_CONFIG.write_text(
+                '{"path": ' + __import__("json").dumps(str(Path(second).resolve())) + "}",
+                encoding="utf-8",
+            )
+            self.assertEqual([str(path) for path in _load_external_folders()], [str(Path(second).resolve())])
+
+    def test_moves_external_model_from_any_configured_root(self):
+        with (
+            tempfile.TemporaryDirectory() as first,
+            tempfile.TemporaryDirectory() as second,
+            tempfile.TemporaryDirectory() as models,
+        ):
+            source = Path(second) / "nested" / "wanted.safetensors"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"x" * 2048)
+            original = folder_paths.get_folder_paths
+            folder_paths.get_folder_paths = lambda category: [str(Path(models) / category)]
+            try:
+                result = _move_external_model(
+                    str(source),
+                    "wanted.safetensors",
+                    "loras",
+                    [Path(first), Path(second)],
+                )
+            finally:
+                folder_paths.get_folder_paths = original
+
+        self.assertTrue(result["moved"])
+        self.assertFalse(source.exists())
+
     def test_external_model_index_uses_custom_registered_extensions(self):
         original = folder_paths.folder_names_and_paths
         folder_paths.folder_names_and_paths = {
@@ -604,19 +689,95 @@ class DownloadHelperTests(unittest.TestCase):
             self.assertTrue(source.exists())
             self.assertTrue(target.exists())
 
+    def test_copies_external_model_and_keeps_source(self):
+        with tempfile.TemporaryDirectory() as external, tempfile.TemporaryDirectory() as models:
+            source = Path(external) / "wanted.safetensors"
+            source.write_bytes(b"x" * 2048)
+            original = folder_paths.get_folder_paths
+            folder_paths.get_folder_paths = lambda category: [str(Path(models) / category)]
+            try:
+                result = _transfer_external_model(
+                    str(source),
+                    "wanted.safetensors",
+                    "loras",
+                    Path(external).resolve(),
+                    "copy",
+                )
+            finally:
+                folder_paths.get_folder_paths = original
+            target = Path(models) / "loras" / "wanted.safetensors"
+            self.assertTrue(result["copied"])
+            self.assertFalse(result["moved"])
+            self.assertEqual(result["action"], "copy")
+            # 复制的语义：源文件还在，目标文件内容与源一致
+            self.assertTrue(source.exists())
+            self.assertTrue(target.exists())
+            self.assertEqual(source.read_bytes(), target.read_bytes())
+
+    def test_copy_refuses_existing_target_and_leaves_source(self):
+        with tempfile.TemporaryDirectory() as external, tempfile.TemporaryDirectory() as models:
+            source = Path(external) / "wanted.safetensors"
+            source.write_bytes(b"x" * 2048)
+            target = Path(models) / "loras" / "wanted.safetensors"
+            target.parent.mkdir()
+            target.write_bytes(b"existing" * 256)
+            original = folder_paths.get_folder_paths
+            folder_paths.get_folder_paths = lambda category: [str(Path(models) / category)]
+            try:
+                with self.assertRaises(Exception):
+                    _transfer_external_model(
+                        str(source),
+                        "wanted.safetensors",
+                        "loras",
+                        Path(external).resolve(),
+                        "copy",
+                    )
+            finally:
+                folder_paths.get_folder_paths = original
+            self.assertTrue(source.exists())
+            self.assertEqual(target.read_bytes(), b"existing" * 256)
+
+    def test_reveal_opens_explorer_selecting_the_file(self):
+        with tempfile.TemporaryDirectory() as external:
+            source = Path(external) / "wanted.safetensors"
+            source.write_bytes(b"x" * 2048)
+            with patch("ComfyUI_FindModels.find_models.subprocess.Popen") as popen:
+                result = _reveal_external_model(str(source), Path(external).resolve())
+            popen.assert_called_once()
+            command = popen.call_args.args[0]
+            self.assertIn("/select,", command)
+            # 路径必须整体带引号：explorer 遇到空格会从空格处截断
+            self.assertIn(f'/select,"{source}"', command)
+            self.assertEqual(result["name"], "wanted.safetensors")
+
+    def test_reveal_rejects_path_outside_external_folders(self):
+        with tempfile.TemporaryDirectory() as external, tempfile.TemporaryDirectory() as other:
+            outside = Path(other) / "wanted.safetensors"
+            outside.write_bytes(b"x" * 2048)
+            with patch("ComfyUI_FindModels.find_models.subprocess.Popen") as popen:
+                with self.assertRaises(Exception):
+                    _reveal_external_model(str(outside), Path(external).resolve())
+            popen.assert_not_called()
+
 class QuarkLibraryLinkTests(unittest.TestCase):
     """模型库链接的解析、规范化、落盘与索引失效。"""
 
     def setUp(self):
-        self.config = Path(tempfile.mkdtemp(prefix="fm-libs-")) / "quark_libraries.json"
+        home = Path(tempfile.mkdtemp(prefix="fm-libs-"))
+        self.config = home / "quark_libraries.json"
+        self.check_config = home / "quark_library_check.json"
         self._original = fm_module.QUARK_LIBRARIES_CONFIG
+        self._original_check = fm_module.QUARK_LIBRARY_CHECK_CONFIG
         self._original_index = fm_module._QUARK_INDEX
         fm_module.QUARK_LIBRARIES_CONFIG = self.config
+        # 检测结论同样隔离：否则真实 quark_library_check.json 会给 payload 补上 reachable 字段
+        fm_module.QUARK_LIBRARY_CHECK_CONFIG = self.check_config
         fm_module._QUARK_LIB_CACHE = None
         fm_module._QUARK_INDEX = None
 
     def tearDown(self):
         fm_module.QUARK_LIBRARIES_CONFIG = self._original
+        fm_module.QUARK_LIBRARY_CHECK_CONFIG = self._original_check
         fm_module._QUARK_LIB_CACHE = None
         fm_module._QUARK_INDEX = self._original_index
         shutil.rmtree(self.config.parent, ignore_errors=True)
@@ -649,22 +810,16 @@ class QuarkLibraryLinkTests(unittest.TestCase):
         unnamed = fm_module._normalize_quark_library({"share_id": "abcd1234"}, 2)
         self.assertEqual(unnamed["name"], "夸克模型库 3")
 
-    def test_default_libraries_are_self_consistent(self):
-        ids = [item["share_id"] for item in QUARK_MODEL_LIBRARIES]
-        self.assertEqual(len(ids), len(set(ids)))
-        for item in QUARK_MODEL_LIBRARIES:
-            self.assertEqual(item["url"], f"https://pan.quark.cn/s/{item['share_id']}")
-            self.assertTrue(fm_module.QUARK_SHARE_ID_RE.match(item["share_id"]))
-
-    def test_missing_config_falls_back_to_defaults(self):
+    def test_missing_config_stays_empty(self):
+        # 没有配置文件 = 用户还没添加过库：保持空列表，不能凭空冒出分享链接
         self.assertFalse(self.config.exists())
-        self.assertEqual(fm_module._quark_libraries(), [dict(item) for item in QUARK_MODEL_LIBRARIES])
+        self.assertEqual(fm_module._quark_libraries(), [])
 
-    def test_broken_config_falls_back_to_defaults(self):
+    def test_broken_config_stays_empty(self):
         self.config.parent.mkdir(parents=True, exist_ok=True)
         self.config.write_text("{ not json", encoding="utf-8")
         fm_module._QUARK_LIB_CACHE = None
-        self.assertEqual(fm_module._quark_libraries(), [dict(item) for item in QUARK_MODEL_LIBRARIES])
+        self.assertEqual(fm_module._quark_libraries(), [])
 
     def test_explicit_empty_list_stays_empty(self):
         # 用户删光链接是明确意图：不能因为空列表就偷偷把默认库加回来
@@ -698,6 +853,105 @@ class QuarkLibraryLinkTests(unittest.TestCase):
             fm_module._quark_libraries(),
             [{"name": "A", "share_id": "aaa111", "url": "https://pan.quark.cn/s/aaa111"}],
         )
+
+    def test_payload_treats_every_library_identically(self):
+        # 用户后加的第 3、4…个库不得被标成“自定义”，结构必须与库 1、库 2 完全一致
+        libraries = [
+            {"name": "夸克模型库 1", "share_id": "fb913d649b18", "url": "https://pan.quark.cn/s/fb913d649b18"},
+            {"name": "夸克模型库 2", "share_id": "4680ac866516", "url": "https://pan.quark.cn/s/4680ac866516"},
+            {"name": "素材库", "share_id": "ccc333", "url": "https://pan.quark.cn/s/ccc333"},
+        ]
+        fm_module._save_quark_libraries(libraries)
+        payload = _quark_library_payload()
+
+        self.assertEqual(payload["count"], 3)
+        self.assertEqual([item["share_id"] for item in payload["libraries"]], [item["share_id"] for item in libraries])
+        self.assertEqual([item["index"] for item in payload["libraries"]], [0, 1, 2])
+        for item in payload["libraries"]:
+            self.assertEqual(set(item), {"name", "share_id", "url", "index"})
+
+    def test_payload_merges_last_link_check(self):
+        # 界面上的“连接正常 / 连接失败”来自上次检测结论，不必每次进面板都重新联网
+        fm_module._save_quark_libraries([
+            {"name": "A", "share_id": "aaa111", "url": "https://pan.quark.cn/s/aaa111"},
+            {"name": "B", "share_id": "bbb222", "url": "https://pan.quark.cn/s/bbb222"},
+        ])
+        fm_module._save_library_check({
+            "at": 1700000000.0,
+            "source": "startup",
+            "results": [
+                {"share_id": "aaa111", "reachable": True, "reason": "", "checked_at": 1700000000.0},
+                {"share_id": "bbb222", "reachable": False, "reason": "需要提取码，无法自动读取", "checked_at": 1700000000.0},
+            ],
+        })
+        payload = _quark_library_payload()
+
+        self.assertNotIn("defaults", payload)
+        self.assertEqual(payload["link_check"]["source"], "startup")
+        self.assertEqual(payload["link_check"]["at"], 1700000000.0)
+        first, second = payload["libraries"]
+        self.assertTrue(first["reachable"])
+        self.assertFalse(second["reachable"])
+        self.assertEqual(second["reason"], "需要提取码，无法自动读取")
+
+    def test_payload_without_check_has_no_reachable_field(self):
+        fm_module._save_quark_libraries([
+            {"name": "A", "share_id": "aaa111", "url": "https://pan.quark.cn/s/aaa111"},
+        ])
+        payload = _quark_library_payload()
+        self.assertEqual(set(payload["libraries"][0]), {"name", "share_id", "url", "index"})
+        self.assertEqual(payload["link_check"]["results"], [])
+
+    def test_link_probe_reason_explains_failure(self):
+        self.assertEqual(fm_module._library_probe_reason({"data": {"stoken": "x"}}), "")
+        self.assertIn("网络", fm_module._library_probe_reason(None))
+        self.assertIn("提取码", fm_module._library_probe_reason({"code": 41004, "message": "分享需要提取码"}))
+        self.assertEqual(fm_module._library_probe_reason({"code": 41000, "message": "分享已取消"}), "分享已取消")
+        self.assertIn("不可访问", fm_module._library_probe_reason({"code": 1}))
+
+    def test_run_library_check_persists_startup_result(self):
+        fm_module._save_quark_libraries([
+            {"name": "A", "share_id": "aaa111", "url": "https://pan.quark.cn/s/aaa111"},
+        ])
+
+        async def fake_probe(libraries):
+            return [
+                {"share_id": item["share_id"], "reachable": True, "reason": "", "checked_at": 42.0}
+                for item in libraries
+            ]
+
+        with patch.object(fm_module, "_probe_library_links", fake_probe):
+            state = asyncio.run(fm_module._run_library_check("startup"))
+
+        self.assertEqual(state["source"], "startup")
+        self.assertFalse(state["running"])
+        self.assertEqual([item["share_id"] for item in state["results"]], ["aaa111"])
+        self.assertEqual(fm_module._load_library_check()["results"][0]["share_id"], "aaa111")
+
+    def test_run_library_check_marks_empty_config(self):
+        fm_module._save_quark_libraries([])
+        state = asyncio.run(fm_module._run_library_check("startup"))
+        self.assertEqual(state["skipped"], "empty")
+        self.assertEqual(state["results"], [])
+
+    def test_quark_library_scope_text_follows_configuration(self):
+        fm_module._save_quark_libraries([
+            {"name": "A", "share_id": "aaa111", "url": "https://pan.quark.cn/s/aaa111"},
+            {"name": "B", "share_id": "bbb222", "url": "https://pan.quark.cn/s/bbb222"},
+            {"name": "C", "share_id": "ccc333", "url": "https://pan.quark.cn/s/ccc333"},
+        ])
+        self.assertEqual(fm_module._quark_library_scope_text(), "3 个夸克模型库")
+        fm_module._save_quark_libraries([])
+        self.assertEqual(fm_module._quark_library_scope_text(), "当前配置的夸克模型库")
+
+    def test_quark_rank_does_not_depend_on_library_name(self):
+        # 第 4 个库的名字不在任何硬编码表里，也必须按夸克来源优先
+        quark4 = {"provider": "夸克模型库 4", "quark": {"share_id": "ddd444"}, "confidence": 1.0}
+        huggingface = {"provider": "Hugging Face", "confidence": 1.0}
+        self.assertEqual(_provider_rank(quark4), 2)
+        self.assertEqual(_provider_rank(huggingface), 0)
+        ordered = sorted([huggingface, quark4], key=_exact_source_sort_key)
+        self.assertEqual(ordered[0]["provider"], "夸克模型库 4")
 
     def test_index_hits_ignore_removed_library(self):
         index = fm_module.QuarkLibraryIndex(
@@ -774,6 +1028,49 @@ class QuarkClientCookieSourceTests(unittest.TestCase):
 
     def test_returns_empty_when_nothing_stored(self):
         self.assertEqual(self.qcf.load_cookie(), "")
+
+
+class InstallResultTextTests(unittest.TestCase):
+    """M4：安装结束只输出一句话，成功说清耗时/依赖，失败说清阶段。"""
+
+    def test_success_text_lists_duration_and_dependencies(self):
+        text = _install_success_text(
+            {"title": "a/b"},
+            {"title": "a/b", "action": "installed", "duration": 12.4, "dependencies": 3},
+        )
+        self.assertEqual(text, "a/b 安装完成 · 耗时 12.4s · 依赖 3 个")
+
+    def test_update_with_install_py_and_renamed_dir_is_reported(self):
+        text = _install_success_text(
+            {},
+            {
+                "title": "ComfyUI-Foo",
+                "action": "updated",
+                "duration": 3.0,
+                "dependencies": 0,
+                "install_py": True,
+                "renamed_from": "ComfyUI-Foo.git",
+            },
+        )
+        self.assertIn("ComfyUI-Foo 更新完成", text)
+        self.assertIn("已执行 install.py", text)
+        self.assertIn("目录已从 ComfyUI-Foo.git 改名", text)
+
+    def test_rescue_text_does_not_claim_a_usable_install(self):
+        text = _install_success_text({}, {"title": "x", "rescue": True})
+        self.assertIn("救援模式", text)
+        self.assertIn(".disabled", text)
+
+    def test_failure_reason_uses_first_non_empty_line(self):
+        self.assertEqual(_first_line("fatal: not found\nsecond line"), "fatal: not found")
+        self.assertEqual(_first_line("\n   \n"), "未知错误")
+
+    def test_failure_reason_prefers_error_line_over_progress_noise(self):
+        # git 的第一行只是 “Cloning into …”，真正的原因在最后一行
+        self.assertEqual(
+            _first_line("Cloning into 'x'...\nfatal: could not read Username for 'https://github.com'"),
+            "fatal: could not read Username for 'https://github.com'",
+        )
 
 
 if __name__ == "__main__":
