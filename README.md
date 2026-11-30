@@ -10,7 +10,7 @@
 不用手改配置文件，也不用在多个标签页之间反复核对文件名。</p>
 
 <p>
-  <img alt="version" src="https://img.shields.io/badge/version-1.48.1-1f8fd6?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-1.48.2-1f8fd6?style=flat-square">
   <img alt="ComfyUI custom node" src="https://img.shields.io/badge/ComfyUI-custom--node-5ad2ff?style=flat-square">
   <img alt="Python" src="https://img.shields.io/badge/python-%E2%89%A53.10-3b82f6?style=flat-square">
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-16a34a?style=flat-square">

@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.48.1`
+> 当前项目版本：`1.48.2`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -194,6 +194,17 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **可更新行整行标红（1.48.2）**：
+  - 行 class：`updatable ? " is-update" : " is-locked"`，`updatable` = `puIsUpdatable()`（`has_update === true`）。
+    **只标真的落后于上游的行**；未检查 / 已最新 / 自身 / 非 Git 行不带该类，样式完全不变。
+  - CSS 两段拆开写：背景与左红条放在 `.is-selected` **之前**（选中态仍用自己的蓝底蓝条），
+    文字颜色放在 `.is-checked` **之后**并带 `!important`——`边界顺序反了就会出现「选中行变红底」
+    或「名称没变红」两种半成品。五列同色：`.fm-pu-name strong` / `.fm-pu-name em` / `.fm-pu-url` /
+    `.fm-pu-ver` / `.fm-pu-date` / `.fm-pu-state` 全部 `#ff6b81`。
+  - 单插件检查的汇总文案修掉了「屏幕 3 行红字 + 状态栏写全部已是最新」的矛盾：
+    `len(results) == 1` 时报「<插件名>：有更新 / <状态词>」，只有多插件批量检查才用「共 N 个可更新」。
+  - 回归：`check_plugin_update_panel.py` 断言「`is-update` 行与『有更新』状态行一一对应」+
+    「标红行五字段 `color` 只有一个取值」；状态词判断兼容 `有更新`，否则 1.48.1 之后批量用例永远 SKIP。
 - **状态列改为纯文字 + 完整网址（1.48.1）**：
   - `_check_one()` 的 `status_text` 只剩一个短词：`有更新` / `最新` / `本地领先` / `检查失败` / `无远端`。
     **落后数、领先数、本地改动数都不要拼回状态词**——它们分别走 `behind` / `ahead` / `dirty_files`，
