@@ -404,14 +404,14 @@ def _check_one(
     ahead, behind = _counts(directory, git, env, upstream)
     short, date = _commit_meta(directory, git, env)
     files = _dirty_files(directory, git, env)
+    # 状态列只放一个短词：落后多少个提交、有多少本地改动都属于细节，
+    # 一律由 ``behind`` / ``dirty_files`` 字段带走，交给行 tooltip 和详细模式展示。
     if behind > 0:
-        status, text = "update", f"可更新（落后 {behind}）"
+        status, text = "update", "有更新"
     elif ahead > 0:
-        status, text = "ahead", f"本地领先 {ahead}"
+        status, text = "ahead", "本地领先"
     else:
         status, text = "latest", "最新"
-    if files:
-        text = f"{text} · 本地改动 {len(files)} 个文件"
     return {
         "status": status,
         "status_text": text,

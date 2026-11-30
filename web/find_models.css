@@ -1243,7 +1243,7 @@
   border-bottom: 1px solid #2b333f;
   font-size: 10px;
 }
-.fm-pu-table-head .fm-pu-head-state { text-align: right; }
+.fm-pu-table-head .fm-pu-head-state { text-align: left; }
 .fm-pu-rows { max-height: 252px; overflow-x: hidden; overflow-y: auto; }
 .fm-pu-rows::-webkit-scrollbar { width: 6px; }
 .fm-pu-rows::-webkit-scrollbar-thumb { border-radius: 999px; background: #3c4656; }
@@ -1309,21 +1309,25 @@
 .fm-pu-url,
 .fm-pu-ver,
 .fm-pu-date { overflow: hidden; color: #8c96a5; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+/* 状态列：纯文字（对齐参照样式），不加背景/边框胶囊；「有更新」用红色强调 */
 .fm-pu-state {
-  justify-self: end;
-  padding: 2px 7px;
+  justify-self: start;
+  padding: 0;
+  overflow: hidden;
   color: #c3cbd8;
-  background: #1b212a;
-  border: 1px solid #3a4351;
-  border-radius: 999px;
-  font-size: 10px;
+  background: none;
+  border: 0;
+  font-size: 11px;
+  line-height: 1.6;
   white-space: nowrap;
+  text-overflow: ellipsis;
 }
-.fm-pu-state.is-ok { color: #86efac; background: #14271b; border-color: #2f7546; }
-.fm-pu-state.is-warn { color: #fcd34d; background: #2a2114; border-color: #7a5a20; }
-.fm-pu-state.is-err { color: #fca5a5; background: #26161a; border-color: #7f2f2f; }
+.fm-pu-state.is-ok { color: #86efac; }
+.fm-pu-state.is-warn { color: #fcd34d; }
+.fm-pu-state.is-update { color: #ff8fa3; }
+.fm-pu-state.is-err { color: #fca5a5; }
 .fm-pu-state.is-info,
-.fm-pu-state.is-busy { color: #bfdbfe; background: #16202e; border-color: #33507a; }
+.fm-pu-state.is-busy { color: #bfdbfe; }
 .fm-pu-state.is-muted { color: #7d8694; }
 
 .fm-pu-empty { margin: 0; padding: 18px 10px; color: #8c96a5; font-size: 11px; text-align: center; }

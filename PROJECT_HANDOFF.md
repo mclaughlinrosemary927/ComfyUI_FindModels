@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.48.0`
+> 当前项目版本：`1.48.1`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -194,6 +194,19 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **状态列改为纯文字 + 完整网址（1.48.1）**：
+  - `_check_one()` 的 `status_text` 只剩一个短词：`有更新` / `最新` / `本地领先` / `检查失败` / `无远端`。
+    **落后数、领先数、本地改动数都不要拼回状态词**——它们分别走 `behind` / `ahead` / `dirty_files`，
+    由前端 tooltip 与「数据模式」呈现。拼回去会让固定宽度的状态列长短参差，也让筛选文案没法统一。
+  - 前端状态格按参照截图：纯文字、无背景/边框/圆角；`is-update` 用 `#ff8fa3` 标「有更新」，
+    其余沿用 `is-ok` / `is-warn` / `is-err` / `is-info` / `is-muted` 的纯文字配色。
+  - 网址列不再剥 `https://` 前缀，完整地址显示、超宽用 CSS 省略号，完整值放 `title`。表头「状态」左对齐。
+  - 空态有两种合法文案：还有插件没检查过 → 「还没有检查过更新：先点…（N 个插件待检查）」；
+    全查完且都最新 → 「所有插件都是最新的」。`scratch/check_plugin_update_panel.py` 两者都认。
+  - 全量基线（2026-11-30，138 个 Git 插件，8899）：5 分 18 秒，**47 可更新 / 88 最新 / 3 检查失败**。
+    失败项 `ComfyUI-ReActor`、`ComfyUI-YCNodes-MiniMax-H3`（schannel TLS 握手）、
+    `SelfLiftH3Sampler`（origin 要交互式用户名，`terminal prompts disabled`）。
+    失败一律按行隔离成「检查失败」、`has_update` 保持 `None`，**不会被算进可更新、也不可勾选**。
 - **「无法更新」修复与批量更新（1.48.0）**：
   - 根因：`_update_one()` 用 `_is_dirty()` 做**一刀切预跳过**。插件运行时改写自己仓库里的 `config.json`
     （LG_HotReload / Apt_Preset / mixlab …）会让目录长期为脏，这些插件因此永远更新不了，
