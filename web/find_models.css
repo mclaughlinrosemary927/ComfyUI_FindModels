@@ -1225,6 +1225,7 @@
 .fm-pu-tools button:hover:not(:disabled) { background: #223049 !important; border-color: #4d6a99 !important; }
 
 .fm-pu-table {
+  /* 勾选列默认宽度 0：不打开批量选择时这一列连格子都不存在（单元格 display:none） */
   --fm-pu-cols: minmax(0, 1.5fr) minmax(0, 1.25fr) 74px 92px 96px;
   border: 1px solid #2b333f;
   border-radius: 6px;
@@ -1242,7 +1243,7 @@
   border-bottom: 1px solid #2b333f;
   font-size: 10px;
 }
-.fm-pu-table-head span:last-child { text-align: right; }
+.fm-pu-table-head .fm-pu-head-state { text-align: right; }
 .fm-pu-rows { max-height: 252px; overflow-x: hidden; overflow-y: auto; }
 .fm-pu-rows::-webkit-scrollbar { width: 6px; }
 .fm-pu-rows::-webkit-scrollbar-thumb { border-radius: 999px; background: #3c4656; }
@@ -1274,7 +1275,26 @@
 }
 .fm-pu-row.is-planned { background: #1c2129 !important; }
 .fm-pu-row.is-planned .fm-pu-name strong { color: #fbbf24; }
-.fm-pu-row:disabled { opacity: 0.45; }
+/* 行是 div[role=button]：不可操作的行用 .is-locked 表达，不再依赖 :disabled */
+.fm-pu-row.is-locked { opacity: 0.55; cursor: default; }
+.fm-pu-row:focus-visible { outline: 2px solid #5b8def; outline-offset: -2px; }
+.fm-pu-row.is-busy { background: #1a2436 !important; }
+.fm-pu-row.is-checked { background: #1b2434 !important; }
+.fm-pu-row.is-checked .fm-pu-name strong { color: #cbd9ff; }
+
+/* 勾选列：只有勾选态才占位，不在勾选态时单元格直接不参与栅格 */
+.fm-pu-cell-check { display: none; }
+.fm-pu-table.is-select { --fm-pu-cols: 26px minmax(0, 1.4fr) minmax(0, 1.2fr) 74px 92px 96px; }
+.fm-pu-table.is-select .fm-pu-cell-check { display: flex; align-items: center; justify-content: center; }
+.fm-pu-cell-check input {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: #6b63ff;
+  cursor: pointer;
+}
+.fm-pu-cell-check input:disabled { cursor: default; opacity: 0.4; }
+.fm-pu-table.is-select .fm-pu-row { cursor: pointer; }
 
 .fm-pu-name { display: grid; min-width: 0; gap: 1px; }
 .fm-pu-name strong {
@@ -1414,14 +1434,17 @@
 /* 窄栏：先收「网址」，再收「更新日期」；工具条与操作按钮整行折下去 */
 @container (max-width: 560px) {
   .fm-pu-table { --fm-pu-cols: minmax(0, 1.5fr) 74px 92px 92px; }
+  .fm-pu-table.is-select { --fm-pu-cols: 26px minmax(0, 1.4fr) 74px 92px 92px; }
   .fm-pu-url,
-  .fm-pu-table-head span:nth-child(2) { display: none; }
+  /* 用类名而不是 nth-child：勾选态下表头多一列，序号会整体后移一位 */
+  .fm-pu-table-head .fm-pu-head-url { display: none; }
   .fm-pu-tools { width: 100%; margin-left: 0; }
   .fm-pu-buttons { margin-left: 0; }
 }
 @container (max-width: 420px) {
   .fm-pu-table { --fm-pu-cols: minmax(0, 1.4fr) 74px 84px; }
+  .fm-pu-table.is-select { --fm-pu-cols: 26px minmax(0, 1.2fr) 74px 84px; }
   .fm-pu-date,
-  .fm-pu-table-head span:nth-child(4) { display: none; }
+  .fm-pu-table-head .fm-pu-head-date { display: none; }
   .fm-pu-search { flex: 1 1 100%; }
 }

@@ -2663,8 +2663,15 @@ function ensurePanel() {
             <button type="button" data-pu-refresh>刷新插件列表</button>
           </div>
         </div>
-        <div class="fm-pu-table">
-          <div class="fm-pu-table-head"><span>插件名</span><span>网址</span><span>版本ID</span><span>更新日期</span><span>状态</span></div>
+        <div class="fm-pu-table" data-pu-table>
+          <div class="fm-pu-table-head" data-pu-head>
+            <span class="fm-pu-cell-check" data-pu-check-head><input type="checkbox" data-pu-check-all-rows title="全选可更新的插件" aria-label="全选可更新的插件"></span>
+            <span class="fm-pu-head-name">插件名</span>
+            <span class="fm-pu-head-url">网址</span>
+            <span class="fm-pu-head-ver">版本ID</span>
+            <span class="fm-pu-head-date">更新日期</span>
+            <span class="fm-pu-head-state">状态</span>
+          </div>
           <div class="fm-pu-rows" data-pu-rows></div>
         </div>
         <div class="fm-pu-ops">
@@ -5236,6 +5243,7 @@ const PU_STATUS_TONE = {
   update: "warn",
   ahead: "info",
   dirty: "warn",
+  blocked: "warn",
   error: "err",
   disabled: "muted",
   self: "muted",
@@ -5253,8 +5261,13 @@ const puState = {
   dataMode: false,
   selected: "",
   plan: [],
+  // 批量选择：selectMode 打开勾选列，checked 存被勾中的目录名
+  selectMode: false,
+  checked: [],
   running: false,
   jobId: "",
+  jobKind: "",
+  jobTargets: [],
   progress: 0,
   status: "插件扫描完成",
   gitNote: "",
@@ -5291,12 +5304,43 @@ async function puLoad(panel, { force = false } = {}) {
 function puVisiblePlugins() {
   const keyword = puState.keyword.trim().toLowerCase();
   return puState.plugins.filter((plugin) => {
-    if (puState.onlyUpdates && !["update", "ahead"].includes(plugin.status)) return false;
+    // 「仅显示有更新」只认 has_update / status==="update" 这一个判据：
+    // 带上 ahead（本地领先）会把「远端没有新提交」的插件也塞进来，与状态胶囊自相矛盾
+    if (puState.onlyUpdates && !puIsUpdatable(plugin)) return false;
     if (!keyword) return true;
     return String(plugin.name || "").toLowerCase().includes(keyword)
       || String(plugin.repo || "").toLowerCase().includes(keyword)
       || String(plugin.directory || "").toLowerCase().includes(keyword);
   });
+}
+
+// 「可更新」的唯一判据：检查过远端、且落后于上游。行状态、筛选、批量选择、批量更新全用它
+function puIsUpdatable(plugin) {
+  if (!plugin || plugin.self || plugin.disabled) return false;
+  if (plugin.has_update === true) return true;
+  if (plugin.has_update === false) return false;
+  return plugin.status === "update";
+}
+
+function puUpdatablePlugins() {
+  return puState.plugins.filter((plugin) => puIsUpdatable(plugin));
+}
+
+function puCheckedPlugins() {
+  const set = new Set(puState.checked);
+  return puState.plugins.filter((plugin) => set.has(plugin.directory) && puIsUpdatable(plugin));
+}
+
+function puSetChecked(directory, checked) {
+  const next = new Set(puState.checked);
+  if (checked) next.add(directory);
+  else next.delete(directory);
+  puState.checked = [...next];
+}
+
+function puPruneChecked() {
+  const allowed = new Set(puUpdatablePlugins().map((plugin) => plugin.directory));
+  puState.checked = puState.checked.filter((directory) => allowed.has(directory));
 }
 
 function puSetStatus(panel, text) {
@@ -5325,47 +5369,97 @@ function puRender(panel) {
   if (!panel) return;
   const box = panel.querySelector("[data-pu-rows]");
   if (!box) return;
+  puPruneChecked();
+  const table = panel.querySelector("[data-pu-table]");
+  if (table) table.classList.toggle("is-select", puState.selectMode);
   const rows = puVisiblePlugins();
-  const updates = puState.plugins.filter((plugin) => plugin.status === "update").length;
+  // 计数与筛选、批量选择共用 puIsUpdatable，避免「表头说 3 个可更新、筛出来 5 行」
+  const updates = puUpdatablePlugins().length;
+  const unchecked = puState.plugins.filter(
+    (plugin) => !plugin.checked && plugin.git && !plugin.self && !plugin.disabled,
+  ).length;
   puChip(
     panel,
     puState.running
       ? "任务进行中"
       : puState.error
         ? "读取失败"
-        : `${puState.plugins.length} 个插件${updates ? ` · ${updates} 个可更新` : ""}`,
+        : `${puState.plugins.length} 个插件${updates ? ` · ${updates} 个可更新` : unchecked ? ` · ${unchecked} 个待检查` : ""}`,
     puState.running ? "busy" : puState.error ? "warn" : "",
   );
+  puRenderCheckHead(panel);
 
   if (!puState.plugins.length) {
     // 首次打开页签时清单还没回来，不能直接说「没有插件」——那会让用户以为扫到了空目录
     const waiting = puState.loading || (!puState.loaded && !puState.error);
     box.innerHTML = `<p class="fm-pu-empty">${waiting ? "正在读取…" : (puState.error || "custom_nodes 里没有可列出的插件目录")}</p>`;
   } else if (!rows.length) {
-    box.innerHTML = '<p class="fm-pu-empty">没有匹配的插件</p>';
+    // 「仅显示有更新」刚勾上时表必然是空的：要说清是「还没检查」还是「确实没有」
+    const hint = puState.onlyUpdates
+      ? (unchecked
+        ? `还没有检查过更新：先点「检查全部更新」（${unchecked} 个插件待检查）`
+        : "所有插件都是最新的，没有可更新项")
+      : "没有匹配的插件";
+    box.innerHTML = `<p class="fm-pu-empty">${hint}</p>`;
   } else {
     box.innerHTML = rows.map((plugin) => {
       const tone = PU_STATUS_TONE[plugin.status] || "todo";
       const selected = plugin.directory === puState.selected ? " is-selected" : "";
       const planned = puState.plan.includes(plugin.directory) ? " is-planned" : "";
+      const checked = puState.checked.includes(plugin.directory);
+      // 正在更新的这一行还没拿到结果：状态先显示「更新中…」，不要停在旧文案上
+      const busy = puState.running
+        && puState.jobTargets.includes(plugin.directory)
+        && !plugin.checked
+        ? " is-busy"
+        : "";
+      const updatable = puIsUpdatable(plugin);
       const url = String(plugin.url || "");
       const detail = puState.dataMode
         ? `<em>${escapeHtml(plugin.directory || "")}${plugin.branch ? ` · ${escapeHtml(plugin.branch)}` : ""}${plugin.requirements ? " · requirements" : ""}${plugin.self ? " · 自身" : ""}</em>`
         : "";
+      const dirtyNote = (plugin.dirty_files || []).length
+        ? `本地改动：${plugin.dirty_files.slice(0, 4).join("、")}`
+        : "";
+      const statusText = busy ? "更新中…" : (plugin.status_text || "未知");
+      const mark = puState.selectMode
+        ? `<span class="fm-pu-cell-check">
+             <input type="checkbox" data-pu-check="${escapeHtml(plugin.directory || "")}"
+                    ${checked ? "checked" : ""} ${updatable ? "" : "disabled"}
+                    aria-label="选择 ${escapeHtml(plugin.name || plugin.directory || "")}">
+           </span>`
+        : "";
       return `
-      <button type="button" class="fm-pu-row${selected}${planned}" data-pu-row="${escapeHtml(plugin.directory || "")}"
-              title="${escapeHtml([plugin.name, url, plugin.message].filter(Boolean).join(" · "))}">
+      <div class="fm-pu-row${selected}${planned}${busy}${checked ? " is-checked" : ""}${updatable ? "" : " is-locked"}"
+           role="button" tabindex="0" data-pu-row="${escapeHtml(plugin.directory || "")}"
+           aria-disabled="${updatable ? "false" : "true"}"
+           title="${escapeHtml([plugin.name, url, plugin.message, dirtyNote].filter(Boolean).join(" · "))}">
+        ${mark}
         <span class="fm-pu-name"><strong>${escapeHtml(plugin.name || plugin.directory || "")}</strong>${detail}</span>
         <span class="fm-pu-url" title="${escapeHtml(url)}">${url ? escapeHtml(url.replace(/^https?:\/\/(www\.)?/, "")) : "—"}</span>
         <span class="fm-pu-ver">${escapeHtml(plugin.version || "未知")}</span>
         <span class="fm-pu-date">${escapeHtml(plugin.date || "未知")}</span>
-        <span class="fm-pu-state is-${tone}">${escapeHtml(plugin.status_text || "未知")}</span>
-      </button>`;
+        <span class="fm-pu-state is-${busy ? "busy" : tone}">${escapeHtml(statusText)}</span>
+      </div>`;
     }).join("");
   }
   puRenderSelect(panel);
   puRenderProgress(panel);
   puSyncButtons(panel);
+}
+
+// 表头勾选框只统计「当前可见且可更新」的行：被关键词筛掉的行不该被全选带走
+function puRenderCheckHead(panel) {
+  const input = panel.querySelector("[data-pu-check-all-rows]");
+  if (!input) return;
+  const visible = puVisiblePlugins().filter((plugin) => puIsUpdatable(plugin));
+  const checkedVisible = visible.filter((plugin) => puState.checked.includes(plugin.directory)).length;
+  input.checked = visible.length > 0 && checkedVisible === visible.length;
+  input.indeterminate = checkedVisible > 0 && checkedVisible < visible.length;
+  input.disabled = !visible.length || puState.running;
+  input.title = visible.length
+    ? `全选可更新的插件（${checkedVisible}/${visible.length}）`
+    : "当前列表没有可更新的插件";
 }
 
 function puRenderSelect(panel) {
@@ -5402,6 +5496,10 @@ function puSyncButtons(panel) {
     const button = panel.querySelector(selector);
     if (button) button.disabled = disabled;
   };
+  const label = (selector, text) => {
+    const button = panel.querySelector(selector);
+    if (button && button.textContent !== text) button.textContent = text;
+  };
   set("[data-pu-update]", selfBlocked);
   set("[data-pu-switch]", selfBlocked);
   set("[data-pu-uninstall]", selfBlocked);
@@ -5409,7 +5507,14 @@ function puSyncButtons(panel) {
   set("[data-pu-check-all]", puState.running);
   set("[data-pu-refresh]", puState.running);
   set("[data-pu-plan]", puState.running);
-  set("[data-pu-batch]", puState.running);
+  // 「批量选择更新」：有可更新项才可点；勾选态下改名为「更新已选（N）」，再点即执行
+  const updatable = puUpdatablePlugins().length;
+  const checkedCount = puCheckedPlugins().length;
+  set("[data-pu-batch]", puState.running || (!updatable && !checkedCount));
+  label("[data-pu-batch]", checkedCount ? `更新已选（${checkedCount}）` : "批量选择更新");
+  // 运行中把按钮文字切成进行时，与参考页「检查中…」一致
+  label("[data-pu-check-all]", puState.running && puState.jobKind === "check" ? "检查中…" : "检查全部更新");
+  label("[data-pu-update]", puState.running && puState.jobKind === "update" ? "更新中…" : "更新");
   const deps = panel.querySelector("[data-pu-deps]");
   if (deps) deps.checked = installDependenciesEnabled(panel);
   const mirror = panel.querySelector("[data-pu-mirror]");
@@ -5433,6 +5538,17 @@ function puApplyJob(panel, job) {
     if (result.date) plugin.date = result.date;
     if (result.status) plugin.status = result.status;
     if (result.status_text) plugin.status_text = result.status_text;
+    // 结果回来即视为「检查过」：筛选与「可更新」计数必须立刻跟着变
+    plugin.checked = true;
+    if (typeof result.behind === "number") {
+      plugin.behind = result.behind;
+      plugin.has_update = result.behind > 0 && result.status === "update";
+    } else if (result.status === "update") {
+      plugin.has_update = true;
+    } else if (["latest", "ahead", "blocked", "error", "disabled", "self"].includes(result.status)) {
+      plugin.has_update = false;
+    }
+    if (Array.isArray(result.dirty_files)) plugin.dirty_files = result.dirty_files;
     plugin.message = result.message || plugin.message || "";
   }
   puRender(panel);
@@ -5455,9 +5571,17 @@ async function puPoll(panel, jobId) {
     }
     puState.running = false;
     puState.jobId = "";
+    puState.jobKind = "";
+    puState.jobTargets = [];
+    if (data.job?.kind === "update") {
+      // 更新完这些行已不再「可更新」：清掉计划与勾选，避免按钮还算着旧数字
+      puState.plan = [];
+      puState.checked = [];
+      puState.selectMode = false;
+    }
     const note = String(data.job?.note || "");
     const failed = data.status === "failed"
-      || Object.values(data.job?.results || {}).some((item) => ["error", "dirty"].includes(item.status));
+      || Object.values(data.job?.results || {}).some((item) => ["error", "blocked"].includes(item.status));
     puSetGitNote(panel, note || (data.status === "failed" ? "任务失败" : ""), failed ? "warn" : "ok");
     puRender(panel);
     // 卸载会改名，目录清单必须重新读一遍；其余任务把结果留在行里即可
@@ -5482,6 +5606,9 @@ async function puStart(panel, kind, names, extra = {}) {
   const deps = panel.querySelector("[data-pu-deps]");
   puState.running = true;
   puState.progress = 0;
+  puState.jobKind = kind;
+  // 目标列表用于「更新中…」标记：结果没回来之前，这一行不能停在旧状态上
+  puState.jobTargets = [...list];
   puSetGitNote(panel, "");
   puSetStatus(panel, kind === "check" ? "正在检查远端…" : kind === "update" ? "正在拉取更新…" : kind === "switch" ? "正在切换版本…" : "正在停用…");
   puRender(panel);
@@ -5504,30 +5631,46 @@ async function puStart(panel, kind, names, extra = {}) {
 }
 
 function puPlanUpdate(panel) {
-  const ready = puState.plugins.filter((plugin) => plugin.status === "update" && !plugin.self && !plugin.disabled);
-  const unknown = puState.plugins.filter((plugin) => ["unknown"].includes(plugin.status) && plugin.git && !plugin.self && !plugin.disabled);
+  const ready = puUpdatablePlugins();
+  const unknown = puState.plugins.filter((plugin) => !plugin.checked && plugin.git && !plugin.self && !plugin.disabled);
   puState.plan = ready.map((plugin) => plugin.directory);
+  // 计划更新 = 把「可更新」全部标成一批；同时打开勾选列，让用户能再剔除个别项
   if (ready.length) {
-    puSetStatus(panel, `计划更新：${ready.length} 个可更新${unknown.length ? `，另有 ${unknown.length} 个状态未知（先点「检查全部更新」）` : ""}`);
+    puState.selectMode = true;
+    puState.checked = ready.map((plugin) => plugin.directory);
+    puSetStatus(panel, `计划更新：已挑出 ${ready.length} 个可更新插件${unknown.length ? `，另有 ${unknown.length} 个还没检查（点「检查全部更新」补）` : ""}`);
   } else if (unknown.length) {
-    puSetStatus(panel, `计划更新：暂无已知可更新项，${unknown.length} 个插件状态未知，先点「检查全部更新」`);
+    puSetStatus(panel, `计划更新：暂无已知可更新项，${unknown.length} 个插件还没检查，先点「检查全部更新」`);
   } else {
     puSetStatus(panel, "计划更新：没有需要更新的插件");
   }
   puRender(panel);
 }
 
+// 「批量选择更新」：第一次点是「摆出勾选列并预选全部可更新项」，再点才是「更新已选」
 function puBatchUpdate(panel) {
-  const planned = puState.plan.filter((directory) => puState.plugins.some((plugin) => plugin.directory === directory));
-  const targets = planned.length
-    ? planned
-    : puState.plugins.filter((plugin) => plugin.status === "update" && !plugin.self && !plugin.disabled).map((plugin) => plugin.directory);
-  if (!targets.length) {
-    puSetStatus(panel, "没有可批量更新的插件：先点「检查全部更新」，或先用「计划更新」挑一批");
+  if (puState.running) return;
+  const checked = puCheckedPlugins();
+  if (checked.length) {
+    puSetStatus(panel, `批量更新 ${checked.length} 个插件…`);
+    void puStart(panel, "update", checked.map((plugin) => plugin.directory));
     return;
   }
-  puSetStatus(panel, `批量更新 ${targets.length} 个插件…`);
-  void puStart(panel, "update", targets);
+  const updatable = puUpdatablePlugins();
+  if (!updatable.length) {
+    const unknown = puState.plugins.filter((plugin) => !plugin.checked && plugin.git && !plugin.self && !plugin.disabled).length;
+    puSetStatus(
+      panel,
+      unknown
+        ? `还没有检查出可更新项：先点「检查全部更新」（${unknown} 个插件待检查）`
+        : "当前没有可更新的插件",
+    );
+    return;
+  }
+  puState.selectMode = true;
+  puState.checked = updatable.map((plugin) => plugin.directory);
+  puSetStatus(panel, `已勾选 ${puState.checked.length} 个可更新插件：再点一次「更新已选（${puState.checked.length}）」开始，或先取消不要的项`);
+  puRender(panel);
 }
 
 function puEnsureVersionModal(panel) {
@@ -5599,11 +5742,62 @@ function wirePluginUpdates(panel) {
   const section = panel.querySelector("[data-pu]");
   if (!section) return;
 
-  section.querySelector("[data-pu-rows]").onclick = (event) => {
+  const rowsBox = section.querySelector("[data-pu-rows]");
+  rowsBox.onclick = (event) => {
+    // 勾选框自己处理：input 的 click 会冒泡到行上，不拦就会同时触发「选中行」
+    const box = event.target.closest("[data-pu-check]");
+    if (box) {
+      event.stopPropagation();
+      puSetChecked(box.dataset.puCheck || "", box.checked);
+      puRender(panel);
+      return;
+    }
     const row = event.target.closest("[data-pu-row]");
     if (!row) return;
-    puSelectPlugin(panel, row.dataset.puRow || "");
+    const directory = row.dataset.puRow || "";
+    // 勾选态下点行 = 切换这一行的勾选，不再同时改变「选择插件」
+    if (puState.selectMode) {
+      const plugin = puState.plugins.find((item) => item.directory === directory);
+      if (puIsUpdatable(plugin)) {
+        puSetChecked(directory, !puState.checked.includes(directory));
+        puRender(panel);
+        return;
+      }
+    }
+    puSelectPlugin(panel, directory);
   };
+  // 行是 div[role=button]，键盘也要能选（Enter / 空格）
+  rowsBox.onkeydown = (event) => {
+    if (!["Enter", " "].includes(event.key)) return;
+    const row = event.target.closest("[data-pu-row]");
+    if (!row) return;
+    event.preventDefault();
+    const directory = row.dataset.puRow || "";
+    if (puState.selectMode) {
+      const plugin = puState.plugins.find((item) => item.directory === directory);
+      if (puIsUpdatable(plugin)) {
+        puSetChecked(directory, !puState.checked.includes(directory));
+        puRender(panel);
+        return;
+      }
+    }
+    puSelectPlugin(panel, directory);
+  };
+  // 名字别叫 checkAll：同一函数后面还有「检查全部更新」按钮的 checkAll，const 重名会让整个模块语法错
+  const checkAllRows = section.querySelector("[data-pu-check-all-rows]");
+  if (checkAllRows) {
+    checkAllRows.onchange = () => {
+      const visible = puVisiblePlugins().filter((plugin) => puIsUpdatable(plugin));
+      puState.checked = checkAllRows.checked ? visible.map((plugin) => plugin.directory) : [];
+      puSetStatus(
+        panel,
+        puState.checked.length
+          ? `已勾选 ${puState.checked.length} 个插件：点「更新已选（${puState.checked.length}）」开始更新`
+          : "已取消全部勾选",
+      );
+      puRender(panel);
+    };
+  }
   const search = section.querySelector("[data-pu-search]");
   if (search) {
     // 输入即过滤：搜到的行不用再点一次按钮，按钮只做「立即应用并回报数量」

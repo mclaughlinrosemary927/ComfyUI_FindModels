@@ -47,6 +47,7 @@ STATUS_LABELS = {
     "update": "可更新",
     "ahead": "本地领先",
     "dirty": "有改动",
+    "blocked": "被本地改动挡住",
     "error": "失败",
     "disabled": "已停用",
     "self": "自身",
@@ -167,7 +168,12 @@ def _local_entry(directory: Path) -> dict[str, Any] | None:
         # 本地领先 / 落后 / 脏标记都只有问过 git 才知道，先留空
         "behind": 0,
         "ahead": 0,
+        # 还没检查过远端：has_update 必须为 None，不能默认 False
+        # （默认 False 会让「仅显示有更新」在未检查时把整张表清空，看起来像筛选坏了）
+        "has_update": None,
+        "checked": False,
         "message": "",
+        "dirty_files": [],
     }
 
 
@@ -269,7 +275,12 @@ def _commit_meta(directory: Path, git: str, env: dict[str, str]) -> tuple[str, s
     return "", ""
 
 
-def _is_dirty(directory: Path, git: str, env: dict[str, str]) -> bool:
+def _dirty_files(directory: Path, git: str, env: dict[str, str]) -> list[str]:
+    """列出「被本地改动过的跟踪文件」；未跟踪文件不算（插件运行时产物常落在那里）。
+
+    只取路径，用来两件事：① 更新后告诉用户保留了多少本地改动；
+    ② 合并被拒时把具体文件摆出来，而不是一句「有改动，已跳过」。
+    """
     output = _run(
         [git, *GIT_SAFE_OPTIONS, "status", "--porcelain", "--untracked-files=no"],
         directory,
@@ -277,7 +288,59 @@ def _is_dirty(directory: Path, git: str, env: dict[str, str]) -> bool:
         timeout=60,
         allow_failure=True,
     )
-    return bool(output.strip())
+    files: list[str] = []
+    for raw in output.splitlines():
+        line = raw.rstrip()
+        if len(line) < 4:
+            continue
+        path = line[3:].strip()
+        if " -> " in path:  # 重命名条目形如 "R  old -> new"
+            path = path.split(" -> ", 1)[1].strip()
+        path = path.strip('"')
+        if path:
+            files.append(path)
+    return files
+
+
+def _is_dirty(directory: Path, git: str, env: dict[str, str]) -> bool:
+    return bool(_dirty_files(directory, git, env))
+
+
+_CONFLICT_HEADER_RE = re.compile(
+    r"(would be overwritten by merge|following untracked working tree files would be|"
+    r"local changes to the following files would be overwritten)",
+    re.IGNORECASE,
+)
+
+
+def _conflict_files(output: str) -> list[str]:
+    """从 git 的拒绝输出里抠出被挡住的文件名。
+
+    git 的格式是「一行 error: … would be overwritten by merge:」后面跟若干缩进的路径，
+    直到空行或「Please …」为止。这里不做整体依赖，只按缩进收，收不到就返回空。
+    """
+    files: list[str] = []
+    collecting = False
+    for raw in output.splitlines():
+        line = raw.rstrip()
+        if _CONFLICT_HEADER_RE.search(line):
+            collecting = True
+            continue
+        if not collecting:
+            continue
+        if not line.strip():
+            collecting = False
+            continue
+        if line.startswith(("\t", " ")):
+            files.append(line.strip().strip('"'))
+            continue
+        collecting = False
+    return files
+
+
+def _last_line(text: str) -> str:
+    lines = [line.strip() for line in str(text).splitlines() if line.strip()]
+    return lines[-1][:220] if lines else ""
 
 
 def _fetch(
@@ -327,24 +390,28 @@ def _check_one(
     env: dict[str, str],
     mirror: str,
 ) -> dict[str, Any]:
-    """查这一个插件的远端状态。返回可直接合并进列表的字段。"""
+    """查这一个插件的远端状态。返回可直接合并进列表的字段。
+
+    ``has_update`` 是「仅显示有更新」唯一该信的字段：它只由 ``behind`` 决定，
+    和行里的状态胶囊、批量选择、批量更新共用同一个判据，避免三处各判一套。
+    """
     remote = str(entry.get("remote") or "")
     if not remote:
-        return {"status": "error", "status_text": "无远端", "message": "该目录没有 origin 远端地址"}
+        return {"status": "error", "status_text": "无远端", "message": "该目录没有 origin 远端地址", "checked": True}
     explicit = _fetch(directory, git, env, mirror, remote, str(entry.get("branch") or ""))
     branch = str(entry.get("branch") or "")
     upstream = explicit or _upstream_ref(directory, git, env, branch)
     ahead, behind = _counts(directory, git, env, upstream)
     short, date = _commit_meta(directory, git, env)
-    dirty = _is_dirty(directory, git, env)
+    files = _dirty_files(directory, git, env)
     if behind > 0:
         status, text = "update", f"可更新（落后 {behind}）"
     elif ahead > 0:
         status, text = "ahead", f"本地领先 {ahead}"
     else:
         status, text = "latest", "最新"
-    if dirty:
-        text = f"{text} · 本地有改动"
+    if files:
+        text = f"{text} · 本地改动 {len(files)} 个文件"
     return {
         "status": status,
         "status_text": text,
@@ -352,8 +419,11 @@ def _check_one(
         "date": date,
         "behind": behind,
         "ahead": ahead,
+        "has_update": behind > 0,
+        "checked": True,
         "message": "",
         "upstream": upstream,
+        "dirty_files": files[:12],
     }
 
 
@@ -378,16 +448,26 @@ def _update_one(
     install_dependencies: bool,
     python: str,
 ) -> dict[str, Any]:
-    if _is_dirty(directory, git, env):
-        return {
-            "status": "dirty",
-            "status_text": "已跳过（本地有改动）",
-            "message": "插件目录里有未提交的修改，快进更新会覆盖它们，已跳过",
-        }
+    """快进一个插件。
+
+    **不再「有本地改动就跳过」**——原来的写法让 16 个插件永远无法更新：
+    它们在运行时改写自己仓库里的 `config.json`（LG_HotReload、Apt_Preset、mixlab 等都这样），
+    `git status` 一脏就直接 return dirty，用户看到的就是「点了更新什么都没发生」。
+    正确做法是把判断交给 git：`merge --ff-only` 只在「本地改动的文件正好也被上游改动」时拒绝，
+    其余情况快进成功且本地改动原样保留。
+    """
     remote = str(entry.get("remote") or "")
     if not remote:
         return {"status": "error", "status_text": "无远端", "message": "该目录没有 origin 远端地址"}
-    explicit = _fetch(directory, git, env, mirror, remote, str(entry.get("branch") or ""))
+    dirty_before = _dirty_files(directory, git, env)
+    try:
+        explicit = _fetch(directory, git, env, mirror, remote, str(entry.get("branch") or ""))
+    except (RuntimeError, OSError) as error:
+        return {
+            "status": "error",
+            "status_text": "拉取失败",
+            "message": _last_line(str(error)) or "git fetch 失败，检查网络 / 代理 / 远端地址",
+        }
     branch = str(entry.get("branch") or "")
     upstream = explicit or _upstream_ref(directory, git, env, branch)
     ahead, behind = _counts(directory, git, env, upstream)
@@ -401,12 +481,13 @@ def _update_one(
             "behind": 0,
             "ahead": ahead,
             "message": "远端没有新提交",
+            "dirty_files": dirty_before[:12],
         }
     if not branch:
         return {
             "status": "error",
             "status_text": "分离 HEAD",
-            "message": f"当前处于分离 HEAD（{upstream}），请先切回分支再更新",
+            "message": f"当前处于分离 HEAD（{upstream}），请先用「切换版本」切回分支再更新",
         }
     try:
         _run(
@@ -416,14 +497,26 @@ def _update_one(
             timeout=GIT_TIMEOUT,
             allow_failure=False,
         )
-    except RuntimeError as error:
+    except (RuntimeError, OSError) as error:
+        text = str(error)
+        conflicts = _conflict_files(text) or dirty_before
+        detail = "、".join(conflicts[:6]) or "未能定位具体文件"
         return {
-            "status": "error",
-            "status_text": "快进失败",
-            "message": str(error).strip().splitlines()[-1][:200] if str(error).strip() else "git merge 失败",
+            "status": "blocked",
+            "status_text": "本地改动挡住更新",
+            "message": (
+                f"这些文件你有未提交的改动，上游也改了它们：{detail}。"
+                "先把它们提交 / 备份，或用「切换版本」跳到目标版本后再更新"
+            ),
+            "behind": behind,
+            "ahead": ahead,
+            "conflict_files": conflicts[:12],
+            "dirty_files": dirty_before[:12],
         }
     short, date = _commit_meta(directory, git, env)
     message = f"已从 {_short(str(entry.get('version') or '')) or '旧版本'} 快进到 {short}"
+    if dirty_before:
+        message += f" · 本地改动 {len(dirty_before)} 个文件已保留"
     requirement = _requirements_path(directory)
     if install_dependencies and requirement is not None:
         note = _pip_install(directory, python, env, requirement)
@@ -436,6 +529,7 @@ def _update_one(
         "behind": 0,
         "ahead": 0,
         "message": message,
+        "dirty_files": dirty_before[:12],
     }
 
 
@@ -451,9 +545,10 @@ def _switch_one(
         return {"status": "error", "status_text": "缺少版本", "message": "请选择或填写要切换到的版本"}
     if _is_dirty(directory, git, env):
         return {
-            "status": "dirty",
-            "status_text": "已跳过（本地有改动）",
-            "message": "插件目录里有未提交的修改，切换版本前请先提交或还原",
+            "status": "blocked",
+            "status_text": "本地改动挡住切换",
+            "message": "插件目录里有未提交的修改，切换版本会覆盖它们；先提交 / 备份再切",
+            "dirty_files": _dirty_files(directory, git, env)[:12],
         }
     _run(
         [git, *GIT_SAFE_OPTIONS, "fetch", "--tags", "--prune", "--quiet", "origin"],
@@ -687,11 +782,28 @@ def start_job(
                 _set(job, done=index, progress=round(100 * index / len(entries)))
             # 结束语按任务类型给一句能被用户直接看懂的结论
             results = job.get("results", {})
-            updated = sum(1 for value in results.values() if value.get("status") == "latest" and "已更新" in str(value.get("status_text")))
-            failed = sum(1 for value in results.values() if value.get("status") in {"error", "dirty"})
+            updated = sum(
+                1
+                for value in results.values()
+                if "已更新" in str(value.get("status_text", ""))
+            )
+            blocked = sum(1 for value in results.values() if value.get("status") == "blocked")
+            failed = sum(1 for value in results.values() if value.get("status") == "error")
             if kind == "update":
-                note = "Git拉取成功（最新）" if updated and not failed else ("部分插件未更新" if failed else "没有需要更新的插件")
-                message = f"更新完成：成功 {updated} 个，跳过/失败 {failed} 个"
+                if updated and not blocked and not failed:
+                    note = "Git拉取成功（最新）"
+                elif blocked:
+                    note = f"{blocked} 个插件有本地改动挡住了更新"
+                elif failed:
+                    note = "部分插件更新失败"
+                else:
+                    note = "没有需要更新的插件"
+                parts = [f"成功 {updated} 个"]
+                if blocked:
+                    parts.append(f"本地冲突 {blocked} 个")
+                if failed:
+                    parts.append(f"失败 {failed} 个")
+                message = "更新完成：" + "，".join(parts)
             elif kind == "check":
                 pending = sum(1 for value in results.values() if value.get("status") == "update")
                 note = f"共 {pending} 个可更新" if pending else "全部已是最新"

@@ -3364,8 +3364,9 @@ async def plugin_update_start(request: web.Request) -> web.Response:
     """起一个检查 / 更新 / 切换版本 / 卸载任务。
 
     ``kind`` 与参数：
-    - ``check``：`git fetch` + 比远端，只读
-    - ``update``：`git merge --ff-only`，本地有改动时跳过
+    - ``check``：`git fetch` + 比远端，只读；回包带 ``has_update``，是「仅显示有更新」的唯一判据
+    - ``update``：`git merge --ff-only`；本地改动与上游不冲突时照常快进并保留改动，
+      只有「同一个文件两边都改」才拒绝，并把具体文件名回给界面
     - ``switch``：`git checkout <ref>`
     - ``uninstall``：目录改名为 ``X.disabled``，不删文件
     """
@@ -3413,7 +3414,8 @@ async def plugin_update_refs(request: web.Request) -> web.Response:
 
 
 # 热加载新装插件：同一时刻只允许一个插件在进程里 import（导入会把事件循环占住）
-_ACTIVATION_LOCK = threading.Lock()# 已经补挂过 /extensions/<name> 静态目录的插件（启动时只挂一次，新插件要补）
+_ACTIVATION_LOCK = threading.Lock()
+# 已经补挂过 /extensions/<name> 静态目录的插件（启动时只挂一次，新插件要补）
 _MOUNTED_EXTENSION_DIRS: set[str] = set()
 
 

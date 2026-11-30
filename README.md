@@ -10,7 +10,7 @@
 不用手改配置文件，也不用在多个标签页之间反复核对文件名。</p>
 
 <p>
-  <img alt="version" src="https://img.shields.io/badge/version-1.47.0-1f8fd6?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-1.48.0-1f8fd6?style=flat-square">
   <img alt="ComfyUI custom node" src="https://img.shields.io/badge/ComfyUI-custom--node-5ad2ff?style=flat-square">
   <img alt="Python" src="https://img.shields.io/badge/python-%E2%89%A53.10-3b82f6?style=flat-square">
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-16a34a?style=flat-square">
@@ -149,10 +149,18 @@
   五列表格（插件名 / 网址 / 版本ID / 更新日期 / 状态），点一行即选中，下方操作区同步到该插件。
 - 工具条：`搜索插件`（按名字 / 仓库 / 目录过滤）、`仅显示有更新`、`数据模式`（行内多显示目录与分支）、
   `计划更新`（把「可更新」挑成一批）、`批量选择更新`、`检查当前插件`、`检查全部更新`、`刷新插件列表`。
+- `仅显示有更新` 只认「检查过远端且落后于上游」这一个判据（`has_update`），
+  所以它和行内状态胶囊、chip 计数、批量选择永远说的是同一件事；还没检查时表是空的，
+  会直接写「还没有检查过更新：先点检查全部更新」，不会让人误以为是筛选坏了。
 - 首屏只读 `.git` 里的文本文件（HEAD / refs / packed-refs），149 个目录约 0.4 秒，所以「版本ID」立刻可见；
   「更新日期」与「是否有更新」必须问远端，检查过才补——没查之前如实显示「未知」，不猜。
 - `检查` / `更新` / `切换版本` / `卸载` 全部走后台任务 + 轮询：上百个插件逐个 `git fetch` 会超过前端 60 秒超时。
-- 更新只做 `merge --ff-only`；插件目录里有未提交修改时**跳过并在状态里说明**，不会强制覆盖用户改动。
+- `批量选择更新`：第一点摆出勾选列并预选全部可更新项（按钮变「更新已选（N）」），第二点才真正执行；
+  表头勾选框全选 / 反选只作用于「当前可见且可更新」的行，被关键词筛掉的行不会被顺手带走。
+- 更新只做 `merge --ff-only`，但**不再「一有本地改动就跳过」**：很多插件运行时会改写自己仓库里的
+  `config.json`（LG_HotReload、Apt_Preset、mixlab 等都这样），一刀切跳过会让它们永远更新不了。
+  现在的判断交给 git——本地改动的文件与上游不冲突就照常快进、并把改动原样保留（结果里写明「本地改动 N 个文件已保留」）；
+  只有同一个文件两边都改时才拒绝，行状态显示 `本地改动挡住更新` 并列出具体文件名，提示先提交 / 备份或用「切换版本」。
 - `卸载` 只是把目录改名成 `X.disabled`（与安装器同一套约定），文件一个都不删，改回原名即可恢复；要求连点两次确认。
 - `切换版本` 弹窗列出 `git tag` 与远端分支，也可直接填提交哈希；切换后处于 detached HEAD。
 - 插件自己（`ComfyUI_FindModels`）不参与更新与卸载，行内标「自身」。

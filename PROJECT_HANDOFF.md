@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.47.0`
+> 当前项目版本：`1.48.0`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -194,6 +194,22 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **「无法更新」修复与批量更新（1.48.0）**：
+  - 根因：`_update_one()` 用 `_is_dirty()` 做**一刀切预跳过**。插件运行时改写自己仓库里的 `config.json`
+    （LG_HotReload / Apt_Preset / mixlab …）会让目录长期为脏，这些插件因此永远更新不了，
+    界面表现是「点更新没反应」。本机 139 个 Git 插件里 16 个落在这个坑里。
+  - 修法：删掉预跳过，把判断交给 `git merge --ff-only`——它只在「本地改动的文件也被上游改动」时拒绝。
+    不冲突时照常快进并在结果里写「本地改动 N 个文件已保留」；真冲突返回 `blocked` + `conflict_files`。
+  - **硬约束：不要再给 `_update_one` 加「脏了就 return」**。`tests/test_plugin_updater.py::test_update_never_pre_skips_dirty_tree`
+    会扫源码拦下来。要保护用户改动，靠 git 自己的拒绝，不靠猜。
+  - `has_update` 是筛选 / 勾选 / 批量更新 / chip 计数的**唯一判据**（`puIsUpdatable()`），
+    未检查时为 `None`（不是 `False`），否则「仅显示有更新」一勾上整张表就空，看起来像坏了。
+  - `批量选择更新` 是两段式：先摆勾选列并预选全部可更新项（按钮 →「更新已选（N）」），再点才执行；
+    表头全选只作用于「当前可见且可更新」的行。
+  - 表格行改为 `div[role=button]`（button 里不能嵌 checkbox），表头列用 `.fm-pu-head-*` 类名定位，
+    **不要再用 `nth-child`**：勾选列一出现序号就整体后移。
+  - 验收：单测 315 项；`scratch/check_plugin_updater.py` 33 项；`scratch/probe_update_e2e.py` 三路径；
+    `scratch/check_plugin_update_panel.py` 8899 实机（含真跑一次批量更新）。
 - **缺失插件勾选修复与「插件节点更新」板块（1.47.0）**：
   - 红框缺陷：`wfRows()` 里 `enabled = Boolean(repoUrl) && …`，而「来源未知」的行本来就没有 `repo_url`，
     复选框因此被 `disabled`；disabled 的 `input` 不派发 click，点击落到行元素只触发「选中行」，
