@@ -5492,6 +5492,18 @@ function puSelectedPlugin() {
   return puState.plugins.find((plugin) => plugin.directory === puState.selected) || null;
 }
 
+// 底部「更新」的目标：勾选态下用勾选列，否则用下拉框 / 点行选中的那一个。
+// 勾选态优先是有意的——这时点行是切换勾选而不是改 selected，残留的 selected
+// 会指向一个用户以为没选中的插件，拿它当目标就会更新错对象。
+function puUpdateTargets() {
+  if (puState.selectMode) {
+    const checked = puCheckedPlugins();
+    if (checked.length) return checked.map((plugin) => plugin.directory);
+  }
+  const plugin = puSelectedPlugin();
+  return plugin && !plugin.self && !plugin.disabled ? [plugin.directory] : [];
+}
+
 function puSyncButtons(panel) {
   const plugin = puSelectedPlugin();
   const blocked = !plugin || puState.running;
@@ -5504,7 +5516,11 @@ function puSyncButtons(panel) {
     const button = panel.querySelector(selector);
     if (button && button.textContent !== text) button.textContent = text;
   };
-  set("[data-pu-update]", selfBlocked);
+  // 「更新」既作用于单行也作用于勾选列。只按 selfBlocked 判定的话，勾了一批
+  // 却没选行时按钮是 disabled，而浏览器对 disabled 按钮根本不派发 click，
+  // 表现就是「点了没反应」，后面的 onclick 也不会执行。
+  const updateTargets = puUpdateTargets();
+  set("[data-pu-update]", puState.running || !updateTargets.length);
   set("[data-pu-switch]", selfBlocked);
   set("[data-pu-uninstall]", selfBlocked);
   set("[data-pu-check-current]", blocked);
@@ -5518,7 +5534,12 @@ function puSyncButtons(panel) {
   label("[data-pu-batch]", checkedCount ? `更新已选（${checkedCount}）` : "批量选择更新");
   // 运行中把按钮文字切成进行时，与参考页「检查中…」一致
   label("[data-pu-check-all]", puState.running && puState.jobKind === "check" ? "检查中…" : "检查全部更新");
-  label("[data-pu-update]", puState.running && puState.jobKind === "update" ? "更新中…" : "更新");
+  // 勾选态下把数量写进按钮，和工具条上的「更新已选（N）」保持同一口径
+  const checkedForLabel = puCheckedPlugins().length;
+  const updateLabel = puState.running && puState.jobKind === "update"
+    ? "更新中…"
+    : (puState.selectMode && checkedForLabel ? `更新已选（${checkedForLabel}）` : "更新");
+  label("[data-pu-update]", updateLabel);
   const deps = panel.querySelector("[data-pu-deps]");
   if (deps) deps.checked = installDependenciesEnabled(panel);
   const mirror = panel.querySelector("[data-pu-mirror]");
@@ -5546,12 +5567,16 @@ function puApplyJob(panel, job) {
     plugin.checked = true;
     if (typeof result.behind === "number") {
       plugin.behind = result.behind;
-      plugin.has_update = result.behind > 0 && result.status === "update";
+      // behind 才是唯一判据：blocked 是「确实落后，但被本地改动挡住装不上」，
+      // 若因此判它已最新，红标会消失、也勾不上，用户会以为不用更新了。
+      plugin.has_update = result.behind > 0;
     } else if (result.status === "update") {
       plugin.has_update = true;
-    } else if (["latest", "ahead", "blocked", "error", "disabled", "self"].includes(result.status)) {
+    } else if (["latest", "ahead", "disabled", "self"].includes(result.status)) {
       plugin.has_update = false;
     }
+    // error 且没有 behind 时保持原判据：检查/拉取失败说明「不知道」，
+    // 不能当成「没有更新」
     if (Array.isArray(result.dirty_files)) plugin.dirty_files = result.dirty_files;
     plugin.message = result.message || plugin.message || "";
   }
@@ -5578,10 +5603,15 @@ async function puPoll(panel, jobId) {
     puState.jobKind = "";
     puState.jobTargets = [];
     if (data.job?.kind === "update") {
-      // 更新完这些行已不再「可更新」：清掉计划与勾选，避免按钮还算着旧数字
+      // 更新成功的行已不再「可更新」，从计划与勾选里去掉；
+      // 但 blocked / 失败的行仍然落后上游，一并清掉会逼用户重新勾一遍，
+      // 那又是「点了没反应」的变种。只保留还能更新的那些。
       puState.plan = [];
-      puState.checked = [];
-      puState.selectMode = false;
+      puState.checked = puState.checked.filter((directory) => {
+        const plugin = puState.plugins.find((item) => item.directory === directory);
+        return Boolean(plugin) && puIsUpdatable(plugin);
+      });
+      puState.selectMode = puState.selectMode && puState.checked.length > 0;
     }
     const note = String(data.job?.note || "");
     const failed = data.status === "failed"
@@ -5703,7 +5733,7 @@ function puEnsureVersionModal(panel) {
 async function puOpenVersions(panel) {
   const plugin = puSelectedPlugin();
   if (!plugin) {
-    puSetStatus(panel, "先选一个插件再切换版本");
+    puSetStatus(panel, "切换版本要针对单个插件：先在下方「选择插件」下拉框里选一个");
     return;
   }
   if (plugin.self || plugin.disabled) return;
@@ -5901,7 +5931,7 @@ function wirePluginUpdates(panel) {
     checkCurrent.onclick = () => {
       const plugin = puSelectedPlugin();
       if (!plugin) {
-        puSetStatus(panel, "先在列表里点一行「选择插件」");
+        puSetStatus(panel, "先点一行插件，或在下方「选择插件」下拉框里选一个");
         return;
       }
       void puStart(panel, "check", [plugin.directory]);
@@ -5910,12 +5940,14 @@ function wirePluginUpdates(panel) {
   const update = section.querySelector("[data-pu-update]");
   if (update) {
     update.onclick = () => {
-      const plugin = puSelectedPlugin();
-      if (!plugin) {
-        puSetStatus(panel, "先在列表里点一行「选择插件」");
+      const targets = puUpdateTargets();
+      if (!targets.length) {
+        puSetStatus(panel, puState.selectMode
+          ? "先勾选要更新的插件，或在下方「选择插件」下拉框里选一个"
+          : "先点一行插件，或在下方「选择插件」下拉框里选一个");
         return;
       }
-      void puStart(panel, "update", [plugin.directory]);
+      void puStart(panel, "update", targets);
     };
   }
   const switchButton = section.querySelector("[data-pu-switch]");
@@ -5927,7 +5959,7 @@ function wirePluginUpdates(panel) {
     uninstall.onclick = () => {
       const plugin = puSelectedPlugin();
       if (!plugin) {
-        puSetStatus(panel, "先在列表里点一行「选择插件」");
+        puSetStatus(panel, "卸载要针对单个插件：先在下方「选择插件」下拉框里选一个");
         return;
       }
       if (uninstall.dataset.armed !== "1") {

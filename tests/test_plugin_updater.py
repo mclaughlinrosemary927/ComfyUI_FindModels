@@ -342,5 +342,54 @@ class CheckBatchTests(unittest.TestCase):
         self.assertGreaterEqual(plugin_updater.CHECK_CONCURRENCY, 2)
 
 
+class UpdateButtonTests(unittest.TestCase):
+    """底部「更新」按钮的两条死因护栏：disabled 与「只认单选」。"""
+
+    def _js(self) -> str:
+        return (ROOT / "web" / "find_models.js").read_text(encoding="utf-8")
+
+    def test_update_button_accepts_checked_rows(self):
+        """按钮可用性必须走 puUpdateTargets()，不能只看 puState.selected。"""
+        source = self._js()
+        self.assertIn("function puUpdateTargets(", source)
+        start = source.index("function puSyncButtons(")
+        body = source[start : source.index("function puSelectPlugin(")]
+        self.assertIn(
+            'set("[data-pu-update]", puState.running || !updateTargets.length)',
+            body,
+            "只按 selfBlocked 判定会让勾选了整批的用户看到 disabled 按钮，"
+            "而 disabled 的按钮浏览器不派发 click",
+        )
+        self.assertNotIn(
+            'set("[data-pu-update]", selfBlocked)', body, "不该退回「只认 selected」的旧判据"
+        )
+
+    def test_update_click_uses_same_targets(self):
+        """点击处理必须和可用性用同一套目标解析。"""
+        source = self._js()
+        start = source.index("    update.onclick = () => {")
+        body = source[start : source.index("const switchButton")]
+        self.assertIn("puUpdateTargets()", body)
+        self.assertIn("puStart(panel, \"update\", targets)", body)
+        self.assertNotIn("puSelectedPlugin()", body, "否则勾选态点下去还是会被判成「没选插件」")
+
+    def test_blocked_keeps_has_update(self):
+        """blocked = 确实落后但装不上，不能因此把它当已最新（红标会掉、也勾不上）。"""
+        source = self._js()
+        self.assertIn("plugin.has_update = result.behind > 0;", source)
+        self.assertNotIn(
+            'plugin.has_update = result.behind > 0 && result.status === "update";',
+            source,
+            "把 status 也塞进判据，会让 blocked/error 的行被误判成「无更新」",
+        )
+
+    def test_blocked_status_is_one_short_word(self):
+        self.assertEqual(plugin_updater.STATUS_LABELS.get("blocked"), "更新受阻")
+        source = (ROOT / "plugin_updater.py").read_text(encoding="utf-8")
+        body = source[source.index("def _update_one(") : source.index("def _switch_one(")]
+        self.assertIn('"status_text": "更新受阻"', body)
+        self.assertIn('"behind": behind', body, "blocked 必须回传落后数，否则前端无法保留「有更新」")
+
+
 if __name__ == "__main__":
     unittest.main()

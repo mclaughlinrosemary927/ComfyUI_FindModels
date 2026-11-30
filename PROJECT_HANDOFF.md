@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.49.0`
+> 当前项目版本：`1.49.1`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -194,6 +194,23 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **底部「更新」按钮无响应（1.49.1）**：
+  - 症状：勾选列里勾了 45 个，底部「更新」是灰的，点了没反应。两处独立死因：
+    `puSyncButtons()` 里 `set("[data-pu-update]", selfBlocked)` 的 `selfBlocked` 来自
+    `puSelectedPlugin()`（只认「选择插件」下拉 / 点行选中的单个），而勾选列存的是
+    `puState.checked`；即使手工去掉 disabled，`update.onclick` 第一行也是
+    `const plugin = puSelectedPlugin(); if (!plugin) return;`。
+  - 铁律：**可用性、文案、点击处理必须共用 `puUpdateTargets()`**。它优先 `selectMode` 下的
+    `puCheckedPlugins()`，否则退回 `puSelectedPlugin()`。不要再给 `[data-pu-update]` 单独写
+    `!plugin` 判据，否则「勾了却点不动」立刻复发。
+  - `blocked` 的语义是「确实落后，但装不上」：后端必须回传 `behind`，前端用
+    `has_update = result.behind > 0`（不能拼 `&& status === "update"`），否则红标会消失、
+    行也勾不上；状态词统一「更新受阻」（`STATUS_LABELS["blocked"]`）。
+  - 更新任务收尾只清「已不再可更新」的 `checked`，`blocked` / 失败行保留勾选以便直接重试；
+    `selectMode` 只在 `checked` 清空后关闭。
+  - 护栏：`tests/test_plugin_updater.py::UpdateButtonTests`（4 项源码级断言）与
+    `scratch/check_plugin_update_panel.py` 的六条实机断言（可点 / 带数量 /
+    `elementFromPoint` 命中自身 / pointer-events / onclick）。
 - **检查更新改为并发（1.49.0）**：
   - 瓶颈不是 git 本身，是「138 次 fetch 排队等网络」。`_run_job` 原来 for 循环逐个跑，单次 0.4~3s，本地 CPU 全程空闲。现在 check 走 `_run_check_batch()`（`ThreadPoolExecutor`，`CHECK_CONCURRENCY = 8`）；**更新 / 切换 / 停用仍然串行**——它们要写盘、装依赖、合并，并发会抢同一个仓库的 `index.lock`。
   - 并发下只有 `_JOBS_LOCK` 保护的三处共享状态：`job['results']`、`job['done']/progress/message`、`job['log']`。写这些必须 `with _JOBS_LOCK:`（不能调 `_set()`/`_log()`，它们自己会再抢同一把非重入锁）；`get_job` 的 `_snapshot()` 用的是同一把锁，所以前端轮询不会读到半行结果。
