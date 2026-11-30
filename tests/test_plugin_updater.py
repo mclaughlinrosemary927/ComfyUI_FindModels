@@ -18,6 +18,8 @@
 import importlib
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -231,6 +233,113 @@ class JobEntryTests(unittest.TestCase):
     def test_status_labels_cover_codes(self):
         for code in ("unknown", "latest", "update", "ahead", "dirty", "blocked", "error", "disabled", "self", "busy"):
             self.assertIn(code, plugin_updater.STATUS_LABELS)
+
+
+class CheckBatchTests(unittest.TestCase):
+    """1.49.0 并发检查的护栏（不碰网络、不起 git 子进程）。"""
+
+    def _job(self, total: int) -> dict:
+        now = time.time()
+        return {
+            "id": "test",
+            "kind": "check",
+            "status": "running",
+            "progress": 0,
+            "message": "",
+            "total": total,
+            "done": 0,
+            "results": {},
+            "log": [],
+            "created_at": now,
+            "updated_at": now,
+        }
+
+    def _entries(self, root: Path, count: int) -> list[dict]:
+        entries = []
+        for index in range(count):
+            directory = root / f"Plugin{index}"
+            directory.mkdir(parents=True, exist_ok=True)
+            entries.append(
+                {
+                    "name": f"Plugin{index}",
+                    "directory": f"Plugin{index}",
+                    "path": str(directory),
+                    "version": "",
+                    "remote": "https://github.com/example/repo",
+                }
+            )
+        return entries
+
+    def test_batch_runs_concurrently(self):
+        """8 个 0.2s 的任务必须并行跑完：串行是 1.6s，并发应远低于它。"""
+        original = plugin_updater._check_result_for
+        lock = threading.Lock()
+        active = {"now": 0, "peak": 0}
+
+        def slow(entry, git, env, mirror):
+            with lock:
+                active["now"] += 1
+                active["peak"] = max(active["peak"], active["now"])
+            time.sleep(0.2)
+            with lock:
+                active["now"] -= 1
+            return {"status": "latest", "status_text": "最新", "checked": True}
+
+        plugin_updater._check_result_for = slow
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                entries = self._entries(Path(tmp), 8)
+                job = self._job(8)
+                started = time.time()
+                plugin_updater._run_check_batch(job, entries, "git", {}, "github")
+                elapsed = time.time() - started
+        finally:
+            plugin_updater._check_result_for = original
+
+        self.assertGreaterEqual(active["peak"], 2, "检查必须并发执行，不能退回串行 for 循环")
+        self.assertLess(elapsed, 1.6 * 0.8, f"并发没有生效：8 个 0.2s 任务用了 {elapsed:.2f}s")
+        self.assertEqual(job["done"], 8)
+        self.assertEqual(job["progress"], 100)
+        self.assertEqual(len(job["results"]), 8, "并发写结果不能丢行")
+
+    def test_batch_isolates_single_row_failure(self):
+        """一行抛异常只能让这一行失败，其他行照旧完成。"""
+        original = plugin_updater._check_result_for
+
+        def flaky(entry, git, env, mirror):
+            if entry["name"] == "Plugin1":
+                raise KeyError("boom")
+            return {"status": "latest", "status_text": "最新"}
+
+        plugin_updater._check_result_for = flaky
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                entries = self._entries(Path(tmp), 3)
+                job = self._job(3)
+                plugin_updater._run_check_batch(job, entries, "git", {}, "github")
+        finally:
+            plugin_updater._check_result_for = original
+
+        self.assertEqual(job["done"], 3)
+        self.assertEqual(job["results"]["Plugin1"]["status_text"], "检查失败")
+        self.assertEqual(job["results"]["Plugin0"]["status_text"], "最新")
+
+    def test_upstream_and_counts_merged_into_one_git_call(self):
+        """rev-parse @{u} + rev-list 合并成一次 rev-list，别退回两条子进程。"""
+        source = (ROOT / "plugin_updater.py").read_text(encoding="utf-8")
+        body = source[source.index("def _upstream_counts(") : source.index("def _commit_meta(")]
+        self.assertIn("rev-list", body)
+        self.assertNotIn("_upstream_ref(", body, "合并后不该再为拿上游名字多跑一次 rev-parse")
+
+    def test_check_kind_goes_through_batch(self):
+        """check 必须走并发批处理，串行 for 循环不再处理 check。"""
+        source = (ROOT / "plugin_updater.py").read_text(encoding="utf-8")
+        body = source[source.index("def _run_job(") : source.index("threading.Thread(target=_run_job")]
+        self.assertIn("_run_check_batch(", body)
+        self.assertNotIn(
+            "result = _check_one(", body, "check 不应再在串行 for 循环里逐个 fetch"
+        )
+        self.assertGreaterEqual(plugin_updater.CHECK_CONCURRENCY, 2)
 
 
 if __name__ == "__main__":

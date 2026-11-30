@@ -10,7 +10,7 @@
 不用手改配置文件，也不用在多个标签页之间反复核对文件名。</p>
 
 <p>
-  <img alt="version" src="https://img.shields.io/badge/version-1.48.2-1f8fd6?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-1.49.0-1f8fd6?style=flat-square">
   <img alt="ComfyUI custom node" src="https://img.shields.io/badge/ComfyUI-custom--node-5ad2ff?style=flat-square">
   <img alt="Python" src="https://img.shields.io/badge/python-%E2%89%A53.10-3b82f6?style=flat-square">
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-16a34a?style=flat-square">
@@ -155,6 +155,7 @@
 - 首屏只读 `.git` 里的文本文件（HEAD / refs / packed-refs），149 个目录约 0.4 秒，所以「版本ID」立刻可见；
   「更新日期」与「是否有更新」必须问远端，检查过才补——没查之前如实显示「未知」，不猜。
 - `检查` / `更新` / `切换版本` / `卸载` 全部走后台任务 + 轮询：上百个插件逐个 `git fetch` 会超过前端 60 秒超时。
+- 检查本身按 8 路并发跑（`CHECK_CONCURRENCY`）：139 个插件从 5 分 18 秒降到 40 秒内，进度条照常实时刷新；更新 / 切换 / 停用仍是串行，避免抢同一个仓库的 `index.lock`。
 - `批量选择更新`：第一点摆出勾选列并预选全部可更新项（按钮变「更新已选（N）」），第二点才真正执行；
   表头勾选框全选 / 反选只作用于「当前可见且可更新」的行，被关键词筛掉的行不会被顺手带走。
 - 更新只做 `merge --ff-only`，但**不再「一有本地改动就跳过」**：很多插件运行时会改写自己仓库里的

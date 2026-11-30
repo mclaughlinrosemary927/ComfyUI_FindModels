@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.48.2`
+> 当前项目版本：`1.49.0`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -194,6 +194,13 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **检查更新改为并发（1.49.0）**：
+  - 瓶颈不是 git 本身，是「138 次 fetch 排队等网络」。`_run_job` 原来 for 循环逐个跑，单次 0.4~3s，本地 CPU 全程空闲。现在 check 走 `_run_check_batch()`（`ThreadPoolExecutor`，`CHECK_CONCURRENCY = 8`）；**更新 / 切换 / 停用仍然串行**——它们要写盘、装依赖、合并，并发会抢同一个仓库的 `index.lock`。
+  - 并发下只有 `_JOBS_LOCK` 保护的三处共享状态：`job['results']`、`job['done']/progress/message`、`job['log']`。写这些必须 `with _JOBS_LOCK:`（不能调 `_set()`/`_log()`，它们自己会再抢同一把非重入锁）；`get_job` 的 `_snapshot()` 用的是同一把锁，所以前端轮询不会读到半行结果。
+  - `_upstream_counts()` 用一次 `git rev-list --left-right --count HEAD...@{u}` 取代原来的「`rev-parse @{u}` + `rev-list`」。**不要再拆回两条命令**：Windows 上每次进程创建 30~60ms，138 个插件就是十几秒。候选顺序必须保持「`@{u}` → `origin/<branch>` → `origin/HEAD`」，与 `_upstream_ref()` 一致；`_update_one()` 仍用后者，两条路径结论必须能对齐。
+  - 检查期 `env` 带 `GIT_OPTIONAL_LOCKS=0`：`git status` 不再抢锁写 index 缓存，输出不变、少一次写盘。
+  - **不做检查结果缓存**（1.49.0 试过 `(目录, 本地 HEAD)` + 120s TTL，已回滚）：远端前进提交而本地 HEAD 不变时，缓存会继续报「最新」，`scratch/check_plugin_updater.py` 的「远端前进一个提交 → 必须报可更新」当场失败。检查的语义是「远端此刻」，不要用 TTL 换速度；要快就提高 `CHECK_CONCURRENCY`。
+  - 护栏：`tests/test_plugin_updater.py::CheckBatchTests`（6 项：并发度峰值 ≥2 且 8×0.2s 必须远低于 1.6s、单行异常不污染其他行、缓存命中只跑一次 `_check_one`、失败跑两次、`_upstream_counts` 不许再调 `_upstream_ref`、`_run_job` 里 check 必须走批处理）。
 - **可更新行整行标红（1.48.2）**：
   - 行 class：`updatable ? " is-update" : " is-locked"`，`updatable` = `puIsUpdatable()`（`has_update === true`）。
     **只标真的落后于上游的行**；未检查 / 已最新 / 自身 / 非 Git 行不带该类，样式完全不变。

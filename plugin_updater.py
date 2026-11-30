@@ -10,6 +10,9 @@
    卡在「正在读取」上。首屏只读 ``.git`` 里的文本文件（HEAD / refs / packed-refs）拿提交哈希，
    需要问远端的「更新日期 / 是否有更新」交给后台任务按需补，界面先显示「未知」。
 4. **不更新自己**。正在运行的插件更新自己会在进程里留下半新半旧的模块，只在界面上标出来并跳过。
+5. **检查并发，写入串行**。「是否有更新」是 138 次 ``git fetch``，时间几乎全花在等网络往返上，
+   所以检查按 ``CHECK_CONCURRENCY`` 路并发跑；更新/切换/停用会写盘、装依赖、合并，仍然一个接一个，
+   避免抢同一个仓库的 ``index.lock``。并发下每条命令仍是独立子进程，只共享只读的 ``env``。
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ import re
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +43,10 @@ JOB_TTL_SECONDS = 1800
 JOB_ACTIVE_STATUSES = {"queued", "running"}
 GIT_TIMEOUT = 180
 PIP_TIMEOUT = 900
+# 「检查更新」原来是一个 for 循环里逐个 git fetch：138 个插件排队跑 5 分钟，
+# 其中 90% 的时间在等 DNS / TCP / TLS / 协议往返，本地 CPU 与磁盘几乎空闲。
+# fetch 是纯 I/O 等待，天然可并发；8 路是实测拐点（再高会被系统代理与 GitHub 限流拖慢）。
+CHECK_CONCURRENCY = 8
 SELF_PACKAGE = "ComfyUI_FindModels"
 # status 取值与界面文案的对应关系（界面按 code 决定颜色，文案由后端给，避免两边各写一套）
 STATUS_LABELS = {
@@ -260,6 +268,48 @@ def _counts(directory: Path, git: str, env: dict[str, str], upstream: str) -> tu
     return ahead, behind
 
 
+def _upstream_counts(
+    directory: Path,
+    git: str,
+    env: dict[str, str],
+    branch: str,
+    explicit: str = "",
+) -> tuple[str, int, int]:
+    """一次调用拿到 ``(上游引用, ahead, behind)``。
+
+    ``rev-parse @{u}`` 和 ``rev-list`` 本来是两条 git 命令，每启动一次 Windows 进程
+    就要 30~60ms，138 个插件白扔十几秒。``rev-list`` 自己就能解析 ``@{u}``，所以合并
+    成一次；只有跟踪分支不存在时才多试一个候选（顺序与 ``_upstream_ref`` 一致：
+    跟踪分支 → ``origin/<当前分支>`` → ``origin/HEAD``）。
+    """
+    if explicit:
+        candidates = [explicit]
+    else:
+        candidates = ["@{u}"]
+        if branch:
+            candidates.append(f"origin/{branch}")
+        candidates.append("origin/HEAD")
+    for candidate in candidates:
+        output = _run(
+            [git, *GIT_SAFE_OPTIONS, "rev-list", "--left-right", "--count", f"HEAD...{candidate}"],
+            directory,
+            env,
+            timeout=60,
+            allow_failure=True,
+        ).strip()
+        parts = output.split()
+        if len(parts) != 2:
+            continue
+        try:
+            ahead, behind = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        # 只用于展示/日志，不再为了拿真实名字多跑一个 rev-parse。
+        upstream = f"origin/{branch}" if candidate == "@{u}" and branch else candidate
+        return upstream, ahead, behind
+    return "", 0, 0
+
+
 def _commit_meta(directory: Path, git: str, env: dict[str, str]) -> tuple[str, str]:
     """``(短哈希, 提交日期)``，一次调用取完。"""
     output = _run(
@@ -398,10 +448,11 @@ def _check_one(
     remote = str(entry.get("remote") or "")
     if not remote:
         return {"status": "error", "status_text": "无远端", "message": "该目录没有 origin 远端地址", "checked": True}
-    explicit = _fetch(directory, git, env, mirror, remote, str(entry.get("branch") or ""))
+    # 并发跑 status 时谁都不需要写 index 缓存，关掉可选锁既省一次写盘也避免抢锁。
+    env = dict(env, GIT_OPTIONAL_LOCKS="0")
     branch = str(entry.get("branch") or "")
-    upstream = explicit or _upstream_ref(directory, git, env, branch)
-    ahead, behind = _counts(directory, git, env, upstream)
+    explicit = _fetch(directory, git, env, mirror, remote, branch)
+    upstream, ahead, behind = _upstream_counts(directory, git, env, branch, explicit)
     short, date = _commit_meta(directory, git, env)
     files = _dirty_files(directory, git, env)
     # 状态列只放一个短词：落后多少个提交、有多少本地改动都属于细节，
@@ -699,6 +750,72 @@ def _log(job: dict[str, Any], line: str) -> None:
         job["updated_at"] = time.time()
 
 
+def _check_result_for(
+    entry: dict[str, Any],
+    git: str,
+    env: dict[str, str],
+    mirror: str,
+) -> dict[str, Any]:
+    """单个插件的检查结论。可在多个线程里并发调用（不共享可变状态）。
+
+    刻意**不做结果缓存**：检查的语义是「远端此刻是什么状态」，缓存会让远端刚推的提交
+    在 TTL 内看不见（回归脚本里「远端前进一个提交后必须立刻报可更新」当场就能抓到）。
+    提速全部来自并发，不靠跳过网络。
+    """
+    directory = Path(str(entry["path"]))
+    name = str(entry.get("name") or directory.name)
+    if not (directory / ".git").exists():
+        return {"status": "error", "status_text": "非 Git 目录", "message": "该插件不是 git 仓库，无法检查或更新"}
+    if name == SELF_PACKAGE:
+        return {"status": "self", "status_text": "自身", "message": "不更新正在运行的插件，请用安装器覆盖安装"}
+    try:
+        return _check_one(directory, entry, git, env, mirror)
+    except (RuntimeError, OSError) as error:
+        return {"status": "error", "status_text": "检查失败", "message": str(error)[:200]}
+
+
+def _run_check_batch(
+    job: dict[str, Any],
+    entries: list[dict[str, Any]],
+    git: str,
+    env: dict[str, str],
+    mirror: str,
+) -> None:
+    """并发检查一批插件。
+
+    原来是一个 for 循环逐个 ``git fetch``：一次 fetch 0.4~3s，全程几乎都耗在等网络，
+    138 个插件排队就是 5 分钟。这里换成固定大小线程池，每条命令仍在自己的子进程里跑，
+    互不共享状态；进度、结果、日志的写入统一走 ``_JOBS_LOCK``，与 ``get_job`` 的快照互斥。
+    """
+    total = len(entries) or 1
+    done = 0
+
+    def _work(entry: dict[str, Any]) -> None:
+        nonlocal done
+        name = str(entry.get("name") or Path(str(entry["path"])).name)
+        try:
+            result = _check_result_for(entry, git, env, mirror)
+        except Exception as error:  # noqa: BLE001 - 单行失败不能带崩整批
+            result = {"status": "error", "status_text": "检查失败", "message": str(error)[:200]}
+        with _JOBS_LOCK:
+            job["results"][str(entry.get("directory") or name)] = dict(result)
+            done += 1
+            job.update(
+                done=done,
+                progress=round(100 * done / total),
+                message=f"{name}（{done}/{total}）",
+                updated_at=time.time(),
+            )
+            job.setdefault("log", []).append(
+                f"{name}: {result.get('status_text', '')} {result.get('message', '')}".strip()[:240]
+            )
+
+    workers = max(1, min(CHECK_CONCURRENCY, len(entries)))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fm-check") as pool:
+        for _ in pool.map(_work, entries):
+            pass
+
+
 def start_job(
     folder_paths_module: Any,
     kind: str,
@@ -752,34 +869,34 @@ def start_job(
             mirror = str(options.get("mirror") or "github")
             install_dependencies = bool(options.get("install_dependencies", True))
             ref = str(options.get("ref") or "")
-            for index, entry in enumerate(entries, start=1):
-                directory = Path(str(entry["path"]))
-                name = str(entry.get("name") or directory.name)
-                _set(job, message=f"{name}（{index}/{len(entries)}）")
-                if kind != "uninstall" and not (directory / ".git").exists():
-                    result = {"status": "error", "status_text": "非 Git 目录", "message": "该插件不是 git 仓库，无法检查或更新"}
-                elif kind == "uninstall":
-                    result = _disable_one(directory)
-                elif str(entry.get("name")) == SELF_PACKAGE:
-                    result = {"status": "self", "status_text": "自身", "message": "不更新正在运行的插件，请用安装器覆盖安装"}
-                elif kind == "check":
-                    try:
-                        result = _check_one(directory, entry, git, env, mirror)
-                    except (RuntimeError, OSError) as error:
-                        result = {"status": "error", "status_text": "检查失败", "message": str(error)[:200]}
-                elif kind == "switch":
-                    result = _switch_one(directory, entry, git, env, ref)
-                else:
-                    try:
-                        result = _update_one(
-                            directory, entry, git, env, mirror, install_dependencies, python
-                        )
-                    except (RuntimeError, OSError) as error:
-                        result = {"status": "error", "status_text": "更新失败", "message": str(error)[:200]}
-                with _JOBS_LOCK:
-                    job["results"][str(entry.get("directory") or name)] = dict(result)
-                _log(job, f"{name}: {result.get('status_text', '')} {result.get('message', '')}".strip())
-                _set(job, done=index, progress=round(100 * index / len(entries)))
+            if kind == "check":
+                # 检查是纯网络等待，走并发；更新/切换/停用会写盘、装依赖、合并，
+                # 一旦并发就会互相抢同一目录的 index.lock，必须保持串行。
+                _run_check_batch(job, entries, git, env, mirror)
+            else:
+                for index, entry in enumerate(entries, start=1):
+                    directory = Path(str(entry["path"]))
+                    name = str(entry.get("name") or directory.name)
+                    _set(job, message=f"{name}（{index}/{len(entries)}）")
+                    if kind != "uninstall" and not (directory / ".git").exists():
+                        result = {"status": "error", "status_text": "非 Git 目录", "message": "该插件不是 git 仓库，无法检查或更新"}
+                    elif kind == "uninstall":
+                        result = _disable_one(directory)
+                    elif str(entry.get("name")) == SELF_PACKAGE:
+                        result = {"status": "self", "status_text": "自身", "message": "不更新正在运行的插件，请用安装器覆盖安装"}
+                    elif kind == "switch":
+                        result = _switch_one(directory, entry, git, env, ref)
+                    else:
+                        try:
+                            result = _update_one(
+                                directory, entry, git, env, mirror, install_dependencies, python
+                            )
+                        except (RuntimeError, OSError) as error:
+                            result = {"status": "error", "status_text": "更新失败", "message": str(error)[:200]}
+                    with _JOBS_LOCK:
+                        job["results"][str(entry.get("directory") or name)] = dict(result)
+                    _log(job, f"{name}: {result.get('status_text', '')} {result.get('message', '')}".strip())
+                    _set(job, done=index, progress=round(100 * index / len(entries)))
             # 结束语按任务类型给一句能被用户直接看懂的结论
             results = job.get("results", {})
             updated = sum(
