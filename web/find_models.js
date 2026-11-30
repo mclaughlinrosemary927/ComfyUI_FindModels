@@ -5434,7 +5434,7 @@ function puRender(panel) {
            </span>`
         : "";
       return `
-      <div class="fm-pu-row${selected}${planned}${busy}${checked ? " is-checked" : ""}${updatable ? "" : " is-locked"}"
+      <div class="fm-pu-row${selected}${planned}${busy}${checked ? " is-checked" : ""}${updatable ? " is-update" : " is-locked"}"
            role="button" tabindex="0" data-pu-row="${escapeHtml(plugin.directory || "")}"
            aria-disabled="${updatable ? "false" : "true"}"
            title="${escapeHtml([plugin.name, url, statusText, lagNote, plugin.message, dirtyNote].filter(Boolean).join(" · "))}">

@@ -806,8 +806,19 @@ def start_job(
                 message = "更新完成：" + "，".join(parts)
             elif kind == "check":
                 pending = sum(1 for value in results.values() if value.get("status") == "update")
-                note = f"共 {pending} 个可更新" if pending else "全部已是最新"
-                message = f"检查完成：{pending} 个可更新"
+                if len(results) == 1:
+                    # 单插件检查不能说「全部已是最新」——表里可能还有别的可更新行，
+                    # 那句话会跟屏幕上的红字自相矛盾。只报这一个插件的结论。
+                    only_name, only = next(iter(results.items()))
+                    if only.get("status") == "update":
+                        note = f"有更新：落后 {only.get('behind')} 个提交"
+                        message = f"{only_name}：有更新"
+                    else:
+                        note = "已是最新"
+                        message = f"{only_name}：{only.get('status_text') or '已是最新'}"
+                else:
+                    note = f"共 {pending} 个可更新" if pending else "全部已是最新"
+                    message = f"检查完成：{pending} 个可更新"
             elif kind == "uninstall":
                 note = "已停用（文件保留）"
                 message = "卸载完成：目录已改名为 .disabled"

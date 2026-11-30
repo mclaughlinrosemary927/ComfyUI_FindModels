@@ -1269,6 +1269,12 @@
 .fm-pu-row > span { text-decoration: none; }
 .fm-pu-row:last-child { border-bottom: 0 !important; }
 .fm-pu-row:hover:not(:disabled) { background: #161d26 !important; }
+/* 需要更新的行：整行淡红底 + 左侧红条。放在 .is-selected 之前，
+   选中态仍有自己的蓝底与蓝条（高亮不抢选中反馈）。 */
+.fm-pu-row.is-update {
+  background: rgba(255, 107, 129, 0.1) !important;
+  box-shadow: inset 2px 0 #ff6b81;
+}
 .fm-pu-row.is-selected {
   background: #223049 !important;
   box-shadow: inset 2px 0 #5b8def;
@@ -1281,6 +1287,17 @@
 .fm-pu-row.is-busy { background: #1a2436 !important; }
 .fm-pu-row.is-checked { background: #1b2434 !important; }
 .fm-pu-row.is-checked .fm-pu-name strong { color: #cbd9ff; }
+
+/* 需要更新的行整行统一红色：插件名 / 网址 / 版本ID / 日期 / 状态同一色值，
+   未标 is-update 的行完全不受影响（颜色仍是原来的灰阶）。 */
+.fm-pu-row.is-update:hover { background: rgba(255, 107, 129, 0.16) !important; }
+.fm-pu-row.is-update > span,
+.fm-pu-row.is-update .fm-pu-name strong,
+.fm-pu-row.is-update .fm-pu-name em,
+.fm-pu-row.is-update .fm-pu-url,
+.fm-pu-row.is-update .fm-pu-ver,
+.fm-pu-row.is-update .fm-pu-date,
+.fm-pu-row.is-update .fm-pu-state { color: #ff6b81 !important; }
 
 /* 勾选列：只有勾选态才占位，不在勾选态时单元格直接不参与栅格 */
 .fm-pu-cell-check { display: none; }
