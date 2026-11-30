@@ -5422,6 +5422,10 @@ function puRender(panel) {
         ? `本地改动：${plugin.dirty_files.slice(0, 4).join("、")}`
         : "";
       const statusText = busy ? "更新中…" : (plugin.status_text || "未知");
+      // 状态列按参照样式只留一个短词：落后多少、几个本地改动全部进 tooltip
+      const lagNote = Number(plugin.behind) > 0 ? `落后 ${plugin.behind} 个提交` : "";
+      const stateTone = busy ? "busy" : tone;
+      const stateExtra = !busy && plugin.status === "update" ? " is-update" : "";
       const mark = puState.selectMode
         ? `<span class="fm-pu-cell-check">
              <input type="checkbox" data-pu-check="${escapeHtml(plugin.directory || "")}"
@@ -5433,13 +5437,13 @@ function puRender(panel) {
       <div class="fm-pu-row${selected}${planned}${busy}${checked ? " is-checked" : ""}${updatable ? "" : " is-locked"}"
            role="button" tabindex="0" data-pu-row="${escapeHtml(plugin.directory || "")}"
            aria-disabled="${updatable ? "false" : "true"}"
-           title="${escapeHtml([plugin.name, url, plugin.message, dirtyNote].filter(Boolean).join(" · "))}">
+           title="${escapeHtml([plugin.name, url, statusText, lagNote, plugin.message, dirtyNote].filter(Boolean).join(" · "))}">
         ${mark}
         <span class="fm-pu-name"><strong>${escapeHtml(plugin.name || plugin.directory || "")}</strong>${detail}</span>
-        <span class="fm-pu-url" title="${escapeHtml(url)}">${url ? escapeHtml(url.replace(/^https?:\/\/(www\.)?/, "")) : "—"}</span>
+        <span class="fm-pu-url" title="${escapeHtml(url)}">${url ? escapeHtml(url) : "—"}</span>
         <span class="fm-pu-ver">${escapeHtml(plugin.version || "未知")}</span>
         <span class="fm-pu-date">${escapeHtml(plugin.date || "未知")}</span>
-        <span class="fm-pu-state is-${busy ? "busy" : tone}">${escapeHtml(statusText)}</span>
+        <span class="fm-pu-state is-${stateTone}${stateExtra}" title="${escapeHtml(lagNote || statusText)}">${escapeHtml(statusText)}</span>
       </div>`;
     }).join("");
   }
