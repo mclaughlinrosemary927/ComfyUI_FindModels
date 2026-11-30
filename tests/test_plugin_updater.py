@@ -8,7 +8,11 @@
 4. 停用（改名）不删文件；
 5. 任务入口的入参校验。
 
-真正的 fetch / merge / checkout 行为由 ``scratch/check_plugin_updater.py`` 用临时 bare 仓库验证。
+6. 1.48.0 新增：冲突文件解析、``_dirty_files`` 的条目解析，以及「本地有改动不再一律跳过」这条
+   语义反转（``_update_one`` 的 docstring 必须把原因写清，否则很容易被改回去）。
+
+真正的 fetch / merge / checkout 行为由 ``scratch/check_plugin_updater.py`` 用临时 bare 仓库验证，
+「脏但不冲突仍可快进」由 ``scratch/probe_update_e2e.py`` 在真实仓库副本上验证。
 """
 
 import importlib
@@ -155,6 +159,59 @@ class DisableTests(unittest.TestCase):
             self.assertTrue(directory.exists())
 
 
+class DirtyAndConflictParsingTests(unittest.TestCase):
+    """1.48.0：更新前不再「有改动就跳过」，所以这两段解析必须稳。"""
+
+    def test_conflict_files_parsed_from_merge_error(self):
+        output = (
+            "error: Your local changes to the following files would be overwritten by merge:\n"
+            "\tconfig.json\n"
+            "\tnodes/extra.py\n"
+            "Please commit your changes or stash them before you merge.\n"
+            "Aborting\n"
+        )
+        self.assertEqual(
+            plugin_updater._conflict_files(output),
+            ["config.json", "nodes/extra.py"],
+        )
+
+    def test_conflict_files_empty_when_not_a_conflict(self):
+        self.assertEqual(plugin_updater._conflict_files("Already up to date."), [])
+        self.assertEqual(plugin_updater._conflict_files(""), [])
+
+    def test_conflict_files_ignores_non_indented_lines(self):
+        output = (
+            "error: The following untracked working tree files would be overwritten by merge:\n"
+            "\tbody.py\n"
+            "Aborting\n"
+            "error: unrelated error\n"
+        )
+        self.assertEqual(plugin_updater._conflict_files(output), ["body.py"])
+
+    def test_last_line_trims_to_one_line(self):
+        self.assertEqual(plugin_updater._last_line("a\n\nb\n"), "b")
+        self.assertEqual(plugin_updater._last_line(""), "")
+
+    def test_update_never_pre_skips_dirty_tree(self):
+        """语义反转的护栏：``_update_one`` 里不允许再出现「脏了就 return」。"""
+        source = (ROOT / "plugin_updater.py").read_text(encoding="utf-8")
+        start = source.index("def _update_one(")
+        end = source.index("def _switch_one(")
+        body = source[start:end]
+        self.assertNotIn('"dirty"', body, "dirty 预跳过会让运行时改写 config.json 的插件永远更新不了")
+        self.assertIn("_dirty_files(", body, "更新时必须记住本地改动，好在结果里告诉用户保留了多少")
+        self.assertIn("_conflict_files(", body, "合并被拒时必须把具体文件带回去")
+
+    def test_local_entry_starts_unchecked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "PlainPlugin"
+            directory.mkdir()
+            entry = plugin_updater._local_entry(directory)
+            self.assertIsNotNone(entry)
+            self.assertFalse(entry["checked"])
+            self.assertIsNone(entry["has_update"], "未检查时必须是 None，不能默认 False")
+
+
 class JobEntryTests(unittest.TestCase):
     def test_empty_selection_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -172,7 +229,7 @@ class JobEntryTests(unittest.TestCase):
         self.assertIsNone(plugin_updater.get_job("nope"))
 
     def test_status_labels_cover_codes(self):
-        for code in ("unknown", "latest", "update", "ahead", "dirty", "error", "disabled", "self", "busy"):
+        for code in ("unknown", "latest", "update", "ahead", "dirty", "blocked", "error", "disabled", "self", "busy"):
             self.assertIn(code, plugin_updater.STATUS_LABELS)
 
 
