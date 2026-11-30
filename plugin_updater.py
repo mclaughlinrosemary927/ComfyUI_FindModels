@@ -55,7 +55,7 @@ STATUS_LABELS = {
     "update": "可更新",
     "ahead": "本地领先",
     "dirty": "有改动",
-    "blocked": "被本地改动挡住",
+    "blocked": "更新受阻",
     "error": "失败",
     "disabled": "已停用",
     "self": "自身",
@@ -554,10 +554,12 @@ def _update_one(
         detail = "、".join(conflicts[:6]) or "未能定位具体文件"
         return {
             "status": "blocked",
-            "status_text": "本地改动挡住更新",
+            # 短词只说明结果，原因在 message 里。行仍带 behind > 0，所以「有更新」
+            # 与红标都会保留：这次装不上不代表它已经是最新的。
+            "status_text": "更新受阻",
             "message": (
-                f"这些文件你有未提交的改动，上游也改了它们：{detail}。"
-                "先把它们提交 / 备份，或用「切换版本」跳到目标版本后再更新"
+                f"这些文件你本地有未提交改动或未跟踪版本，上游也动了它们：{detail}。"
+                "先把它们提交 / 备份 / 挪走，或用「切换版本」跳到目标版本后再更新"
             ),
             "behind": behind,
             "ahead": ahead,
