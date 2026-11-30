@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.46.1`
+> 当前项目版本：`1.47.0`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -194,6 +194,26 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **缺失插件勾选修复与「插件节点更新」板块（1.47.0）**：
+  - 红框缺陷：`wfRows()` 里 `enabled = Boolean(repoUrl) && …`，而「来源未知」的行本来就没有 `repo_url`，
+    复选框因此被 `disabled`；disabled 的 `input` 不派发 click，点击落到行元素只触发「选中行」，
+    表现出来就是「勾不上 → 底部按钮永远灰 → 点安装没反应」。**判据不能只看 `repo_url`**：
+    有 GitHub 备选就说明这一项装得动，勾选动作本身就该等于「采用备选」。
+  - 修法：`wfRows()` 增 `fallback` / `effectiveUrl` / `adopted`，`enabled` 改用 `effectiveUrl`；
+    勾选时若尚无来源就 `wfSetRow(key, { candidate: fallback, checked: true })`，行内渲染「来源：<仓库名>」；
+    `wfInstallChecked` 对「已勾选未采用」的行统一补采用，避免 enabled 与 repoUrl 再次分叉；
+    无候选的行仍锁住，但点行会在状态栏说明原因（不再是无反馈的死区）。
+  - 新板块：序号 2「插件节点更新」，前端为 `puState` / `puRender` / `puRenderSelect` / `puStart` / `puPoll` /
+    `wirePluginUpdates`，样式为 `find_models.css` 的 `fm-pu*`；列宽集中在 `--fm-pu-cols`，窄栏只改这一处变量。
+  - 后端 `plugin_updater.py`：`list_plugins` 纯文件读取（149 个目录 0.45 秒）；`start_job` 起线程跑
+    `check / update / switch / uninstall`，`get_job` 供前端 500ms 轮询；`plugin_refs` 列标签与远端分支。
+  - 硬约束：**只快进、不 reset**（插件目录可能有用户改动）；卸载只改名成 `.disabled`、绝不删除；
+    `resolve_plugin_dir` 拒绝 `../`、子路径与不存在的目录；`SELF_PACKAGE` 不参与更新与卸载；
+    任何 `git fetch` 级别的批量操作必须走 job 轮询，不能同步返回（前端 60 秒超时）。
+  - 验收：`tests/test_plugin_updater.py` 16 项；`scratch/check_plugin_updater.py`（临时 bare 远端 27 项断言：
+    检查 / 可更新识别 / 快进 / 脏跳过 / 切版本 / 停用 / 越界 / 自身）；`scratch/check_plugin_update_panel.py`
+    （8899 实机：板块序号 1-2-3、五列表头、工具条与操作区按钮、选行同步、数据模式、过滤、刷新，
+    以及图 1 那个工作流勾选后底部按钮变「一键安装缺失插件（1）」、行内来源落到 `rgthree-comfy`、预检接口解析通过）。
 - **历史归档清退与二次复查（1.46.1）**：
   - 删除 `.workbuddy/cleanup-archive-2026-11-27.tar.gz`（2.6 MB）。**这是本机唯一一处明文夸克登录态**：
     `_cookie.txt` / `_cookie_fresh.txt` 内含 `ctoken` / `__pus` / `__puus` / `b-user-id` / `grey-id` / `__kp`，

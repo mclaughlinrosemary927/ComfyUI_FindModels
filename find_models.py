@@ -52,7 +52,7 @@ from .workflow_files import (
     read_workflow_json,
     workflow_roots,
 )
-from . import quark_auth_crypto
+from . import plugin_updater, quark_auth_crypto
 
 
 SOURCE_TIMEOUT = aiohttp.ClientTimeout(total=120, connect=20, sock_read=30)
@@ -3340,9 +3340,80 @@ async def install_node_jobs(request: web.Request) -> web.Response:
     )
 
 
+# ---------------------------------------------------------------------------
+# 插件节点更新：扫描 custom_nodes 里的 Git 插件，检查更新、切换版本、改名停用
+#
+# 全部写操作都走「起任务 + 轮询」：`git fetch` 在 100 多个插件上要几分钟，直接同步返回会被
+# 前端 60 秒超时掐断，用户只会看到一句 fetch failed。任务在后台线程里跑，前端按 job id 取进度。
+# ---------------------------------------------------------------------------
+
+
+@PromptServer.instance.routes.get("/findmodels/plugin-updates")
+async def plugin_update_list(request: web.Request) -> web.Response:
+    """首屏清单：只读 .git 里的文本文件，不联网、不跑 git 子进程。"""
+    _bind_request_user(request)
+    try:
+        state = await asyncio.to_thread(plugin_updater.list_plugins, folder_paths)
+    except OSError as error:
+        raise web.HTTPInternalServerError(text=f"读取 custom_nodes 失败：{error}") from error
+    return web.json_response(state)
+
+
+@PromptServer.instance.routes.post("/findmodels/plugin-updates/start")
+async def plugin_update_start(request: web.Request) -> web.Response:
+    """起一个检查 / 更新 / 切换版本 / 卸载任务。
+
+    ``kind`` 与参数：
+    - ``check``：`git fetch` + 比远端，只读
+    - ``update``：`git merge --ff-only`，本地有改动时跳过
+    - ``switch``：`git checkout <ref>`
+    - ``uninstall``：目录改名为 ``X.disabled``，不删文件
+    """
+    _bind_request_user(request)
+    payload = await request.json()
+    kind = str(payload.get("kind") or "").strip().lower()
+    names = [str(item).strip() for item in (payload.get("names") or []) if str(item).strip()]
+    if not names:
+        raise web.HTTPBadRequest(text="缺少要操作的插件目录名")
+    options = {
+        "mirror": str(payload.get("mirror") or "github"),
+        "install_dependencies": bool(payload.get("install_dependencies", True)),
+        "ref": str(payload.get("ref") or ""),
+    }
+    try:
+        job = await asyncio.to_thread(plugin_updater.start_job, folder_paths, kind, names, options)
+    except ValueError as error:
+        raise web.HTTPBadRequest(text=str(error)) from error
+    return web.json_response({"status": "started", "job": job})
+
+
+@PromptServer.instance.routes.get("/findmodels/plugin-updates/job")
+async def plugin_update_job(request: web.Request) -> web.Response:
+    job_id = str(request.query.get("id") or "").strip()
+    if not job_id:
+        raise web.HTTPBadRequest(text="缺少任务 id")
+    job = plugin_updater.get_job(job_id)
+    if job is None:
+        return web.json_response({"status": "missing", "job": None})
+    return web.json_response({"status": job["status"], "job": job})
+
+
+@PromptServer.instance.routes.get("/findmodels/plugin-updates/refs")
+async def plugin_update_refs(request: web.Request) -> web.Response:
+    """可切换的版本清单（标签 + 远端分支），给「切换版本」弹窗用。"""
+    _bind_request_user(request)
+    name = str(request.query.get("name") or "").strip()
+    if not name:
+        raise web.HTTPBadRequest(text="缺少插件目录名")
+    try:
+        refs = await asyncio.to_thread(plugin_updater.plugin_refs, folder_paths, name)
+    except ValueError as error:
+        raise web.HTTPBadRequest(text=str(error)) from error
+    return web.json_response(refs)
+
+
 # 热加载新装插件：同一时刻只允许一个插件在进程里 import（导入会把事件循环占住）
-_ACTIVATION_LOCK = threading.Lock()
-# 已经补挂过 /extensions/<name> 静态目录的插件（启动时只挂一次，新插件要补）
+_ACTIVATION_LOCK = threading.Lock()# 已经补挂过 /extensions/<name> 静态目录的插件（启动时只挂一次，新插件要补）
 _MOUNTED_EXTENSION_DIRS: set[str] = set()
 
 

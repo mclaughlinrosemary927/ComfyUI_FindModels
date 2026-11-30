@@ -572,7 +572,12 @@ async function post(path, body, { timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
 
 async function get(path, { timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
   const response = await api.fetchApi(path, { headers: requestHeaders(), timeoutMs });
-  if (!response.ok) throw new Error(await response.text());
+  if (!response.ok) {
+    // 与 post 保持一致地带状态码：404 说明「前端是新的、后端还是旧的」，要单独解释
+    const error = new Error(await response.text());
+    error.status = response.status;
+    throw error;
+  }
   return response.json();
 }
 
@@ -2456,6 +2461,9 @@ function setActiveTab(panel, tab) {
     wfSyncControls(panel);
     wfRenderAll(panel);
     if (!wfInstall.loaded && !wfInstall.loading && !wfInstall.error) void wfLoadWorkflows();
+    // 插件节点更新清单同理：进页签才读 custom_nodes，读完缓存整轮会话
+    puRender(panel);
+    if (!puState.loaded && !puState.loading) void puLoad(panel, { force: true });
   }
 }
 
@@ -2631,9 +2639,65 @@ function ensurePanel() {
         </div>
         <div class="fm-node-list"></div>
       </section>
+      <section class="fm-block fm-pu" data-pu>
+        <header class="fm-block-head">
+          <span class="fm-block-index" aria-hidden="true">2</span>
+          <div class="fm-block-copy">
+            <strong>插件节点更新</strong>
+            <span>扫描 custom_nodes 里的 Git 插件，检查远端更新、切换版本或停用；卸载只改名不删文件</span>
+          </div>
+          <span class="fm-pu-chip" data-pu-chip>尚未扫描</span>
+        </header>
+        <div class="fm-pu-toolbar">
+          <div class="fm-pu-search">
+            <input type="search" data-pu-search placeholder="按插件名过滤" autocomplete="off">
+            <button type="button" data-pu-search-run>搜索插件</button>
+          </div>
+          <label class="fm-pu-switch"><input type="checkbox" data-pu-only-updates><span>仅显示有更新</span></label>
+          <label class="fm-pu-switch"><input type="checkbox" data-pu-data-mode><span>数据模式</span></label>
+          <div class="fm-pu-tools">
+            <button type="button" data-pu-plan>计划更新</button>
+            <button type="button" data-pu-batch>批量选择更新</button>
+            <button type="button" data-pu-check-current>检查当前插件</button>
+            <button type="button" data-pu-check-all>检查全部更新</button>
+            <button type="button" data-pu-refresh>刷新插件列表</button>
+          </div>
+        </div>
+        <div class="fm-pu-table">
+          <div class="fm-pu-table-head"><span>插件名</span><span>网址</span><span>版本ID</span><span>更新日期</span><span>状态</span></div>
+          <div class="fm-pu-rows" data-pu-rows></div>
+        </div>
+        <div class="fm-pu-ops">
+          <strong class="fm-pu-ops-title">插件操作</strong>
+          <div class="fm-pu-ops-row">
+            <label class="fm-pu-switch"><input type="checkbox" data-pu-deps checked><span>自动安装依赖requirements.txt</span></label>
+            <label class="fm-pu-field"><span>选择插件</span><select data-pu-select></select></label>
+            <label class="fm-pu-field"><span>依赖镜像源</span>
+              <select data-pu-mirror title="只影响这个模块里拉取更新时使用的地址">
+                ${NODE_REPO_MIRRORS.map((mirror) => `<option value="${escapeHtml(mirror.key)}" title="${escapeHtml(mirror.note || mirror.label)}">${escapeHtml(mirror.label === "GitHub 官方" ? "官方" : mirror.label)}</option>`).join("")}
+              </select>
+            </label>
+            <div class="fm-pu-buttons">
+              <button type="button" class="fm-pu-danger" data-pu-uninstall>卸载</button>
+              <button type="button" data-pu-switch>切换版本</button>
+              <button type="button" class="fm-primary" data-pu-update>更新</button>
+            </div>
+          </div>
+        </div>
+        <div class="fm-pu-progress" data-pu-progress hidden>
+          <div class="fm-pu-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="插件更新进度">
+            <i data-pu-progress-fill></i>
+          </div>
+          <em class="fm-pu-progress-percent" data-pu-progress-percent>0%</em>
+        </div>
+        <div class="fm-pu-statusbar">
+          <span class="fm-pu-status" data-pu-status>插件扫描完成</span>
+          <span class="fm-pu-git" data-pu-git></span>
+        </div>
+      </section>
       <section class="fm-wf fm-block" data-wf>
         <header class="fm-wf-head fm-block-head">
-          <span class="fm-block-index" aria-hidden="true">2</span>
+          <span class="fm-block-index" aria-hidden="true">3</span>
           <div class="fm-wf-head-copy fm-block-copy">
             <strong>工作流识别安装</strong>
             <span>选一个已保存的工作流文件，识别它缺失的插件并批量安装；不读也不动当前画布</span>
@@ -4047,6 +4111,8 @@ function ensurePanel() {
   syncNodeToolbar(panel);
   // 缺失节点列表下方的「工作流识别安装」：事件只在这里接一次
   wireWorkflowInstall(panel);
+  // 「插件节点更新」：与「工作流识别安装」并列的独立板块，事件同样只接一次
+  wirePluginUpdates(panel);
   return panel;
 }
 
@@ -4658,9 +4724,16 @@ function wfRows() {
     const checked = typeof runtime.checked === "boolean"
       ? runtime.checked
       : Boolean(candidate) || (nodePackage.status === "pending" && !runtime.assignedTo);
+    // 来源未知但有 GitHub 候选时也允许勾选：勾选动作本身就是「采用这条候选」，
+    // 和行内「备选」按钮走同一条路。以前这里要求 repoUrl 非空，结果来源未知的行
+    // 复选框被 disabled，点在复选框上也只会选中整行，用户看到的就是「勾不上、装不了」。
+    const fallback = !repoUrl && (nodePackage.candidates || []).length
+      ? nodePackage.candidates[0]
+      : null;
+    const effectiveUrl = repoUrl || String(fallback?.repo_url || "");
     // 只有「还没装、有来源、没被人工指派」的行可以勾选；安装中/已完成/已存在都锁住
     const phaseLocked = ["precheck", "installing", "done", "skipped"].includes(runtime.phase);
-    const enabled = Boolean(repoUrl)
+    const enabled = Boolean(effectiveUrl)
       && nodePackage.status !== "installed"
       && !runtime.assignedTo
       && !phaseLocked;
@@ -4676,6 +4749,9 @@ function wfRows() {
       selected: wfInstall.selectedRow === nodePackage.key,
       repo,
       repoUrl,
+      effectiveUrl,
+      fallback,
+      adopted: Boolean(candidate),
       id: String(nodePackage.id || ""),
       known: Boolean(nodePackage.known),
       nodeTypes: (nodePackage.node_types || []).map(String),
@@ -4807,6 +4883,10 @@ function wfRenderMissing(panel) {
            title="GitHub 搜索的候选仓库，采用前请自行确认：${escapeHtml((row.candidates || []).map((item) => item.id).join("、"))}"
          >备选：${escapeHtml(String(row.candidates[0].id || "").split("/").pop() || "")}</button>`
       : "";
+    // 已采用候选的行要把来源摆在明面上：勾选就是采用，用户得能看见自己采用了哪个仓库
+    const source = row.adopted && row.repoUrl
+      ? `<span class="fm-wf-alt is-source" title="当前来源：${escapeHtml(row.repoUrl)}">来源：${escapeHtml(String(row.repoUrl).split("/").filter(Boolean).pop() || "")}</span>`
+      : "";
     return `
     <div class="fm-wf-row${row.selected ? " is-selected" : ""}${row.checked ? " is-checked" : ""}"
          data-wf-row="${escapeHtml(row.key)}" title="${escapeHtml(row.fullTitle)}">
@@ -4816,7 +4896,7 @@ function wfRenderMissing(panel) {
       <div class="fm-wf-row-main">
         <strong>${escapeHtml(row.name)}</strong>
         <em>${escapeHtml(row.sub)}</em>
-        ${alternative}
+        ${source || alternative}
       </div>
       <span class="fm-wf-badge ${row.tone}" title="${escapeHtml(row.statusTitle)}">${escapeHtml(row.label)}</span>
     </div>`;
@@ -4856,6 +4936,9 @@ function wfSyncControls(panel) {
   if (mirror) mirror.value = nodeMirrorKey;
   const toolbarMirror = panel.querySelector("[data-node-mirror]");
   if (toolbarMirror) toolbarMirror.value = nodeMirrorKey;
+  // 「插件节点更新」的镜像下拉与上面共用同一份状态：在哪一处改，另一处跟着动
+  const updateMirror = panel.querySelector("[data-pu-mirror]");
+  if (updateMirror) updateMirror.value = nodeMirrorKey;
 }
 
 function wfRenderAll(panel) {
@@ -5034,7 +5117,20 @@ async function wfWaitJob(jobId, key, timeoutMs = 1800000) {
 
 async function wfInstallChecked(panel) {
   if (!panel || wfInstall.running) return;
-  const targets = wfRows().filter((row) => row.checked && row.enabled);
+  // 来源未知但已勾选的行：批量安装时统一采用候选仓库，不再要求用户回头逐行点「备选」
+  const targets = wfRows()
+    .filter((row) => row.checked && row.enabled)
+    .map((row) => {
+      if (row.repoUrl || !row.fallback) return row;
+      wfSetRow(row.key, { candidate: row.fallback, checked: true, assignedTo: null });
+      return {
+        ...row,
+        repoUrl: String(row.fallback.repo_url || ""),
+        repo: String(row.fallback.id || ""),
+        adopted: true,
+      };
+    })
+    .filter((row) => Boolean(row.repoUrl));
   if (!targets.length) {
     wfSetStatus("没有勾选可安装的插件");
     wfRenderFooter(panel);
@@ -5127,6 +5223,564 @@ async function wfInstallChecked(panel) {
   scheduleScan(0, true);
 }
 
+// ---------------------------------------------------------------------------
+// 插件节点更新：custom_nodes 里的 Git 插件扫描 / 检查 / 更新 / 切换版本 / 停用
+//
+// 所有网络操作（git fetch、merge、checkout）都拆成「起任务 + 轮询」：
+// 一百多个插件逐个 fetch 要几分钟，一次性请求必然撞上前端 60 秒超时。
+// ---------------------------------------------------------------------------
+
+const PU_STATUS_TONE = {
+  unknown: "todo",
+  latest: "ok",
+  update: "warn",
+  ahead: "info",
+  dirty: "warn",
+  error: "err",
+  disabled: "muted",
+  self: "muted",
+  busy: "busy",
+};
+
+const puState = {
+  loaded: false,
+  loading: false,
+  error: "",
+  root: "",
+  plugins: [],
+  keyword: "",
+  onlyUpdates: false,
+  dataMode: false,
+  selected: "",
+  plan: [],
+  running: false,
+  jobId: "",
+  progress: 0,
+  status: "插件扫描完成",
+  gitNote: "",
+  gitTone: "",
+};
+let puTimer = 0;
+let puUninstallTimer = 0;
+
+async function puLoad(panel, { force = false } = {}) {
+  if (puState.loading) return;
+  if (puState.loaded && !force) return;
+  puState.loading = true;
+  puSetStatus(panel, "正在读取插件目录…");
+  try {
+    const data = await get("/findmodels/plugin-updates", { timeoutMs: 30000 });
+    puState.plugins = Array.isArray(data.plugins) ? data.plugins : [];
+    puState.root = String(data.root || "");
+    puState.loaded = true;
+    puState.error = "";
+    puSetStatus(panel, `插件扫描完成 · ${data.count || puState.plugins.length} 个目录，其中 ${data.git_count || 0} 个 Git 仓库`);
+  } catch (error) {
+    // 前端随页面加载就生效、后端要重启才生效：只说「读取失败」会让人以为是目录问题
+    puState.error = error?.status === 404
+      ? "后端还没有插件更新接口：重启 ComfyUI 让 1.47.0 的后端生效"
+      : requestErrorText(error);
+    puState.loaded = false;
+    puSetStatus(panel, puState.error);
+  } finally {
+    puState.loading = false;
+  }
+  puRender(panel);
+}
+
+function puVisiblePlugins() {
+  const keyword = puState.keyword.trim().toLowerCase();
+  return puState.plugins.filter((plugin) => {
+    if (puState.onlyUpdates && !["update", "ahead"].includes(plugin.status)) return false;
+    if (!keyword) return true;
+    return String(plugin.name || "").toLowerCase().includes(keyword)
+      || String(plugin.repo || "").toLowerCase().includes(keyword)
+      || String(plugin.directory || "").toLowerCase().includes(keyword);
+  });
+}
+
+function puSetStatus(panel, text) {
+  puState.status = String(text || "");
+  const slot = panel.querySelector("[data-pu-status]");
+  if (slot) slot.textContent = puState.status;
+}
+
+function puSetGitNote(panel, note, tone = "") {
+  puState.gitNote = String(note || "");
+  puState.gitTone = tone;
+  const slot = panel.querySelector("[data-pu-git]");
+  if (!slot) return;
+  slot.textContent = puState.gitNote;
+  slot.className = `fm-pu-git${tone ? ` is-${tone}` : ""}`;
+}
+
+function puChip(panel, text, tone = "") {
+  const chip = panel.querySelector("[data-pu-chip]");
+  if (!chip) return;
+  chip.textContent = text;
+  chip.className = `fm-pu-chip${tone ? ` is-${tone}` : ""}`;
+}
+
+function puRender(panel) {
+  if (!panel) return;
+  const box = panel.querySelector("[data-pu-rows]");
+  if (!box) return;
+  const rows = puVisiblePlugins();
+  const updates = puState.plugins.filter((plugin) => plugin.status === "update").length;
+  puChip(
+    panel,
+    puState.running
+      ? "任务进行中"
+      : puState.error
+        ? "读取失败"
+        : `${puState.plugins.length} 个插件${updates ? ` · ${updates} 个可更新` : ""}`,
+    puState.running ? "busy" : puState.error ? "warn" : "",
+  );
+
+  if (!puState.plugins.length) {
+    // 首次打开页签时清单还没回来，不能直接说「没有插件」——那会让用户以为扫到了空目录
+    const waiting = puState.loading || (!puState.loaded && !puState.error);
+    box.innerHTML = `<p class="fm-pu-empty">${waiting ? "正在读取…" : (puState.error || "custom_nodes 里没有可列出的插件目录")}</p>`;
+  } else if (!rows.length) {
+    box.innerHTML = '<p class="fm-pu-empty">没有匹配的插件</p>';
+  } else {
+    box.innerHTML = rows.map((plugin) => {
+      const tone = PU_STATUS_TONE[plugin.status] || "todo";
+      const selected = plugin.directory === puState.selected ? " is-selected" : "";
+      const planned = puState.plan.includes(plugin.directory) ? " is-planned" : "";
+      const url = String(plugin.url || "");
+      const detail = puState.dataMode
+        ? `<em>${escapeHtml(plugin.directory || "")}${plugin.branch ? ` · ${escapeHtml(plugin.branch)}` : ""}${plugin.requirements ? " · requirements" : ""}${plugin.self ? " · 自身" : ""}</em>`
+        : "";
+      return `
+      <button type="button" class="fm-pu-row${selected}${planned}" data-pu-row="${escapeHtml(plugin.directory || "")}"
+              title="${escapeHtml([plugin.name, url, plugin.message].filter(Boolean).join(" · "))}">
+        <span class="fm-pu-name"><strong>${escapeHtml(plugin.name || plugin.directory || "")}</strong>${detail}</span>
+        <span class="fm-pu-url" title="${escapeHtml(url)}">${url ? escapeHtml(url.replace(/^https?:\/\/(www\.)?/, "")) : "—"}</span>
+        <span class="fm-pu-ver">${escapeHtml(plugin.version || "未知")}</span>
+        <span class="fm-pu-date">${escapeHtml(plugin.date || "未知")}</span>
+        <span class="fm-pu-state is-${tone}">${escapeHtml(plugin.status_text || "未知")}</span>
+      </button>`;
+    }).join("");
+  }
+  puRenderSelect(panel);
+  puRenderProgress(panel);
+  puSyncButtons(panel);
+}
+
+function puRenderSelect(panel) {
+  const select = panel.querySelector("[data-pu-select]");
+  if (!select) return;
+  const options = [`<option value="">选择插件（${puState.plugins.length}）</option>`]
+    .concat(puState.plugins.map((plugin) => `<option value="${escapeHtml(plugin.directory || "")}">${escapeHtml(plugin.name || plugin.directory || "")}${plugin.disabled ? "（已停用）" : ""}</option>`));
+  select.innerHTML = options.join("");
+  select.value = puState.selected || "";
+}
+
+function puRenderProgress(panel) {
+  const wrap = panel.querySelector("[data-pu-progress]");
+  if (!wrap) return;
+  wrap.hidden = !puState.running;
+  const fill = panel.querySelector("[data-pu-progress-fill]");
+  const percent = panel.querySelector("[data-pu-progress-percent]");
+  const track = panel.querySelector(".fm-pu-progress-track");
+  const value = Math.max(0, Math.min(100, Math.round(Number(puState.progress) || 0)));
+  if (fill) fill.style.width = `${value}%`;
+  if (percent) percent.textContent = `${value}%`;
+  if (track) track.setAttribute("aria-valuenow", String(value));
+}
+
+function puSelectedPlugin() {
+  return puState.plugins.find((plugin) => plugin.directory === puState.selected) || null;
+}
+
+function puSyncButtons(panel) {
+  const plugin = puSelectedPlugin();
+  const blocked = !plugin || puState.running;
+  const selfBlocked = !plugin || plugin.self || plugin.disabled || puState.running;
+  const set = (selector, disabled) => {
+    const button = panel.querySelector(selector);
+    if (button) button.disabled = disabled;
+  };
+  set("[data-pu-update]", selfBlocked);
+  set("[data-pu-switch]", selfBlocked);
+  set("[data-pu-uninstall]", selfBlocked);
+  set("[data-pu-check-current]", blocked);
+  set("[data-pu-check-all]", puState.running);
+  set("[data-pu-refresh]", puState.running);
+  set("[data-pu-plan]", puState.running);
+  set("[data-pu-batch]", puState.running);
+  const deps = panel.querySelector("[data-pu-deps]");
+  if (deps) deps.checked = installDependenciesEnabled(panel);
+  const mirror = panel.querySelector("[data-pu-mirror]");
+  if (mirror) mirror.value = nodeMirrorKey;
+}
+
+function puSelectPlugin(panel, directory) {
+  puState.selected = directory === puState.selected ? "" : directory;
+  puRender(panel);
+}
+
+function puApplyJob(panel, job) {
+  if (!job) return;
+  puState.progress = Number(job.progress) || 0;
+  if (job.message) puSetStatus(panel, job.message);
+  const results = job.results || {};
+  for (const [directory, result] of Object.entries(results)) {
+    const plugin = puState.plugins.find((item) => item.directory === directory);
+    if (!plugin) continue;
+    if (result.version) plugin.version = result.version;
+    if (result.date) plugin.date = result.date;
+    if (result.status) plugin.status = result.status;
+    if (result.status_text) plugin.status_text = result.status_text;
+    plugin.message = result.message || plugin.message || "";
+  }
+  puRender(panel);
+}
+
+async function puPoll(panel, jobId) {
+  window.clearTimeout(puTimer);
+  try {
+    const data = await get(`/findmodels/plugin-updates/job?id=${encodeURIComponent(jobId)}`, { timeoutMs: 20000 });
+    if (data.status === "missing") {
+      puState.running = false;
+      puSetStatus(panel, "任务已过期，请重新操作");
+      puRender(panel);
+      return;
+    }
+    puApplyJob(panel, data.job);
+    if (["queued", "running"].includes(data.status)) {
+      puTimer = window.setTimeout(() => void puPoll(panel, jobId), 500);
+      return;
+    }
+    puState.running = false;
+    puState.jobId = "";
+    const note = String(data.job?.note || "");
+    const failed = data.status === "failed"
+      || Object.values(data.job?.results || {}).some((item) => ["error", "dirty"].includes(item.status));
+    puSetGitNote(panel, note || (data.status === "failed" ? "任务失败" : ""), failed ? "warn" : "ok");
+    puRender(panel);
+    // 卸载会改名，目录清单必须重新读一遍；其余任务把结果留在行里即可
+    if (data.job?.kind === "uninstall") {
+      puState.loaded = false;
+      await puLoad(panel, { force: true });
+    }
+  } catch (error) {
+    puState.running = false;
+    puSetStatus(panel, `获取任务进度失败：${requestErrorText(error)}`);
+    puRender(panel);
+  }
+}
+
+async function puStart(panel, kind, names, extra = {}) {
+  const list = (names || []).filter(Boolean);
+  if (!list.length) {
+    puSetStatus(panel, "先选一个插件，或先勾一批插件");
+    return;
+  }
+  if (puState.running) return;
+  const deps = panel.querySelector("[data-pu-deps]");
+  puState.running = true;
+  puState.progress = 0;
+  puSetGitNote(panel, "");
+  puSetStatus(panel, kind === "check" ? "正在检查远端…" : kind === "update" ? "正在拉取更新…" : kind === "switch" ? "正在切换版本…" : "正在停用…");
+  puRender(panel);
+  try {
+    const response = await post("/findmodels/plugin-updates/start", {
+      kind,
+      names: list,
+      mirror: nodeMirrorKey,
+      install_dependencies: deps ? deps.checked : true,
+      ref: extra.ref || "",
+    }, { timeoutMs: 30000 });
+    puState.jobId = String(response.job?.id || "");
+    if (!puState.jobId) throw new Error("任务未创建");
+    void puPoll(panel, puState.jobId);
+  } catch (error) {
+    puState.running = false;
+    puSetStatus(panel, `任务启动失败：${requestErrorText(error)}`);
+    puRender(panel);
+  }
+}
+
+function puPlanUpdate(panel) {
+  const ready = puState.plugins.filter((plugin) => plugin.status === "update" && !plugin.self && !plugin.disabled);
+  const unknown = puState.plugins.filter((plugin) => ["unknown"].includes(plugin.status) && plugin.git && !plugin.self && !plugin.disabled);
+  puState.plan = ready.map((plugin) => plugin.directory);
+  if (ready.length) {
+    puSetStatus(panel, `计划更新：${ready.length} 个可更新${unknown.length ? `，另有 ${unknown.length} 个状态未知（先点「检查全部更新」）` : ""}`);
+  } else if (unknown.length) {
+    puSetStatus(panel, `计划更新：暂无已知可更新项，${unknown.length} 个插件状态未知，先点「检查全部更新」`);
+  } else {
+    puSetStatus(panel, "计划更新：没有需要更新的插件");
+  }
+  puRender(panel);
+}
+
+function puBatchUpdate(panel) {
+  const planned = puState.plan.filter((directory) => puState.plugins.some((plugin) => plugin.directory === directory));
+  const targets = planned.length
+    ? planned
+    : puState.plugins.filter((plugin) => plugin.status === "update" && !plugin.self && !plugin.disabled).map((plugin) => plugin.directory);
+  if (!targets.length) {
+    puSetStatus(panel, "没有可批量更新的插件：先点「检查全部更新」，或先用「计划更新」挑一批");
+    return;
+  }
+  puSetStatus(panel, `批量更新 ${targets.length} 个插件…`);
+  void puStart(panel, "update", targets);
+}
+
+function puEnsureVersionModal(panel) {
+  let modal = panel.querySelector("[data-pu-version-modal]");
+  if (modal) return modal;
+  modal = document.createElement("div");
+  modal.className = "fm-pu-modal";
+  modal.setAttribute("data-pu-version-modal", "");
+  modal.hidden = true;
+  modal.innerHTML = `
+    <div class="fm-pu-modal-card" role="dialog" aria-modal="true" aria-label="切换插件版本">
+      <header><strong>切换版本</strong><em data-pu-version-name></em></header>
+      <p class="fm-pu-modal-hint">选一个标签 / 分支，或直接填提交哈希。切换后插件停在该版本，重启 ComfyUI 生效。</p>
+      <label class="fm-pu-field"><span>版本</span><input type="text" data-pu-version-input placeholder="例如 v2.1.0 或 a1b2c3d" autocomplete="off"></label>
+      <div class="fm-pu-refs" data-pu-refs></div>
+      <footer>
+        <span class="fm-pu-modal-state" data-pu-version-state></span>
+        <button type="button" data-pu-version-cancel>取消</button>
+        <button type="button" class="fm-primary" data-pu-version-ok disabled>切换</button>
+      </footer>
+    </div>`;
+  panel.appendChild(modal);
+  return modal;
+}
+
+async function puOpenVersions(panel) {
+  const plugin = puSelectedPlugin();
+  if (!plugin) {
+    puSetStatus(panel, "先选一个插件再切换版本");
+    return;
+  }
+  if (plugin.self || plugin.disabled) return;
+  const modal = puEnsureVersionModal(panel);
+  const nameSlot = modal.querySelector("[data-pu-version-name]");
+  const input = modal.querySelector("[data-pu-version-input]");
+  const refsBox = modal.querySelector("[data-pu-refs]");
+  const state = modal.querySelector("[data-pu-version-state]");
+  const ok = modal.querySelector("[data-pu-version-ok]");
+  if (nameSlot) nameSlot.textContent = plugin.name || plugin.directory;
+  if (input) input.value = "";
+  if (refsBox) refsBox.innerHTML = '<span class="fm-pu-ref-hint">正在读取标签…</span>';
+  if (state) state.textContent = "";
+  if (ok) ok.disabled = true;
+  modal.hidden = false;
+  const refreshOk = () => {
+    if (ok) ok.disabled = !String(input?.value || "").trim();
+  };
+  if (input) input.oninput = refreshOk;
+  const choose = (ref) => {
+    if (input) input.value = ref;
+    refreshOk();
+  };
+  modal.dataset.puDirectory = plugin.directory || "";
+  try {
+    const data = await get(`/findmodels/plugin-updates/refs?name=${encodeURIComponent(plugin.directory || "")}`, { timeoutMs: 90000 });
+    const chips = []
+      .concat((data.tags || []).map((ref) => `<button type="button" class="fm-pu-ref" data-pu-ref="${escapeHtml(ref)}">${escapeHtml(ref)}</button>`))
+      .concat((data.branches || []).map((ref) => `<button type="button" class="fm-pu-ref is-branch" data-pu-ref="${escapeHtml(ref)}">${escapeHtml(ref)}</button>`));
+    refsBox.innerHTML = chips.length
+      ? chips.join("")
+      : '<span class="fm-pu-ref-hint">这个仓库没有标签或分支，直接填提交哈希</span>';
+    if (state) state.textContent = `当前 ${data.version || "未知"}${data.branch ? ` · ${data.branch}` : ""}`;
+  } catch (error) {
+    refsBox.innerHTML = `<span class="fm-pu-ref-hint">读取版本失败：${escapeHtml(requestErrorText(error))}</span>`;
+  }
+}
+
+function wirePluginUpdates(panel) {
+  const section = panel.querySelector("[data-pu]");
+  if (!section) return;
+
+  section.querySelector("[data-pu-rows]").onclick = (event) => {
+    const row = event.target.closest("[data-pu-row]");
+    if (!row) return;
+    puSelectPlugin(panel, row.dataset.puRow || "");
+  };
+  const search = section.querySelector("[data-pu-search]");
+  if (search) {
+    // 输入即过滤：搜到的行不用再点一次按钮，按钮只做「立即应用并回报数量」
+    search.oninput = () => {
+      puState.keyword = search.value;
+      puRender(panel);
+    };
+    search.onkeydown = (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        puState.keyword = search.value;
+        puRender(panel);
+        puSetStatus(panel, `筛选「${search.value || "全部"}」：${puVisiblePlugins().length} 个插件`);
+      }
+    };
+  }
+  const searchRun = section.querySelector("[data-pu-search-run]");
+  if (searchRun) {
+    searchRun.onclick = () => {
+      const keyword = String(search?.value || "");
+      puState.keyword = keyword;
+      puRender(panel);
+      puSetStatus(panel, `筛选「${keyword || "全部"}」：${puVisiblePlugins().length} 个插件`);
+    };
+  }
+  const onlyUpdates = section.querySelector("[data-pu-only-updates]");
+  if (onlyUpdates) {
+    onlyUpdates.onchange = () => {
+      puState.onlyUpdates = onlyUpdates.checked;
+      puRender(panel);
+    };
+  }
+  const dataMode = section.querySelector("[data-pu-data-mode]");
+  if (dataMode) {
+    dataMode.onchange = () => {
+      puState.dataMode = dataMode.checked;
+      puRender(panel);
+    };
+  }
+  const select = section.querySelector("[data-pu-select]");
+  if (select) {
+    select.onchange = () => {
+      puState.selected = select.value;
+      puRender(panel);
+    };
+  }
+  const mirror = section.querySelector("[data-pu-mirror]");
+  if (mirror) {
+    mirror.onchange = () => {
+      setNodeMirror(mirror.value);
+      applyMirrorToDom(panel);
+      updateMirrorBadge(panel, { flash: true });
+      wfSyncControls(panel);
+      puSyncButtons(panel);
+    };
+  }
+  const deps = section.querySelector("[data-pu-deps]");
+  if (deps) {
+    deps.onchange = () => {
+      const toolbar = panel.querySelector("[data-install-dependencies]");
+      if (toolbar) toolbar.checked = deps.checked;
+      const wfDeps = panel.querySelector("[data-wf-deps]");
+      if (wfDeps) wfDeps.checked = deps.checked;
+    };
+  }
+
+  const plan = section.querySelector("[data-pu-plan]");
+  if (plan) plan.onclick = () => puPlanUpdate(panel);
+  const batch = section.querySelector("[data-pu-batch]");
+  if (batch) batch.onclick = () => puBatchUpdate(panel);
+  const refresh = section.querySelector("[data-pu-refresh]");
+  if (refresh) {
+    refresh.onclick = () => {
+      puState.plan = [];
+      puState.selected = "";
+      puSetGitNote(panel, "");
+      puState.loaded = false;
+      puSetStatus(panel, "正在刷新插件列表…");
+      void puLoad(panel, { force: true });
+    };
+  }
+  const checkAll = section.querySelector("[data-pu-check-all]");
+  if (checkAll) {
+    checkAll.onclick = () => {
+      const names = puState.plugins
+        .filter((plugin) => plugin.git && !plugin.self && !plugin.disabled)
+        .map((plugin) => plugin.directory);
+      if (!names.length) {
+        puSetStatus(panel, "没有可检查的 Git 插件");
+        return;
+      }
+      void puStart(panel, "check", names);
+    };
+  }
+  const checkCurrent = section.querySelector("[data-pu-check-current]");
+  if (checkCurrent) {
+    checkCurrent.onclick = () => {
+      const plugin = puSelectedPlugin();
+      if (!plugin) {
+        puSetStatus(panel, "先在列表里点一行「选择插件」");
+        return;
+      }
+      void puStart(panel, "check", [plugin.directory]);
+    };
+  }
+  const update = section.querySelector("[data-pu-update]");
+  if (update) {
+    update.onclick = () => {
+      const plugin = puSelectedPlugin();
+      if (!plugin) {
+        puSetStatus(panel, "先在列表里点一行「选择插件」");
+        return;
+      }
+      void puStart(panel, "update", [plugin.directory]);
+    };
+  }
+  const switchButton = section.querySelector("[data-pu-switch]");
+  if (switchButton) switchButton.onclick = () => void puOpenVersions(panel);
+
+  // 卸载 = 改名停用，文件不删。要求点两次：第一次只把按钮切成「确认卸载？」，4 秒后自动收回
+  const uninstall = section.querySelector("[data-pu-uninstall]");
+  if (uninstall) {
+    uninstall.onclick = () => {
+      const plugin = puSelectedPlugin();
+      if (!plugin) {
+        puSetStatus(panel, "先在列表里点一行「选择插件」");
+        return;
+      }
+      if (uninstall.dataset.armed !== "1") {
+        uninstall.dataset.armed = "1";
+        uninstall.textContent = "确认卸载？";
+        uninstall.classList.add("is-armed");
+        puSetStatus(panel, `再次点击「确认卸载？」把 ${plugin.name} 改名成 ${plugin.directory}.disabled（文件保留）`);
+        window.clearTimeout(puUninstallTimer);
+        puUninstallTimer = window.setTimeout(() => {
+          uninstall.dataset.armed = "";
+          uninstall.textContent = "卸载";
+          uninstall.classList.remove("is-armed");
+        }, 4000);
+        return;
+      }
+      uninstall.dataset.armed = "";
+      uninstall.textContent = "卸载";
+      uninstall.classList.remove("is-armed");
+      void puStart(panel, "uninstall", [plugin.directory]);
+    };
+  }
+
+  // 版本弹窗：点遮罩 / 取消都关上；标签点一下就填进输入框
+  panel.addEventListener("click", (event) => {
+    const modal = event.target.closest("[data-pu-version-modal]");
+    if (!modal) return;
+    if (event.target.closest("[data-pu-version-cancel]") || event.target === modal) {
+      modal.hidden = true;
+      return;
+    }
+    const ref = event.target.closest("[data-pu-ref]");
+    if (ref) {
+      const input = modal.querySelector("[data-pu-version-input]");
+      if (input) {
+        input.value = ref.dataset.puRef || "";
+        input.dispatchEvent(new Event("input"));
+      }
+      return;
+    }
+    if (event.target.closest("[data-pu-version-ok]")) {
+      const input = modal.querySelector("[data-pu-version-input]");
+      const value = String(input?.value || "").trim();
+      const directory = String(modal.dataset.puDirectory || "");
+      if (!value || !directory) return;
+      modal.hidden = true;
+      void puStart(panel, "switch", [directory], { ref: value });
+    }
+  });
+}
+
+
 function wireWorkflowInstall(panel) {
   const section = panel.querySelector("[data-wf]");
   if (!section) return;
@@ -5197,15 +5851,36 @@ function wireWorkflowInstall(panel) {
       }
       const check = event.target.closest("[data-wf-check]");
       if (check) {
-        wfSetRow(check.dataset.wfCheck || "", { checked: check.checked });
-        const row = event.target.closest("[data-wf-row]");
-        if (row) row.classList.toggle("is-checked", check.checked);
+        const key = check.dataset.wfCheck || "";
+        const row = wfRows().find((item) => item.key === key);
+        // 来源未知的行：勾选即采用候选仓库。复选框不再是「点了没反应」的死区，
+        // 采用后 repoUrl 就位，后面的预检、安装、进度都走同一条既有链路。
+        if (check.checked && row && !row.repoUrl && row.fallback) {
+          wfSetRow(key, { candidate: row.fallback, checked: true, assignedTo: null });
+          wfSetStatus(`已采用候选来源 ${row.fallback.id}；安装前请确认它确实提供这些节点`);
+          wfRenderMissing(panel);
+          wfRenderFooter(panel);
+          return;
+        }
+        wfSetRow(key, { checked: check.checked });
+        const rowNode = event.target.closest("[data-wf-row]");
+        if (rowNode) rowNode.classList.toggle("is-checked", check.checked);
         wfRenderFooter(panel);
         return;
       }
       const row = event.target.closest("[data-wf-row]");
       if (!row) return;
       const key = row.dataset.wfRow || "";
+      const target = wfRows().find((item) => item.key === key);
+      if (target && !target.enabled) {
+        // 勾不上时要说明为什么，否则用户只能反复点一个没有反馈的方框
+        const reason = target.status === "installed"
+          ? "该插件已安装，不需要再装"
+          : (target.adopted || target.repoUrl)
+            ? "这一项正在安装或已完成，请在下方进度条里看结果"
+            : "没有可用的仓库来源：先在「可用插件列表」里点一个本机插件把它标记为已提供，或用下方自定义链接安装";
+        wfSetStatus(reason);
+      }
       wfInstall.selectedRow = wfInstall.selectedRow === key ? "" : key;
       wfRenderMissing(panel);
       wfHintForSelection(panel);
