@@ -49,6 +49,9 @@ PIP_TIMEOUT = 900
 # fetch 是纯 I/O 等待，天然可并发；8 路是实测拐点（再高会被系统代理与 GitHub 限流拖慢）。
 CHECK_CONCURRENCY = 8
 SELF_PACKAGE = "ComfyUI_FindModels"
+# 「切换版本」列表的提交上限：22 个版本够用，但有的插件有一两千个提交，
+# 全量塞进一个 JSON 既慢又没人会往下翻。超出时后端回 truncated=True，界面说明「仅显示最近 N 个」。
+VERSION_LOG_LIMIT = 200
 # 文件名里的中文 / 空格在默认 core.quotepath=true 下会被写成 "\346\217\220..." 转义串，
 # 既没法回填到界面（用户看到的是乱码），也没法再喂回 git 做逐文件比对。
 # 凡是有路径输出的命令统一关掉 quotepath。
@@ -989,8 +992,110 @@ def _disable_one(directory: Path) -> dict[str, Any]:
     }
 
 
+def _ref_decorations(raw: str) -> list[str]:
+    """把 ``%D`` 的装饰串拆成干净的名字：``HEAD -> main, tag: v1.0`` → ``["main", "v1.0"]``。
+
+    ``origin/HEAD -> origin/main`` 这种指针不是可切换的入口，直接丢掉；
+    ``origin/main`` 与 ``main`` 在界面上是同一处，去重后只留一个。
+    """
+    names: list[str] = []
+    for item in str(raw or "").split(","):
+        name = item.strip()
+        if not name:
+            continue
+        if name.startswith("tag: "):
+            name = name[len("tag: ") :].strip()
+        elif "->" in name:
+            left, _, right = name.partition("->")
+            # 「origin/HEAD -> origin/main」只是个远端指针，不是可切换的入口
+            if left.strip().endswith("HEAD") and left.strip() != "HEAD":
+                continue
+            name = right.strip()
+        name = name.removeprefix("origin/").strip()
+        # 分离 HEAD 状态下 `%D` 会多出一个裸 HEAD，它不是引用名
+        if name and name != "HEAD" and name not in names:
+            names.append(name)
+    return names
+
+
+def _version_rows(
+    directory: Path, git: str, env: dict[str, str], branch: str
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """提交历史（新 → 旧），一行 = 一个可以 checkout 的版本。
+
+    范围取 ``HEAD`` ∪ 上游：往上能回退到旧版本，往下也能看到上游还有哪些新版本——
+    只取 ``HEAD`` 的话，落后时「想切到的那个新版本」根本不在列表里。
+    用 ``%D`` 顺手把标签 / 分支装饰一起取回来，省掉再跑一次 ``for-each-ref`` 并把
+    名字映射回提交的麻烦；``%x1f`` 作分隔符，提交标题里出现什么字符都不会串列。
+    """
+    revs = ["HEAD"]
+    for candidate in (
+        _run(
+            [git, *GIT_SAFE_OPTIONS, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+            directory,
+            env,
+            timeout=30,
+            allow_failure=True,
+        ).strip(),
+        f"origin/{branch}" if branch else "",
+        "origin/HEAD",
+    ):
+        name = str(candidate or "").strip().splitlines()
+        rev = name[-1].strip() if name else ""
+        if not rev or rev == "HEAD":
+            continue
+        if rev in revs:
+            continue
+        exists = _run(
+            [git, *GIT_SAFE_OPTIONS, "rev-parse", "--verify", "--quiet", rev],
+            directory,
+            env,
+            timeout=30,
+            allow_failure=True,
+        ).strip()
+        if exists:
+            revs.append(rev)
+            break
+    rows: list[dict[str, Any]] = []
+    for line in _run(
+        [
+            git,
+            *_PATH_SAFE_OPTIONS,
+            "log",
+            "--date=format:%Y-%m-%d %H:%M",
+            "--pretty=format:%h\x1f%ad\x1f%s\x1f%D",
+            f"-n{VERSION_LOG_LIMIT}",
+            *revs,
+        ],
+        directory,
+        env,
+        timeout=90,
+        allow_failure=True,
+    ).splitlines():
+        parts = line.split("\x1f")
+        if len(parts) < 3 or not parts[0].strip():
+            continue
+        rows.append(
+            {
+                "id": parts[0].strip(),
+                "date": parts[1].strip(),
+                "subject": parts[2].strip(),
+                "refs": _ref_decorations(parts[3] if len(parts) > 3 else ""),
+            }
+        )
+    total_text = _run(
+        [git, *GIT_SAFE_OPTIONS, "rev-list", "--count", *revs],
+        directory,
+        env,
+        timeout=90,
+        allow_failure=True,
+    ).strip()
+    total = int(total_text) if total_text.isdigit() else len(rows)
+    return rows, total, total > len(rows)
+
+
 def plugin_refs(folder_paths_module: Any, directory_name: str) -> dict[str, Any]:
-    """列出可切换的版本：标签 + 远端分支 + 当前分支。"""
+    """列出可切换的版本：提交历史 + 标签 + 远端分支 + 当前分支。"""
     directory = resolve_plugin_dir(folder_paths_module, directory_name)
     root = _comfy_root(folder_paths_module)
     _, git, env = _install_environment(root)
@@ -1018,12 +1123,18 @@ def plugin_refs(folder_paths_module: Any, directory_name: str) -> dict[str, Any]
         ).splitlines()
         if line.strip() and "HEAD" not in line
     ][:40]
+    versions, total, truncated = _version_rows(directory, git, env, branch)
     return {
         "directory": directory.name,
         "branch": branch,
         "version": _short(head),
+        "head": _short(head),
         "tags": tags,
         "branches": sorted(set(branches)),
+        "versions": versions,
+        "total": total,
+        "truncated": truncated,
+        "limit": VERSION_LOG_LIMIT,
     }
 
 
