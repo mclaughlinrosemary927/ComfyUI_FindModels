@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.49.6`
+> 当前项目版本：`1.49.7`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -194,6 +194,15 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **已停用插件点卸载无效（1.49.7）**：
+  - 症状：插件状态是「已停用」时，点「卸载」完全没有反应；即使有反应也只会得到一句「卸载完成：目录已改名为 .disabled」，而磁盘什么都没变。
+  - 根因一（拦截）：`puSyncButtons()` 的 `selfBlocked` 里带了 `plugin.disabled`，停用插件的卸载按钮是真 `disabled`，浏览器对 `disabled` 按钮不派发 click。禁用条件现在只留「自身 / 任务运行中」——`disabled` 不等于不可操作，卸载本身就是把目录改名成 `.disabled`。
+  - 根因二（假成功）：`_disable_one()` 对 `X.disabled` 早退，而 `start_job` 的卸载结束语写死「目录已改名为 .disabled」。现在返回 `already` 标记，结束语按 `already` / 改名数汇总。
+  - 根因三（结论被冲掉）：卸载后 `puPoll` 会强制重读目录，`puLoad` 把状态栏刷成「插件扫描完成 · N 个目录」，刚拿到的卸载结论随即消失。读盘结束必须把 `job.message` 补回去。
+  - 铁律：卸载必须幂等——已停用的目录不能再套一层后缀，只能回报「此前已停用」并给出恢复方式。
+  - 铁律：`puSyncButtons()` 里的禁用条件只允许「自身」「任务运行中」；任何 `disabled` 的按钮都会静默吞掉点击。
+  - 铁律：任务结论写在状态栏，任何后续刷新只要会改状态栏，就必须在刷新后回填结论。
+  - 验收：`tests/test_plugin_updater.py::DisableTests`（幂等 + `already`）、`UninstallUiTests`（5 项源码护栏）、`scratch/probe_uninstall_disabled.py`（8899 实机 22 项）。
 - **切换版本改成提交历史表（1.49.6）**：
   - 数据：`plugin_refs()` 多回 `versions`（`id`/`date`/`subject`/`refs`）+ `total` + `truncated`，范围是 `HEAD` ∪ 上游，`VERSION_LOG_LIMIT=200`。
   - 铁律：`%D` 装饰串只经 `_ref_decorations()` 解析，`origin/HEAD -> ...` 与裸 `HEAD` 必须丢掉，否则列表里会冒出不可切换的假条目。

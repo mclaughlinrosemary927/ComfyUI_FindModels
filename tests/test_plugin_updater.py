@@ -182,6 +182,29 @@ class DisableTests(unittest.TestCase):
             self.assertEqual(result["status"], "disabled")
             self.assertTrue(directory.exists())
 
+    def test_first_disable_is_not_flagged_as_already(self):
+        """新改名的必须 already=False，否则任务结束语会把「改名 1 个」算成「此前已停用」。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "SomePlugin"
+            write(directory / "node.py", "print(1)\n")
+            result = plugin_updater._disable_one(directory)
+            self.assertFalse(result["already"])
+            self.assertIn("已改名为 SomePlugin.disabled", result["message"])
+
+    def test_second_disable_reports_already_and_keeps_name(self):
+        """已停用目录必须幂等成功并说清事实：不能再套一层 .disabled，也不能假装刚改名。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "zhihui_nodes_comfyui.disabled"
+            directory.mkdir()
+            result = plugin_updater._disable_one(directory)
+            self.assertEqual(result["status"], "disabled")
+            self.assertTrue(result["already"])
+            self.assertEqual(result["directory"], "zhihui_nodes_comfyui.disabled")
+            self.assertIn("此前已是停用状态", result["message"])
+            self.assertIn("改回不带 .disabled 的原名即可恢复", result["message"])
+            self.assertTrue(directory.exists())
+            self.assertFalse((Path(tmp) / "zhihui_nodes_comfyui.disabled.disabled").exists())
+
 
 class DirtyAndConflictParsingTests(unittest.TestCase):
     """1.48.0：更新前不再「有改动就跳过」，所以这两段解析必须稳。"""
@@ -959,6 +982,63 @@ class VersionModalUiTests(unittest.TestCase):
         self.assertIn("overflow-y: auto", rows)
         self.assertIn(".fm-pu-ver-row.is-selected", self.css)
         self.assertIn("grid-template-columns: 132px 132px minmax(0, 1fr)", self.css, "三列宽度要与表头一致")
+
+
+class UninstallUiTests(unittest.TestCase):
+    """卸载按钮的可点性契约：停用状态必须能点，否则浏览器不派发 click = 点了没反应。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.js = (ROOT / "web" / "find_models.js").read_text(encoding="utf-8")
+        cls.css = (ROOT / "web" / "find_models.css").read_text(encoding="utf-8")
+
+    def _fn(self, name: str) -> str:
+        start = self.js.index(f"function {name}(")
+        rest = self.js[start + 1 :]
+        keys = ["\nfunction ", "\nasync function "]
+        end = min([rest.index(key) for key in keys if key in rest] or [len(rest)])
+        return self.js[start : start + 1 + end]
+
+    def _uninstall_handler(self) -> str:
+        anchor = 'const uninstall = section.querySelector("[data-pu-uninstall]");'
+        start = self.js.index(anchor)
+        return self.js[start : start + 1600]
+
+    def test_disabled_plugin_keeps_the_uninstall_button_clickable(self):
+        sync = self._fn("puSyncButtons")
+        line = next(
+            (row for row in sync.splitlines() if "const selfBlocked" in row),
+            "",
+        )
+        self.assertTrue(line, "puSyncButtons 里找不到 selfBlocked")
+        self.assertNotIn("plugin.disabled", line, "停用不能作为禁用条件：disabled 按钮不派发 click")
+        self.assertIn("plugin.self", line, "自身仍然要挡住——改名正在运行的模块会当场崩")
+
+    def test_disabled_plugin_skips_the_second_click_confirmation(self):
+        handler = self._uninstall_handler()
+        self.assertIn("if (plugin.disabled)", handler, "已停用要走自己的分支")
+        self.assertIn('puStart(panel, "uninstall"', handler)
+        self.assertIn("puUninstallTimer", handler, "切分支时要把挂着的确认倒计时清掉")
+
+    def test_confirm_text_does_not_stack_another_suffix(self):
+        handler = self._uninstall_handler()
+        self.assertIn("${plugin.directory}.disabled", handler)
+        self.assertNotIn("${plugin.directory}.disabled.disabled", handler)
+
+    def test_uninstall_conclusion_survives_the_forced_reload(self):
+        """卸载后要强制重读目录，puLoad 会把状态栏刷成扫描摘要——结论必须补回去。"""
+        poll = self.js[self.js.index("async function puPoll("):]
+        poll = poll[: poll.index("async function puStart(")]
+        block = poll[poll.index('if (data.job?.kind === "uninstall")'):]
+        self.assertIn("conclusion", block, "要把 job.message 存下来")
+        self.assertIn("puSetStatus(panel, conclusion)", block, "重读结束后补回结论，否则用户只看到「插件扫描完成」")
+        self.assertLess(block.index("await puLoad"), block.index("puSetStatus(panel, conclusion)"), "必须写在重读之后")
+
+    def test_danger_button_has_a_disabled_look(self):
+        self.assertIn(".fm-pu-danger:disabled", self.css, "危险按钮禁用态必须显式配色")
+        block = self.css[self.css.index(".fm-pu-danger:disabled") :]
+        block = block[: block.index("}")]
+        self.assertIn("!important", block, "三处颜色都是 !important，禁用态也得带 !important 才压得住")
 
 
 if __name__ == "__main__":
