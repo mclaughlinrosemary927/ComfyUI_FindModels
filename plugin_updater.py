@@ -419,6 +419,30 @@ def _conflict_files(output: str) -> list[str]:
     return files
 
 
+def _conflict_detail(local_hits: list[str], untracked_hits: list[str], limit: int = 4) -> str:
+    """把两类被挡住的文件分开列，谁都不许被另一类挤掉。
+
+    ``git merge`` 一次能报出两类：先 ``Your local changes to the following files...``
+    再 ``The following untracked working tree files...``。原先 ``conflicts[:6]`` 按原始
+    顺序截断，前几个名额被本地改动占满，屏幕上就只剩「commit or stash」那一半：
+    用户照做清理完，再次更新仍然被未跟踪文件挡住，而提示里连文件名都不见了
+    （本机 ``Goohaitools-comfyui`` 正是 5 个本地改动 + 2 个上游新增同名文件）。
+    """
+    def describe(names: list[str]) -> str:
+        shown = names[:limit]
+        body = "、".join(shown)
+        if len(names) > len(shown):
+            return f"{body} 等 {len(names)} 个"
+        return body
+
+    pieces: list[str] = []
+    if local_hits:
+        pieces.append(f"本地改动 {describe(local_hits)}")
+    if untracked_hits:
+        pieces.append(f"未跟踪同名 {describe(untracked_hits)}")
+    return "；".join(pieces) or "未能定位具体文件"
+
+
 def _last_line(text: str) -> str:
     lines = [line.strip() for line in str(text).splitlines() if line.strip()]
     return lines[-1][:220] if lines else ""
@@ -683,10 +707,14 @@ def _update_one(
             _restore_salvage(directory, backup, salvaged)
             _drop_backup(backup)
         conflicts = _conflict_files(failure) or dirty_before
-        detail = "、".join(conflicts[:6]) or "未能定位具体文件"
         untracked = _untracked_files(directory, git, env)
-        untracked_hits = [name for name in conflicts if name.replace("\\", "/") in untracked]
-        local_hits = [name for name in conflicts if name.replace("\\", "/") not in untracked]
+        untracked_hits = list(
+            dict.fromkeys(name for name in conflicts if name.replace("\\", "/") in untracked)
+        )
+        local_hits = list(
+            dict.fromkeys(name for name in conflicts if name.replace("\\", "/") not in untracked)
+        )
+        detail = _conflict_detail(local_hits, untracked_hits)
         if untracked_hits and local_hits:
             reason = "mixed"
             headline = "这些文件一部分是本地未提交改动，一部分是 Git 没跟踪、上游这次也新增了同名文件："
@@ -975,6 +1003,36 @@ def _run_check_batch(
             pass
 
 
+def _blocked_note(blocked_rows: list[dict[str, Any]]) -> str:
+    """底部提示：三类原因互斥计数，求和必须等于受阻总数。
+
+    「被本地改动挡住」「被同名未跟踪文件挡住」是两件事：前者要用户处理自己的改动，
+    后者多半是覆盖安装留下的副本。但 ``mixed``（同一插件两者都有）原先同时计入两边，
+    底部于是出现 4 + 1 + 1 = 6 却写成「5 个有本地改动、2 个有同名未跟踪文件」——
+    5 + 2 = 7 而受阻只有 6，用户一眼就看出数字对不上，整份报告的可信度当场归零。
+    这里改成三个互斥的桶，任何一行只落进一个桶。
+    """
+    reasons = [str(row.get("blocked_reason") or "") for row in blocked_rows]
+    pure_local = reasons.count("local")
+    pure_untracked = reasons.count("untracked")
+    mixed = reasons.count("mixed")
+    blocked = len(blocked_rows)
+    unknown = blocked - pure_local - pure_untracked - mixed
+    parts: list[str] = []
+    if pure_local:
+        parts.append(f"{pure_local} 个有本地改动")
+    if pure_untracked:
+        parts.append(f"{pure_untracked} 个有同名未跟踪文件")
+    if mixed:
+        parts.append(f"{mixed} 个两者都有")
+    if unknown > 0:
+        # 旧任务结果可能没有 blocked_reason，不能把它算进任何一类里编个数字出来。
+        parts.append(f"{unknown} 个原因未知")
+    if not parts:
+        return f"{blocked} 个插件挡住了更新"
+    return "、".join(parts) + "，挡住了更新"
+
+
 def start_job(
     folder_paths_module: Any,
     kind: str,
@@ -1065,23 +1123,12 @@ def start_job(
             )
             blocked_rows = [value for value in results.values() if value.get("status") == "blocked"]
             blocked = len(blocked_rows)
-            # 「被本地改动挡住」和「被同名未跟踪文件挡住」是两件事：前者要用户处理自己的改动，
-            # 后者多半是覆盖安装留下的副本。混成一句会把什么都没改过的用户送去清理空气。
-            local_blocked = sum(1 for value in blocked_rows if value.get("blocked_reason") in {"local", "mixed"})
-            untracked_blocked = sum(
-                1 for value in blocked_rows if value.get("blocked_reason") in {"untracked", "mixed"}
-            )
             failed = sum(1 for value in results.values() if value.get("status") == "error")
             if kind == "update":
                 if updated and not blocked and not failed:
                     note = "Git拉取成功（最新）"
                 elif blocked:
-                    if local_blocked and untracked_blocked:
-                        note = f"{local_blocked} 个有本地改动、{untracked_blocked} 个有同名未跟踪文件，挡住了更新"
-                    elif untracked_blocked:
-                        note = f"{untracked_blocked} 个插件有同名未跟踪文件挡住了更新"
-                    else:
-                        note = f"{local_blocked or blocked} 个插件有本地改动挡住了更新"
+                    note = _blocked_note(blocked_rows)
                 elif failed:
                     note = "部分插件更新失败"
                 else:
