@@ -27,6 +27,7 @@ from aiohttp import web
 import folder_paths
 from server import PromptServer
 
+from . import plugin_market
 from .model_finder import MODEL_EXTENSIONS, analyze, basename, is_model_name, normalize_path, normalized_stem
 from .node_installer import (
     COMFY_MANAGER_NODE_MAP_URL,
@@ -3388,6 +3389,62 @@ def _plugin_node_index(folder_paths_module: Any) -> dict[str, list[str]]:
     data = {key: sorted(values)[: plugin_updater.NODE_NAME_LIMIT] for key, values in index.items()}
     _PLUGIN_NODE_INDEX.update(stamp=stamp, data=data)
     return dict(data)
+
+
+# --------------------------------------------------------------- 官方插件市场
+# 检索 / 排序 / 分页的实现在 plugin_market.py（纯文件 + 纯数据，可脱离 ComfyUI 单测），
+# 这里只做三件事：拿 user 目录、拿已安装清单、转成 HTTP。
+def _market_user_directory(folder_paths_module: Any) -> Path:
+    """ComfyUI 的用户目录。
+
+    **不能从 custom_nodes 推**：这里的 custom_nodes 是 ReparsePoint（指向 E 盘），
+    它的父目录是数据盘而不是安装目录，Manager 的缓存其实写在安装目录的 ``user/`` 下。
+    优先用 folder_paths 自己给的 user 目录。
+    """
+    getter = getattr(folder_paths_module, "get_user_directory", None)
+    if callable(getter):
+        try:
+            resolved = Path(getter())
+            if str(resolved):
+                return resolved
+        except (OSError, TypeError, ValueError):
+            pass
+    for name in ("user_directory", "base_path"):
+        value = getattr(folder_paths_module, name, None)
+        if not value:
+            continue
+        path = Path(value)
+        return path if name == "user_directory" else path / "user"
+    return Path(__file__).resolve().parents[2] / "user"
+
+
+@PromptServer.instance.routes.get("/findmodels/plugin-market")
+async def plugin_market_list(request: web.Request) -> web.Response:
+    """官方插件市场（ComfyUI-Manager 索引）：分页 + 关键字 + 排序。"""
+    _bind_request_user(request)
+
+    def _int(name: str, default: int) -> int:
+        try:
+            return int(request.query.get(name, "") or default)
+        except (TypeError, ValueError):
+            return default
+
+    user_dir = await asyncio.to_thread(_market_user_directory, folder_paths)
+    installed_state = await asyncio.to_thread(installed_plugins, folder_paths)
+    state = await asyncio.to_thread(
+        plugin_market.plugin_market,
+        user_dir,
+        installed_state["plugins"],
+        str(request.query.get("q") or ""),
+        str(request.query.get("node_search") or "") in {"1", "true", "yes"},
+        str(request.query.get("hide_installed") or "") in {"1", "true", "yes"},
+        "author" if request.query.get("sort") == "author" else "title",
+        "desc" if request.query.get("order") == "desc" else "asc",
+        _int("offset", 0),
+        _int("limit", 300),
+    )
+    state["git_ok"] = shutil.which("git") is not None
+    return web.json_response(state)
 
 
 @PromptServer.instance.routes.get("/findmodels/plugin-updates")

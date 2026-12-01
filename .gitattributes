@@ -1,0 +1,4 @@
+# find_models.js 有 300KB+，正文里有大量中文与模板字符串，git 的自动文本检测会把它
+# 判成二进制：一旦被判成二进制，CRLF 就不再被规范化，`git diff --check` 会把每一行都
+# 报成 trailing whitespace，代码评审时也看不到真实改动。这里显式声明为文本。
+web/find_models.js text eol=crlf

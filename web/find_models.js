@@ -2446,6 +2446,338 @@ function syncSummaryHint(panel, tab) {
   summary.innerHTML = `<span class="fm-summary-ok">✓</span><span>${hint}</span>`;
 }
 
+const MARKET_PAGE_SIZE = 300;
+const MARKET_NODE_LIMIT = 8;
+
+const mkState = {
+  items: [],
+  total: 0,
+  all: 0,
+  hasMore: false,
+  keyword: "",
+  nodeSearch: true,
+  hideInstalled: false,
+  dataMode: false,
+  sort: "title",
+  order: "asc",
+  loading: false,
+  loaded: false,
+  error: "",
+  selected: new Set(),
+  stamp: "",
+  gitOk: true,
+  message: "",
+  bound: false,
+  installs: new Map(),
+  installTimer: 0,
+  searchTimer: 0,
+};
+
+function mkShell(panel) {
+  return panel.querySelector("[data-mk-shell]");
+}
+
+function mkSetStatus(panel, text, tone = "") {
+  const node = panel.querySelector("[data-mk-status]");
+  if (!node) return;
+  node.textContent = text;
+  node.classList.toggle("is-error", tone === "error");
+  node.classList.toggle("is-busy", tone === "busy");
+}
+
+function mkSetChip(panel, text, tone = "") {
+  const chip = panel.querySelector("[data-mk-chip]");
+  if (!chip) return;
+  chip.textContent = text;
+  chip.classList.toggle("is-busy", tone === "busy");
+  chip.classList.toggle("is-warn", tone === "warn");
+}
+
+function mkRowTitle(item) {
+  const parts = [item.title, item.repo ? `仓库：${item.repo}` : "", item.installable ? "" : "不是 GitHub 仓库，只能复制地址手动处理"];
+  if (item.node_count) parts.push(`节点：${item.nodes.join("、")}${item.node_count > item.nodes.length ? " …" : ""}`);
+  if (item.installed) parts.push("已安装");
+  return parts.filter(Boolean).join("\n");
+}
+
+function mkRowHtml(item) {
+  const installed = item.installed ? " is-installed" : "";
+  const selected = mkState.selected.has(item.title) ? " is-selected" : "";
+  const repo = item.repo ? `<em class="fm-mk-repo">${escapeHtml(item.repo)}</em>` : "";
+  return `<div class="fm-mk-row${installed}${selected}" role="row" data-mk-row="${escapeHtml(item.title)}"
+     aria-selected="${mkState.selected.has(item.title) ? "true" : "false"}"
+     title="${escapeHtml(mkRowTitle(item))}">
+     <span class="fm-mk-name"><span class="fm-mk-name-text">${escapeHtml(item.title)}</span>${item.installed ? '<em class="fm-mk-badge">已安装</em>' : ""}</span>
+     <span class="fm-mk-author">${escapeHtml(item.author || "—")}</span>
+     <span class="fm-mk-desc">${escapeHtml(item.description || "—")}${repo}</span>
+   </div>`;
+}
+
+function mkSyncChrome(panel) {
+  const shell = mkShell(panel);
+  if (!shell) return;
+  shell.classList.toggle("is-data-mode", mkState.dataMode);
+  const caret = panel.querySelector("[data-mk-caret]");
+  if (caret) caret.textContent = mkState.order === "desc" ? "▼" : "▲";
+  panel.querySelectorAll("[data-mk-sort]").forEach((button) =>
+    button.classList.toggle("is-active", button.dataset.mkSort === mkState.sort)
+  );
+  const install = panel.querySelector("[data-mk-install]");
+  if (install) {
+    const count = mkState.selected.size;
+    install.disabled = count === 0 || mkState.installs.size > 0;
+    install.textContent = count ? `安装选中插件（${count}）` : "安装选中插件";
+  }
+  const git = panel.querySelector("[data-mk-git]");
+  const gitText = panel.querySelector("[data-mk-git-text]");
+  if (git && gitText) {
+    git.classList.toggle("is-bad", !mkState.gitOk);
+    gitText.textContent = mkState.gitOk ? "Git加载成功（自带Git）" : "未找到 git，安装不可用";
+  }
+  if (!mkState.error && !mkState.installs.size) {
+    const shown = mkState.items.length;
+    const matched = mkState.total;
+    const total = mkState.all || matched;
+    // 有筛选条件时说「匹配」，否则说「已加载」：两种口径混着写，用户分不清是自己搜空了还是没读到索引
+    const filtered = Boolean(mkState.keyword) || mkState.hideInstalled;
+    const label = filtered
+      ? `匹配 ${matched} / 共 ${total} 个插件`
+      : `已加载 ${shown} / ${total} 个插件`;
+    mkSetStatus(
+      panel,
+      mkState.message || (mkState.loaded
+        ? `插件扫描完成 · ${label}${mkState.hasMore ? "，向下滚动继续加载" : ""}`
+        : "插件扫描完成")
+    );
+  }
+  if (mkState.loaded) {
+    mkSetChip(panel, `${mkState.total || mkState.all} 个插件${mkState.stamp ? ` · 索引 ${mkState.stamp}` : ""}`);
+  }
+}
+
+function mkRenderRows(panel, { reset = false } = {}) {
+  const rows = panel.querySelector("[data-mk-rows]");
+  if (!rows) return;
+  if (reset) rows.scrollTop = 0;
+  const html = mkState.items.map(mkRowHtml).join("");
+  if (reset) rows.innerHTML = html;
+  else rows.insertAdjacentHTML("beforeend", html);
+  if (!mkState.items.length) {
+    rows.innerHTML = `<div class="fm-mk-empty">${escapeHtml(mkState.message || "没有匹配的插件：换个关键词，或去掉「屏蔽已安装插件」")}</div>`;
+  }
+}
+
+async function mkLoad(panel, { reset = true } = {}) {
+  if (mkState.loading) return;
+  mkState.loading = true;
+  // 排序箭头、表头高亮都是同步翻的，不能拿它们当「数据到位」的信号；
+  // 外壳上挂 is-loading，渲染完才摘掉，外部脚本与用户看到的是同一时刻的数据。
+  mkShell(panel)?.classList.add("is-loading");
+  const offset = reset ? 0 : mkState.items.length;
+  if (reset) mkSetStatus(panel, "正在读取官方索引…", "busy");
+  const params = new URLSearchParams({
+    q: mkState.keyword,
+    node_search: mkState.nodeSearch ? "1" : "0",
+    hide_installed: mkState.hideInstalled ? "1" : "0",
+    sort: mkState.sort,
+    order: mkState.order,
+    offset: String(offset),
+    limit: String(MARKET_PAGE_SIZE),
+  });
+  try {
+    const data = await get(`/findmodels/plugin-market?${params.toString()}`, { timeoutMs: 30000 });
+    const items = Array.isArray(data.items) ? data.items : [];
+    mkState.items = reset ? items : mkState.items.concat(items);
+    mkState.total = Number(data.total) || 0;
+    mkState.all = Number(data.all) || 0;
+    mkState.hasMore = Boolean(data.has_more);
+    mkState.stamp = String(data.stamp || "");
+    mkState.gitOk = data.git_ok !== false;
+    mkState.message = String(data.message || "");
+    mkState.loaded = true;
+    mkState.error = "";
+    if (reset) mkState.selected.clear();
+    mkRenderRows(panel, { reset });
+    mkSyncChrome(panel);
+  } catch (error) {
+    // 前端随页面加载就生效、后端要重启才生效：只说「读取失败」会让人以为是索引问题
+    mkState.error = error?.status === 404
+      ? "后端还没有插件市场接口：重启 ComfyUI 让新后端生效"
+      : requestErrorText(error);
+    mkSetStatus(panel, mkState.error, "error");
+    mkSetChip(panel, "索引读取失败", "warn");
+  } finally {
+    mkState.loading = false;
+    mkShell(panel)?.classList.remove("is-loading");
+  }
+}
+
+function mkToggleRow(panel, title) {
+  if (!title) return;
+  if (mkState.selected.has(title)) mkState.selected.delete(title);
+  else mkState.selected.add(title);
+  const row = panel.querySelector(`[data-mk-row="${CSS.escape(title)}"]`);
+  if (row) {
+    const active = mkState.selected.has(title);
+    row.classList.toggle("is-selected", active);
+    row.setAttribute("aria-selected", active ? "true" : "false");
+  }
+  mkSyncChrome(panel);
+}
+
+async function mkPollInstalls(panel) {
+  if (!mkState.installs.size) return;
+  try {
+    const data = await get("/findnodes/install/jobs", { timeoutMs: 15000 });
+    const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+    const mine = jobs.filter((job) => mkState.installs.has(job.id));
+    const finished = mine.filter((job) => job.status === "done" || job.status === "error" || job.status === "failed");
+    const running = mine.filter((job) => !finished.includes(job));
+    if (running.length) {
+      const current = running[0];
+      const percent = Math.round(Number(current.progress) || 0);
+      mkSetStatus(panel, `正在安装 ${mkState.installs.get(current.id)} · ${percent}%`, "busy");
+    }
+    finished.forEach((job) => mkState.installs.delete(job.id));
+    if (!mkState.installs.size) {
+      window.clearTimeout(mkState.installTimer);
+      mkState.installTimer = 0;
+      mkSetStatus(panel, "安装任务已结束，正在刷新清单…", "busy");
+      mkState.selected.clear();
+      await mkLoad(panel, { reset: true });
+      return;
+    }
+    mkState.installTimer = window.setTimeout(() => void mkPollInstalls(panel), 1500);
+  } catch (error) {
+    mkState.installTimer = window.setTimeout(() => void mkPollInstalls(panel), 2500);
+  }
+}
+
+async function mkInstall(panel, targets) {
+  const deps = panel.querySelector("[data-mk-deps]")?.checked !== false;
+  const mirror = currentMirror().key;
+  const started = [];
+  const skipped = [];
+  for (const item of targets) {
+    if (!item.installable) {
+      skipped.push(item.title);
+      continue;
+    }
+    try {
+      const response = await post(
+        "/findnodes/install",
+        { package_id: item.title, repo_url: item.reference, install_dependencies: deps, mirror },
+        { timeoutMs: 60000 }
+      );
+      const job = response.job || {};
+      if (job.id) {
+        mkState.installs.set(job.id, item.title);
+        started.push(item.title);
+      }
+    } catch (error) {
+      skipped.push(`${item.title}（${requestErrorText(error)}）`);
+    }
+  }
+  if (skipped.length) {
+    mkSetStatus(panel, `已提交 ${started.length} 个；跳过 ${skipped.length} 个：${skipped.slice(0, 3).join("、")}`, "error");
+  } else {
+    mkSetStatus(panel, `已提交安装 ${started.length} 个插件…`, "busy");
+  }
+  mkSyncChrome(panel);
+  if (mkState.installs.size && !mkState.installTimer) {
+    mkState.installTimer = window.setTimeout(() => void mkPollInstalls(panel), 1200);
+  }
+}
+
+function mkBind(panel) {
+  if (mkState.bound) return;
+  const shell = mkShell(panel);
+  if (!shell) return;
+  mkState.bound = true;
+
+  let searchTimer = 0;
+  panel.querySelector("[data-mk-search]")?.addEventListener("input", (event) => {
+    const value = event.target.value;
+    window.clearTimeout(searchTimer);
+    searchTimer = window.setTimeout(() => {
+      mkState.keyword = value.trim();
+      void mkLoad(panel, { reset: true });
+    }, 300);
+  });
+
+  panel.querySelector("[data-mk-mirror]")?.addEventListener("change", (event) => {
+    setNodeMirror(event.target.value);
+  });
+
+  panel.querySelector("[data-mk-data-mode]")?.addEventListener("change", (event) => {
+    mkState.dataMode = event.target.checked;
+    mkSyncChrome(panel);
+  });
+
+  panel.querySelector("[data-mk-hide-installed]")?.addEventListener("change", (event) => {
+    mkState.hideInstalled = event.target.checked;
+    void mkLoad(panel, { reset: true });
+  });
+
+  panel.querySelector("[data-mk-node-search]")?.addEventListener("change", (event) => {
+    mkState.nodeSearch = event.target.checked;
+    void mkLoad(panel, { reset: true });
+  });
+
+  panel.querySelector("[data-mk-refresh]")?.addEventListener("click", () => {
+    void mkLoad(panel, { reset: true });
+  });
+
+  panel.querySelectorAll("[data-mk-sort]").forEach((button) =>
+    button.addEventListener("click", () => {
+      const target = button.dataset.mkSort;
+      if (mkState.sort === target) mkState.order = mkState.order === "asc" ? "desc" : "asc";
+      else {
+        mkState.sort = target;
+        mkState.order = "asc";
+      }
+      mkSyncChrome(panel);
+      void mkLoad(panel, { reset: true });
+    })
+  );
+
+  panel.querySelector("[data-mk-rows]")?.addEventListener("click", (event) => {
+    const row = event.target.closest("[data-mk-row]");
+    if (!row) return;
+    mkToggleRow(panel, row.dataset.mkRow);
+  });
+
+  panel.querySelector("[data-mk-rows]")?.addEventListener("scroll", (event) => {
+    const box = event.currentTarget;
+    if (!mkState.hasMore || mkState.loading) return;
+    if (box.scrollTop + box.clientHeight < box.scrollHeight - 140) return;
+    void mkLoad(panel, { reset: false });
+  });
+
+  const urlInput = panel.querySelector("[data-mk-url]");
+  const linkButton = panel.querySelector("[data-mk-install-url]");
+  const syncLink = () => {
+    const value = String(urlInput?.value || "").trim();
+    const valid = /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+/i.test(value);
+    if (linkButton) linkButton.disabled = !valid;
+  };
+  urlInput?.addEventListener("input", syncLink);
+  linkButton?.addEventListener("click", () => {
+    const value = String(urlInput?.value || "").trim().replace(/\.git$/i, "").replace(/\/+$/, "");
+    if (!value) return;
+    const title = value.split("/").slice(-2).join("/");
+    void mkInstall(panel, [{ title, reference: value, installable: true }]);
+    if (urlInput) urlInput.value = "";
+    syncLink();
+  });
+
+  panel.querySelector("[data-mk-install]")?.addEventListener("click", () => {
+    const targets = mkState.items.filter((item) => mkState.selected.has(item.title));
+    if (!targets.length) return;
+    void mkInstall(panel, targets);
+  });
+}
+
 function setActiveTab(panel, tab) {
   activeTab = tab;
   panel.querySelectorAll("[data-tab]").forEach((button) =>
@@ -2464,6 +2796,9 @@ function setActiveTab(panel, tab) {
     // 插件节点更新清单同理：进页签才读 custom_nodes，读完缓存整轮会话
     puRender(panel);
     if (!puState.loaded && !puState.loading) void puLoad(panel, { force: true });
+    // 官方插件市场：绑定一次，首次进入页签才读索引（6078 条，别在启动面板时就拉）
+    mkBind(panel);
+    if (!mkState.loaded && !mkState.loading) void mkLoad(panel, { reset: true });
   }
 }
 
@@ -2706,9 +3041,56 @@ function ensurePanel() {
           <span class="fm-pu-git" data-pu-git></span>
         </div>
       </section>
+      <section class="fm-block fm-mk" data-mk>
+        <header class="fm-block-head">
+          <span class="fm-block-index" aria-hidden="true">3</span>
+          <div class="fm-block-copy">
+            <strong>官方插件市场</strong>
+            <span>ComfyUI-Manager 官方索引里的全部插件：按插件名 / 作者 / 简介检索，勾选后直接装进 custom_nodes</span>
+          </div>
+          <span class="fm-mk-chip" data-mk-chip>尚未读取索引</span>
+        </header>
+        <div class="fm-mk-shell" data-mk-shell>
+          <div class="fm-mk-toolbar">
+            <span class="fm-mk-label">搜索插件:</span>
+            <input class="fm-mk-search" type="search" data-mk-search placeholder="输入插件名 / 节点名" autocomplete="off"
+                   title="插件名、作者、简介、仓库名，勾选「增加节点名称搜索」后连节点类名一起搜">
+            <span class="fm-mk-label">镜像:</span>
+            <select class="fm-mk-mirror" data-mk-mirror>
+                ${NODE_REPO_MIRRORS.map((mirror) => `<option value="${escapeHtml(mirror.key)}" title="${escapeHtml(mirror.note || mirror.label)}">${escapeHtml(mirror.label)}</option>`).join("")}
+            </select>
+            <label class="fm-mk-pill" title="在简介后面补上 owner/repo，方便核对装的是哪一个仓库">
+              <input type="checkbox" data-mk-data-mode><i class="fm-mk-pill-dot" aria-hidden="true"></i><span>数据模式</span>
+            </label>
+            <label class="fm-mk-pill" title="已经装到 custom_nodes 的插件不再列出来">
+              <input type="checkbox" data-mk-hide-installed><span>屏蔽已安装插件</span>
+            </label>
+            <button type="button" class="fm-mk-refresh" data-mk-refresh>刷新插件列表</button>
+          </div>
+          <div class="fm-mk-table">
+            <div class="fm-mk-head" role="row">
+              <button type="button" class="fm-mk-sort is-active" data-mk-sort="title">插件名<em data-mk-caret>▲</em></button>
+              <button type="button" class="fm-mk-sort" data-mk-sort="author">作者</button>
+              <span class="fm-mk-head-desc">简介</span>
+            </div>
+            <div class="fm-mk-rows" data-mk-rows role="rowgroup"></div>
+          </div>
+          <div class="fm-mk-actions">
+            <label class="fm-mk-check"><input type="checkbox" data-mk-deps checked><span>自动安装插件依赖requirements.txt</span></label>
+            <label class="fm-mk-check"><input type="checkbox" data-mk-node-search checked><span>增加节点名称搜索</span></label>
+            <input class="fm-mk-url" type="text" data-mk-url placeholder="输入自定义GitHub链接安装插件" spellcheck="false" autocomplete="off">
+            <button type="button" class="fm-mk-link" data-mk-install-url disabled>链接安装插件</button>
+            <button type="button" class="fm-mk-primary" data-mk-install disabled>安装选中插件</button>
+          </div>
+          <div class="fm-mk-statusbar">
+            <span class="fm-mk-status" data-mk-status>插件扫描完成</span>
+            <span class="fm-mk-git" data-mk-git><i aria-hidden="true"></i><span data-mk-git-text>Git 检测中…</span></span>
+          </div>
+        </div>
+      </section>
       <section class="fm-wf fm-block" data-wf>
         <header class="fm-wf-head fm-block-head">
-          <span class="fm-block-index" aria-hidden="true">3</span>
+          <span class="fm-block-index" aria-hidden="true">4</span>
           <div class="fm-wf-head-copy fm-block-copy">
             <strong>工作流识别安装</strong>
             <span>选一个已保存的工作流文件，识别它缺失的插件并批量安装；不读也不动当前画布</span>

@@ -7,7 +7,7 @@
 - 项目名：`ComfyUI_FindModels`
 - GitHub：`https://github.com/mclaughlinrosemary927/ComfyUI_FindModels`
 - 主分支：`main`
-- 版本号：`1.49.9`（`pyproject.toml`）
+- 版本号：`1.50.0`（`pyproject.toml`）
 - 用途：扫描当前 ComfyUI 工作流，识别缺失模型与缺失节点，只显示尚未解决的依赖，并辅助加载、迁移、下载与安装。
 
 ## 模块职责
@@ -37,6 +37,7 @@
 
 ## 版本记录
 
+- `1.50.0`：新增第 3 块「官方插件市场」，把 ComfyUI-Manager 官方索引搬进本面板。① **数据源**：`user/__manager/cache/<hash>_custom-node-list.json`（每刷新一次换一个哈希前缀，只能按 mtime 挑最新）+ 同名 `_extension-node-map.json` 建「仓库 → 节点类名」索引。② **版式**照 Manager 的官方市场复刻：`搜索插件:` + 宽输入 + `镜像:` + 数据模式 / 屏蔽已安装插件（方角胶囊）+ 刷新插件列表；三列表格（插件名带排序箭头 / 作者 / 简介）；底部两个勾选 + 自定义 GitHub 链接安装 + 链接安装插件 + 安装选中插件；状态栏左「插件扫描完成 · 已加载 N / 总数」、右绿点「Git加载成功（自带Git）」。③ **性能**：6078 条一次性下发是 3MB JSON + 上万个 DOM 节点，改成分页 300 条、滚到底再取下一页；过滤 / 排序仍作用在完整集合上（`plugin_market.py`）。④ **交互**：输入 300ms 防抖即筛、点表头切升降序、点行选中后「安装选中插件（N）」启用并复用 `/findnodes/install`；勾「增加节点名称搜索」后才按节点类名命中（实测 `AudioBassTreble` → `Audio General`）。⑤ **铁律**：user 目录**不能**从 `custom_nodes` 推（这里是 ReparsePoint，父目录是数据盘），要走 `folder_paths.get_user_directory()`；`gist.github.com` 不算可安装；排序箭头是同步翻的，判断「数据到位」只认外壳上的 `is-loading`；表头要让出滚动条那 10px，否则三列比数据行整体窄 10px。⑥ **验收**：413 项单测（+26：`MarketIndexTests` / `MarketSearchTests` / `MarketPagingTests` 共 15 项、`MarketBlockUiTests` 11 项）、`scratch/probe_market_board.py`（8899 实机 26 项）。
 - `1.49.9`：给插件更新板块补「彻底删除」，修正「卸载=改名」的误导语义。① **根因**：`kind == "uninstall"` 只调 `_disable_one()`，实现是 `os.rename(dir, dir + ".disabled")`，一个文件都不删；对已经是 `X.disabled` 的目录还走幂等早退，回报「此前已停用、文件原样保留」——用户点多少次都不会有文件消失，观感就是「卸载不掉 / 只停用了」。② **新增 `_purge_one()` + `kind = "purge"`**：先统计文件数与占用，再 `shutil.rmtree` 真删目录，结论写「已彻底删除 X：N 个文件，释放 Z MB」，让用户能核对磁盘；拒绝删除自身（`SELF_PACKAGE`）、拒绝符号链接 / 联接点（rmtree 会顺着删到 `custom_nodes` 之外）。③ **界面**：操作区在「卸载」右侧新增「彻底删除」，同样只被「自身 / 运行中」禁用（已停用目录更要能删），两段确认 + 5 秒收回，第二句明写「不可恢复，只能重装」；任务完成与卸载一样强制重读目录并回填结论。④ **语义锁**：`uninstall` 仍只改名、`purge` 才删文件，单测双向锁死，避免以后又把两者混成一个。⑤ **验收**：385 项单测（+11：`PurgeTests` 6 项 + `PurgeUiTests` 5 项）、`scratch/probe_purge_plugin.py`（8899 实机 12 项，含真删目录与拒绝自身）。
 - `1.49.8`：按「官方插件市场」复刻搜索行，并让搜索真的能按节点名命中。① **版式**：工具条第一行改成 标签「搜索插件」+ 宽输入框（占位符「输入插件名 / 节点名」）+「搜索引擎」下拉 + 数据模式 / 仅显示有更新（胶囊样式）+ 刷新插件列表，第二行留计划更新 / 批量选择更新 / 检查当前插件 / 检查全部更新；去掉「搜索插件」按钮，改成输入即筛 + 400ms 防抖回报「筛选「…」：N 个插件」。② **搜索引擎**：原操作区「依赖镜像源」上移改名，仍是同一个 `data-pu-mirror` 与同一份 `nodeMirrorKey`，面板里不再有两处镜像源控件。③ **节点名搜索**：`_plugin_node_index()` 从运行中的 `NODE_CLASS_MAPPINGS` 反查 `__module__` → 文件路径 → `custom_nodes` 下一级目录，按「注册表条数 + 120 秒」缓存；`list_plugins(node_index=...)` 给每个插件补 `nodes` / `node_count`（上限 `NODE_NAME_LIMIT=200`），前端 `puVisiblePlugins()` 命中插件名 / 目录名 / 仓库名 / 节点名，行 tooltip 列出节点名、数据模式显示节点数。④ **未搬项**：「屏蔽已安装插件」在本面板无意义（149 行全部来自已安装目录，勾上会清空列表），改由「仅显示有更新」承担筛选职责。⑤ **验收**：374 项单测、`scratch/probe_pu_search_row.py`（8899 实机 17 项，含按节点名筛到插件、镜像源唯一性、按钮已移除）。
 - `1.49.7`：修「插件已停用时点卸载无效」。① **拦截**：`puSyncButtons()` 把 `plugin.disabled` 也算进禁用条件，停用插件的「卸载」按钮是真 `disabled`，浏览器不派发 click，表现就是点了毫无反应；禁用条件收敛为「自身 / 任务运行中」。② **幂等**：`_disable_one()` 对已是 `X.disabled` 的目录回 `already: true`，明确「此前已是停用状态（等同已卸载）」并给出恢复方式，不再拼出 `.disabled.disabled`。③ **结论真实**：卸载任务结束语按 `already` 与改名数汇总，「全部此前已停用」不再谎报「已改名为 .disabled」。④ **反馈不丢**：卸载后强制重读目录会把状态栏刷成「插件扫描完成」，现在读盘结束把 `job.message` 补回状态栏。⑤ **交互**：停用插件单击即执行（没有可再改的名字，不再要求二次确认），启用插件保持「确认卸载？」两步；`.fm-pu-danger:disabled` 补显式配色。⑥ **验收**：367 项单测、`scratch/probe_uninstall_disabled.py`（8899 实机 22 项，覆盖启用 / 停用 / 重复卸载三条链路）。
