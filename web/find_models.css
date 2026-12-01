@@ -1391,6 +1391,14 @@
 }
 .fm-pu-buttons button:hover:not(:disabled) { background: #223049 !important; border-color: #4d6a99 !important; }
 .fm-pu-danger { color: #fca5a5 !important; background: #26161a !important; border-color: #7f2f2f !important; }
+/* 三处颜色都是 !important，面板通用的 button:disabled 只降 opacity，压不住它们：
+   占位色要显式给，否则「卸载」被禁用时看着和可点状态一模一样。 */
+.fm-pu-danger:disabled {
+  color: #7a5559 !important;
+  background: #1b1416 !important;
+  border-color: #40262a !important;
+  cursor: not-allowed;
+}
 .fm-pu-danger:hover:not(:disabled) { background: #331a20 !important; border-color: #a33a3a !important; }
 .fm-pu-danger.is-armed { color: #fff !important; background: #b93a46 !important; border-color: #e4515c !important; }
 

@@ -973,12 +973,30 @@ def _switch_one(
 
 
 def _disable_one(directory: Path) -> dict[str, Any]:
-    """改名停用：不删任何文件，改回原名即可恢复。"""
-    if directory.name.lower().endswith(".disabled"):
-        return {"status": "disabled", "status_text": "已停用", "message": "这个目录本来就是停用状态"}
-    target = directory.with_name(f"{directory.name}.disabled")
+    """改名停用：不删任何文件，改回原名即可恢复。
+
+    停用与卸载在这个约定里是同一件事（都靠 ``.disabled`` 后缀让 ComfyUI 不加载），
+    所以对已经是 ``X.disabled`` 的目录必须**幂等成功**：回报「此前就已停用」并带上
+    ``already``，由任务结束语汇总成真实结论。历史上这里只回一句 message，而 ``start_job``
+    的卸载结束语写死「目录已改名为 .disabled」，于是「已停用插件点卸载」得到的是一句
+    自相矛盾的假成功——界面没变化、磁盘没变化、结论却说改好了。
+    """
+    base = directory.name
+    if base.lower().endswith(".disabled"):
+        return {
+            "status": "disabled",
+            "status_text": "已停用",
+            "already": True,
+            "directory": base,
+            "path": str(directory),
+            "message": (
+                f"{base} 此前已是停用状态（等同于已卸载），文件原样保留，"
+                "改回不带 .disabled 的原名即可恢复"
+            ),
+        }
+    target = directory.with_name(f"{base}.disabled")
     if target.exists():
-        target = directory.with_name(f"{directory.name}.disabled-{int(time.time())}")
+        target = directory.with_name(f"{base}.disabled-{int(time.time())}")
     try:
         os.rename(directory, target)
     except OSError as error:
@@ -986,6 +1004,7 @@ def _disable_one(directory: Path) -> dict[str, Any]:
     return {
         "status": "disabled",
         "status_text": "已停用",
+        "already": False,
         "directory": target.name,
         "path": str(target),
         "message": f"已改名为 {target.name}（重启 ComfyUI 后不再加载，改回原名即可恢复）",
@@ -1409,8 +1428,26 @@ def start_job(
                     note = f"共 {pending} 个可更新" if pending else "全部已是最新"
                     message = f"检查完成：{pending} 个可更新"
             elif kind == "uninstall":
-                note = "已停用（文件保留）"
-                message = "卸载完成：目录已改名为 .disabled"
+                already = sum(1 for value in results.values() if value.get("already"))
+                renamed = sum(
+                    1
+                    for value in results.values()
+                    if value.get("status") == "disabled" and not value.get("already")
+                )
+                if already and not renamed and not failed:
+                    note = "此前已停用"
+                    message = f"卸载完成：{already} 个插件此前已是停用状态，文件原样保留"
+                elif renamed:
+                    parts = [f"已改名停用 {renamed} 个"]
+                    if already:
+                        parts.append(f"此前已停用 {already} 个")
+                    if failed:
+                        parts.append(f"失败 {failed} 个")
+                    note = "已停用（文件保留）"
+                    message = "卸载完成：" + "，".join(parts)
+                else:
+                    note = "卸载失败"
+                    message = "卸载失败：没有目录被改名，详情见任务日志"
             else:
                 note = f"已切换：{ref}"
                 message = f"切换完成：{ref}"
