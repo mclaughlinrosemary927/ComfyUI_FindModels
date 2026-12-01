@@ -203,6 +203,122 @@ class NodeIndexTests(unittest.TestCase):
             self.assertEqual(plugin["node_count"], limit + 40, "计数要反映真实数量，不能等于截断后的长度")
 
 
+class PurgeTests(unittest.TestCase):
+    """「卸载」只改名（DisableTests 已锁），真删文件必须走 _purge_one。"""
+
+    def test_purge_really_removes_the_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "SomePlugin"
+            write(directory / "node.py", "print(1)\n")
+            write(directory / ".git" / "config", "[core]\n")
+            result = plugin_updater._purge_one(directory)
+            self.assertEqual(result["status"], "purged")
+            self.assertFalse(directory.exists(), "目录必须真的消失，不能只是改名")
+            self.assertEqual(result["files"], 2)
+            self.assertIn("已彻底删除", result["message"])
+            self.assertIn("释放", result["message"], "结论要给出释放空间，用户才能核对磁盘")
+            self.assertRegex(result["message"], r"释放 \d+(\.\d+)? (B|KB|MB)", "容量要带可读单位")
+
+    def test_purge_reports_freed_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "Big"
+            write(directory / "blob.bin", "x" * 2048)
+            result = plugin_updater._purge_one(directory)
+            self.assertGreaterEqual(result["bytes"], 2048)
+
+    def test_purge_refuses_self(self):
+        """删自己会当场打断模块导入，必须拒绝并给出理由。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "ComfyUI_FindModels"
+            write(directory / "__init__.py", "x = 1\n")
+            result = plugin_updater._purge_one(directory)
+            self.assertEqual(result["status"], "error")
+            self.assertTrue(directory.exists())
+            self.assertIn("自身", result["message"])
+
+    def test_purge_guards_against_links(self):
+        """联接点会让 rmtree 顺着删到 custom_nodes 之外，源码里必须显式判掉。"""
+        source = (ROOT / "plugin_updater.py").read_text(encoding="utf-8")
+        block = source[source.index("def _purge_one("):]
+        block = block[: block.index("def _ref_decorations(")]
+        self.assertIn("is_junction", block, "必须判联接点")
+        self.assertIn("is_symlink", block, "必须判符号链接")
+        self.assertIn("shutil.rmtree", block, "彻底删除靠 rmtree，不是 os.rename")
+
+    def test_uninstall_kind_stays_rename_only(self):
+        """语义锁：uninstall 走 _disable_one，purge 才走 _purge_one。"""
+        source = (ROOT / "plugin_updater.py").read_text(encoding="utf-8")
+        start = source.index('elif kind == "uninstall":')
+        block = source[start : start + 110]
+        self.assertIn("_disable_one", block)
+        self.assertNotIn("_purge_one", block)
+        purge_block = source[source.index('elif kind == "purge":') :][:160]
+        self.assertIn("_purge_one", purge_block)
+
+    def test_purge_kind_is_accepted_by_start_job(self):
+        source = (ROOT / "plugin_updater.py").read_text(encoding="utf-8")
+        start = source.index("if kind not in {")
+        self.assertIn('"purge"', source[start : start + 120], "白名单不放行就会被 ValueError 拦掉")
+
+
+    def test_size_text_switches_unit_by_magnitude(self):
+        """小插件写「0.0 MB」等于没说，必须按量级换单位。"""
+        self.assertEqual(plugin_updater._size_text(512), "512 B")
+        self.assertEqual(plugin_updater._size_text(4096), "4 KB")
+        self.assertEqual(plugin_updater._size_text(5 * 1024 * 1024), "5.0 MB")
+
+    def test_purge_removes_read_only_git_objects(self):
+        """Windows 上 ``.git/objects/**`` 是只读的，直接 rmtree 会 WinError 5。
+
+        探针实测就卡在第一个 object 上，结论报「彻底删除失败：没有目录被删除」——
+        用户看到的是「彻底删除也删不掉」。必须清只读位后重试。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "SomePlugin"
+            obj = directory / ".git" / "objects" / "ab" / "cdef0123"
+            write(obj, "binary-object")
+            os.chmod(obj, 0o444)
+            result = plugin_updater._purge_one(directory)
+            self.assertEqual(result["status"], "purged", result.get("message"))
+            self.assertFalse(directory.exists(), "只读文件也必须删掉")
+
+
+class PurgeUiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.js = (ROOT / "web" / "find_models.js").read_text(encoding="utf-8")
+
+    def test_purge_button_exists_next_to_uninstall(self):
+        self.assertIn("data-pu-purge", self.js)
+        uninstall_at = self.js.index("data-pu-uninstall>卸载<")
+        purge_at = self.js.index("data-pu-purge")
+        self.assertGreater(purge_at, uninstall_at, "彻底删除排在卸载右侧")
+        self.assertLess(purge_at - uninstall_at, 400, "两个按钮必须相邻，别散到别处")
+
+    def test_purge_button_follows_the_same_disable_rule(self):
+        """已停用的插件更要能删：禁用条件只许「自身 / 运行中」。"""
+        start = self.js.index("function puSyncButtons(")
+        block = self.js[start : self.js.index("function ", start + 10)]
+        self.assertIn('set("[data-pu-purge]", selfBlocked)', block)
+        self.assertNotIn("plugin.disabled", block, "disabled 一旦进入禁用条件，按钮变真 disabled，点了没反应")
+
+    def test_purge_needs_two_clicks(self):
+        start = self.js.index('section.querySelector("[data-pu-purge]")')
+        block = self.js[start : start + 1800]
+        self.assertIn("确认彻底删除？", block)
+        self.assertIn('puStart(panel, "purge"', block)
+        self.assertIn("不可恢复", block)
+
+    def test_purge_triggers_the_forced_reload_like_uninstall(self):
+        """删完目录清单必须重读，并把结论补回状态栏，否则只剩「插件扫描完成」。"""
+        start = self.js.index("async function puPoll(")
+        block = self.js[start : self.js.index("async function puStart(", start)]
+        self.assertIn('data.job?.kind === "purge"', block)
+
+    def test_subtitle_explains_the_two_semantics(self):
+        self.assertIn("只改名停用", self.js, "副标题必须说清「卸载」不删文件")
+
+
 class DisableTests(unittest.TestCase):
     def test_rename_keeps_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1104,7 +1220,7 @@ class UninstallUiTests(unittest.TestCase):
         """卸载后要强制重读目录，puLoad 会把状态栏刷成扫描摘要——结论必须补回去。"""
         poll = self.js[self.js.index("async function puPoll("):]
         poll = poll[: poll.index("async function puStart(")]
-        block = poll[poll.index('if (data.job?.kind === "uninstall")'):]
+        block = poll[poll.index('if (data.job?.kind === "uninstall" ||'):]
         self.assertIn("conclusion", block, "要把 job.message 存下来")
         self.assertIn("puSetStatus(panel, conclusion)", block, "重读结束后补回结论，否则用户只看到「插件扫描完成」")
         self.assertLess(block.index("await puLoad"), block.index("puSetStatus(panel, conclusion)"), "必须写在重读之后")

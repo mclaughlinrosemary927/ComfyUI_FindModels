@@ -20,6 +20,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import threading
 import time
 import uuid
@@ -1026,6 +1027,97 @@ def _disable_one(directory: Path) -> dict[str, Any]:
     }
 
 
+def _rmtree_force(target: Path) -> None:
+    """删目录；遇到只读文件先清只读位再重试。
+
+    Windows 上 ``.git/objects/**`` 全是只读，直接 ``shutil.rmtree`` 会抛
+    ``[WinError 5] 拒绝访问`` —— 探针实测就卡在第一个 object 上，结论报「删除失败」，
+    用户看到的是「彻底删除也删不掉」。必须逐个清 ``S_IWRITE`` 后重试。
+    """
+
+    def _retry(func, path, _exc_info) -> None:
+        try:
+            os.chmod(path, stat.S_IWRITE)
+        except OSError:
+            pass
+        func(path)
+
+    try:
+        shutil.rmtree(target, onexc=_retry)  # 3.12+
+    except TypeError:  # pragma: no cover - 3.11 及更早
+        shutil.rmtree(target, onerror=_retry)
+
+
+def _size_text(size: int) -> str:
+    """人看的容量：小于 1 MB 的插件写「0.0 MB」等于没说，按量级换单位。"""
+    if size >= 1024 * 1024:
+        return f"{size / (1024 * 1024):.1f} MB"
+    if size >= 1024:
+        return f"{size / 1024:.0f} KB"
+    return f"{size} B"
+
+
+def _purge_one(directory: Path) -> dict[str, Any]:
+    """彻底删除：真的把目录从磁盘上移除，而不是补一个 ``.disabled`` 后缀。
+
+    ``_disable_one()`` 那条路只改名，文件一个都不会少——用户点十次「卸载」也看不到
+    任何文件消失，于是判断成「卸载不掉 / 只停用了」。要真删必须走这里：先统计文件数
+    与占用，再 ``shutil.rmtree``，并把释放空间写进结论，让用户能核对磁盘变化。
+    """
+    base = directory.name
+    if SELF_PACKAGE.lower() in base.lower():
+        return {
+            "status": "error",
+            "status_text": "拒绝删除",
+            "directory": base,
+            "path": str(directory),
+            "message": "不能删除 FindModels 自身：它正在运行，删掉会当场打断模块导入",
+        }
+    # 联接点 / 符号链接在 resolve 阶段通常已被 resolve_plugin_dir 挡掉；这里再兜一层，
+    # 避免 rmtree 顺着链接把 custom_nodes 之外的真实目录删掉。
+    try:
+        linked = directory.is_symlink() or directory.is_junction()
+    except OSError:
+        linked = False
+    if linked:
+        return {
+            "status": "error",
+            "status_text": "拒绝删除",
+            "directory": base,
+            "path": str(directory),
+            "message": "该目录是符号链接 / 联接点，删除会连带真实目标，请在资源管理器里手工处理",
+        }
+    total_files = 0
+    total_bytes = 0
+    for item in directory.rglob("*"):
+        try:
+            if item.is_file():
+                total_files += 1
+                total_bytes += item.stat().st_size
+        except OSError:
+            continue
+    try:
+        _rmtree_force(directory)
+    except OSError as error:
+        return {
+            "status": "error",
+            "status_text": "删除失败",
+            "directory": base,
+            "path": str(directory),
+            "message": f"删除目录失败：{error}",
+        }
+    freed = _size_text(total_bytes)
+    return {
+        "status": "purged",
+        "status_text": "已删除",
+        "directory": base,
+        "path": str(directory),
+        "files": total_files,
+        "bytes": total_bytes,
+        "message": f"已彻底删除 {base}：{total_files} 个文件，释放 {freed}",
+    }
+
+
 def _ref_decorations(raw: str) -> list[str]:
     """把 ``%D`` 的装饰串拆成干净的名字：``HEAD -> main, tag: v1.0`` → ``["main", "v1.0"]``。
 
@@ -1320,7 +1412,7 @@ def start_job(
 ) -> dict[str, Any]:
     """创建并在后台线程里跑一个插件维护任务，立刻返回任务快照。"""
     _purge_jobs()
-    if kind not in {"check", "update", "switch", "uninstall"}:
+    if kind not in {"check", "update", "switch", "uninstall", "purge"}:
         raise ValueError(f"不支持的任务类型：{kind}")
     options = dict(options or {})
     root = _comfy_root(folder_paths_module)
@@ -1380,6 +1472,8 @@ def start_job(
                         result = {"status": "error", "status_text": "非 Git 目录", "message": "该插件不是 git 仓库，无法检查或更新"}
                     elif kind == "uninstall":
                         result = _disable_one(directory)
+                    elif kind == "purge":
+                        result = _purge_one(directory)
                     elif str(entry.get("name")) == SELF_PACKAGE:
                         result = {"status": "self", "status_text": "自身", "message": "不更新正在运行的插件，请用安装器覆盖安装"}
                     elif kind == "switch":
@@ -1463,6 +1557,22 @@ def start_job(
                 else:
                     note = "卸载失败"
                     message = "卸载失败：没有目录被改名，详情见任务日志"
+            elif kind == "purge":
+                purged = [value for value in results.values() if value.get("status") == "purged"]
+                if purged and not failed:
+                    files = sum(int(value.get("files") or 0) for value in purged)
+                    freed = _size_text(sum(int(value.get("bytes") or 0) for value in purged))
+                    note = "已彻底删除"
+                    message = (
+                        f"彻底删除完成：{len(purged)} 个插件，共 {files} 个文件，"
+                        f"释放 {freed}"
+                    )
+                elif purged:
+                    note = "部分删除"
+                    message = f"部分删除：成功 {len(purged)} 个，失败 {failed} 个，详情见任务日志"
+                else:
+                    note = "删除失败"
+                    message = "彻底删除失败：没有目录被删除，详情见任务日志"
             else:
                 note = f"已切换：{ref}"
                 message = f"切换完成：{ref}"
