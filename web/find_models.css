@@ -1281,8 +1281,16 @@
 }
 .fm-pu-row.is-planned { background: #1c2129 !important; }
 .fm-pu-row.is-planned .fm-pu-name strong { color: #fbbf24; }
-/* 行是 div[role=button]：不可操作的行用 .is-locked 表达，不再依赖 :disabled */
-.fm-pu-row.is-locked { opacity: 0.55; cursor: default; }
+/* 行是 div[role=button]：不可操作的行用 .is-locked 表达，不再依赖 :disabled。
+   1.49.5：原来是 opacity: .55，会把整个格子（含「未知」这类状态文字）一起压到
+   几乎读不出来。改成只给非状态列降灰，状态列保持全不透明。 */
+.fm-pu-row.is-locked { cursor: default; }
+.fm-pu-row.is-locked .fm-pu-name strong,
+.fm-pu-row.is-locked .fm-pu-name em,
+.fm-pu-row.is-locked .fm-pu-url,
+.fm-pu-row.is-locked .fm-pu-ver,
+.fm-pu-row.is-locked .fm-pu-date { color: #7d8694 !important; }
+.fm-pu-row.is-locked .fm-pu-state { opacity: 1; }
 .fm-pu-row:focus-visible { outline: 2px solid #5b8def; outline-offset: -2px; }
 .fm-pu-row.is-busy { background: #1a2436 !important; }
 .fm-pu-row.is-checked { background: #1b2434 !important; }
@@ -1326,9 +1334,12 @@
 .fm-pu-url,
 .fm-pu-ver,
 .fm-pu-date { overflow: hidden; color: #8c96a5; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
-/* 状态列：纯文字（对齐参照样式），不加背景/边框胶囊；「有更新」用红色强调 */
+/* 状态列：纯文字（对齐参照样式），不加背景/边框胶囊；「有更新」用红色强调。
+   justify-self 必须是 stretch：用 start 时格子的宽度由内容决定，长文案既撑不进
+   轨道内、也不会走 text-overflow，只能被 .fm-pu-rows 的 overflow-x: hidden 裁掉。 */
 .fm-pu-state {
-  justify-self: start;
+  min-width: 0;
+  justify-self: stretch;
   padding: 0;
   overflow: hidden;
   color: #c3cbd8;
@@ -1397,9 +1408,13 @@
 }
 .fm-pu-progress-percent { flex: 0 0 34px; color: #9aa5b4; font-size: 10px; text-align: right; }
 
-.fm-pu-statusbar { display: flex; margin-top: 8px; align-items: center; justify-content: space-between; gap: 8px; }
-.fm-pu-status { min-width: 0; color: #8c96a5; font-size: 11px; line-height: 1.4; }
-.fm-pu-git { flex: 0 0 auto; color: #86efac; font-size: 11px; }
+/* 底部状态栏：左侧是任务结论，右侧是任务备注。
+   1.49.5：原来右侧 `flex: 0 0 auto` 不许收缩，长备注（如「4 个有本地改动、1 个有同
+   名未跟踪文件…」）会把左侧「更新完成：成功 0 个，受阻 6 个」压成 0 宽直接消失，
+   自身还会溢出面板被外层裁掉。两侧都允许收缩 + 换行，谁也不遮谁。 */
+.fm-pu-statusbar { display: flex; margin-top: 8px; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 4px 8px; }
+.fm-pu-status { flex: 1 1 auto; min-width: 0; color: #8c96a5; font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }
+.fm-pu-git { flex: 0 1 auto; min-width: 0; max-width: 100%; color: #86efac; font-size: 11px; line-height: 1.4; text-align: right; overflow-wrap: anywhere; }
 .fm-pu-git.is-warn { color: #fcd34d; }
 
 /* 切换版本弹窗：盖在面板之上但仍在页面内，不额外引入第三方对话框 */

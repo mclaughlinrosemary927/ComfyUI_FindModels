@@ -60,12 +60,17 @@ STATUS_LABELS = {
     "update": "可更新",
     "ahead": "本地领先",
     "dirty": "有改动",
-    "blocked": "更新受阻",
+    # 1.49.5：判定被挡住时，仓库的真实状态无法可靠给出（本地改动 / 同名未跟踪文件
+    # 都会让「装不装得上」变成未知），统一报「未知」而不是编一个具体结论。
+    "blocked": "未知",
     "error": "失败",
     "disabled": "已停用",
     "self": "自身",
     "busy": "进行中",
 }
+# 判定不出来的情况只有一个显示词：行状态、底部提示、结果文案共用同一字面量，
+# 避免三处各写一遍之后又漂成三种说法。
+UNKNOWN_TEXT = "未知"
 
 _JOBS: dict[str, dict[str, Any]] = {}
 _JOBS_LOCK = threading.Lock()
@@ -875,7 +880,9 @@ def _update_one(
             "status": "blocked",
             # 短词只说明结果，原因在 message 里。行仍带 behind > 0，所以「有更新」
             # 与红标都会保留：这次装不上不代表它已经是最新的。
-            "status_text": "更新受阻",
+            # 1.49.5：状态一律「未知」。这里能算出 behind，但「这次到底能不能装上」
+            # 取决于本地改动与同名未跟踪文件，属于无法判定的部分，界面不该替用户下结论。
+            "status_text": "未知",
             "message": message,
             "blocked_reason": reason,
             "behind": behind,
@@ -1141,33 +1148,23 @@ def _run_check_batch(
 
 
 def _blocked_note(blocked_rows: list[dict[str, Any]]) -> str:
-    """底部提示：三类原因互斥计数，求和必须等于受阻总数。
+    """底部提示：凡是被挡住，一律只回「未知」，不再回放原因、计数与文件名。
 
-    「被本地改动挡住」「被同名未跟踪文件挡住」是两件事：前者要用户处理自己的改动，
-    后者多半是覆盖安装留下的副本。但 ``mixed``（同一插件两者都有）原先同时计入两边，
-    底部于是出现 4 + 1 + 1 = 6 却写成「5 个有本地改动、2 个有同名未跟踪文件」——
-    5 + 2 = 7 而受阻只有 6，用户一眼就看出数字对不上，整份报告的可信度当场归零。
-    这里改成三个互斥的桶，任何一行只落进一个桶。
+    1.49.3 这里按 ``blocked_reason`` 分桶，报出「4 个有本地改动、1 个有同名未跟踪
+    文件、1 个两者都有」。数字勉强自洽，但结论本身不可靠，界面也不该替用户下判断：
+
+    * 同一行既可能有本地改动、又可能有同名未跟踪文件（``mixed``），归到哪一类都是猜；
+    * 「自动 stash 保留本地改动」会在下一次更新时把这些文件搬走，屏幕上写的原因
+      往往已经过期，用户照着提示去清理会发现自己什么都清不到；
+    * 这句话长 40 多字，而状态栏右侧只有一块固定宽度，长句会溢出面板被裁掉
+      （``.fm-pu-git`` 原来 ``flex: 0 0 auto``），用户连「为什么」都读不全。
+
+    所以按统一规则收敛成两个字：未知。真正的明细仍然逐条写进 ``result["message"]``
+    与任务日志（``job["log"]``），要排查时去那里看，不再占用界面位置。
     """
-    reasons = [str(row.get("blocked_reason") or "") for row in blocked_rows]
-    pure_local = reasons.count("local")
-    pure_untracked = reasons.count("untracked")
-    mixed = reasons.count("mixed")
-    blocked = len(blocked_rows)
-    unknown = blocked - pure_local - pure_untracked - mixed
-    parts: list[str] = []
-    if pure_local:
-        parts.append(f"{pure_local} 个有本地改动")
-    if pure_untracked:
-        parts.append(f"{pure_untracked} 个有同名未跟踪文件")
-    if mixed:
-        parts.append(f"{mixed} 个两者都有")
-    if unknown > 0:
-        # 旧任务结果可能没有 blocked_reason，不能把它算进任何一类里编个数字出来。
-        parts.append(f"{unknown} 个原因未知")
-    if not parts:
-        return f"{blocked} 个插件挡住了更新"
-    return "、".join(parts) + "，挡住了更新"
+    if not blocked_rows:
+        return ""
+    return UNKNOWN_TEXT
 
 
 def start_job(

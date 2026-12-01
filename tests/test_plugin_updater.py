@@ -405,11 +405,14 @@ class UpdateButtonTests(unittest.TestCase):
             "把 status 也塞进判据，会让 blocked/error 的行被误判成「无更新」",
         )
 
-    def test_blocked_status_is_one_short_word(self):
-        self.assertEqual(plugin_updater.STATUS_LABELS.get("blocked"), "更新受阻")
+    def test_blocked_status_reads_unknown(self):
+        """1.49.5：被挡住时「装不装得上」判定不出来，状态词统一是「未知」。"""
+        self.assertEqual(plugin_updater.STATUS_LABELS.get("blocked"), "未知")
+        self.assertEqual(plugin_updater.UNKNOWN_TEXT, "未知")
         source = (ROOT / "plugin_updater.py").read_text(encoding="utf-8")
         body = source[source.index("def _update_one(") : source.index("def _switch_one(")]
-        self.assertIn('"status_text": "更新受阻"', body)
+        self.assertIn('"status_text": "未知"', body)
+        self.assertNotIn('"status_text": "更新受阻"', body, "不要再给用户一个看着像结论的词")
         self.assertIn('"behind": behind', body, "blocked 必须回传落后数，否则前端无法保留「有更新」")
 
 
@@ -559,36 +562,31 @@ class UntrackedFixGuardTests(unittest.TestCase):
             "两种原因混成一句，会把没改过任何东西的用户送去清理空气",
         )
 
-    def test_summary_counts_are_exclusive(self):
+    def test_summary_is_uniform_unknown(self):
+        """1.49.5：底部提示不再分桶报数，任何受阻组合都只回「未知」。
+
+        规则来自用户：有本地改动（4 个）、有同名未跟踪文件（1 个）、两者都有（1 个）
+        这三种情况都不许把实际内容摆出来，统一「未知」。所以这里连数字都要挡死——
+        只要还出现「4 个」「1 个」或者「本地改动」这类词，说明旧文案又回来了。
+        """
         rows = (
             [{"status": "blocked", "blocked_reason": "local"} for _ in range(4)]
             + [{"status": "blocked", "blocked_reason": "untracked"}]
             + [{"status": "blocked", "blocked_reason": "mixed"}]
         )
         note = plugin_updater._blocked_note(rows)
-        self.assertIn("4 个有本地改动", note)
-        self.assertIn("1 个有同名未跟踪文件", note)
-        self.assertIn("1 个两者都有", note)
-        self.assertNotIn("5 个有本地改动", note, "mixed 不能再被算进「有本地改动」")
-        self.assertNotIn("2 个有同名未跟踪文件", note, "mixed 不能再被算进「同名未跟踪文件」")
-        numbers = [int(item) for item in re.findall(r"(\d+) 个", note)]
-        self.assertEqual(sum(numbers), len(rows), "三个桶必须互斥，求和要等于受阻数")
+        self.assertEqual(note, "未知")
+        self.assertNotRegex(note, r"\d", "状态里不许再出现任何计数")
+        for word in ("本地改动", "未跟踪", "两者都有", "挡住了更新", "原因未知"):
+            self.assertNotIn(word, note)
 
-    def test_summary_never_invents_a_reason(self):
-        # 旧任务结果里没有 blocked_reason，不能硬算成「有本地改动」把用户送去清理空气。
+    def test_summary_covers_old_rows_without_reason(self):
+        """旧任务结果没有 blocked_reason，同样只报未知，不许猜成别的类。"""
         note = plugin_updater._blocked_note([{"status": "blocked"}, {"status": "blocked"}])
-        self.assertIn("2 个原因未知", note)
-        self.assertNotIn("本地改动", note)
+        self.assertEqual(note, "未知")
 
-    def test_summary_handles_single_reason(self):
-        self.assertEqual(
-            plugin_updater._blocked_note([{"blocked_reason": "untracked"}]),
-            "1 个有同名未跟踪文件，挡住了更新",
-        )
-        self.assertEqual(
-            plugin_updater._blocked_note([{"blocked_reason": "local"} for _ in range(3)]),
-            "3 个有本地改动，挡住了更新",
-        )
+    def test_summary_empty_when_nothing_blocked(self):
+        self.assertEqual(plugin_updater._blocked_note([]), "")
 
     def test_path_outputs_disable_quotepath(self):
         self.assertIn('"core.quotepath=false"', self._source())
@@ -664,6 +662,12 @@ class PreserveLocalTests(unittest.TestCase):
             self.assertEqual(result["status"], "blocked")
             self.assertEqual(git(local, "log", "-1", "--format=%s").strip(), "v1", "关闭保留时不许动 HEAD")
             self.assertEqual((local / "node.py").read_text(encoding="utf-8"), "print('local-patch')\n")
+        # 1.49.5：被挡住时状态词统一「未知」，但 behind 必须留着（红标与勾选靠它），
+        # 明细只留在 message 里给日志用，界面不渲染。
+        self.assertEqual(result["status_text"], "未知")
+        self.assertEqual(result["blocked_reason"], "local")
+        self.assertGreater(result["behind"], 0)
+        self.assertIn("node.py", result["message"])
 
     def test_untracked_name_clash_still_updates(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -759,6 +763,86 @@ class DirtyFileNameTests(unittest.TestCase):
             write(work / "a.py", "2\n")
             git(work, *ident, "add", ".")
             self.assertEqual(plugin_updater._dirty_files(work, GIT, dict(os.environ)), ["a.py"])
+
+
+class UnknownStatusDisplayTests(unittest.TestCase):
+    """1.49.5：判定不出来时状态统一「未知」，而且这个「未知」不许被样式藏起来。
+
+    两组护栏：
+    * 数据面——blocked 行只能给「未知」，且不许把文件名 / 计数回放进行 tooltip；
+    * 版式面——``.fm-pu-row.is-locked{opacity:.55}`` 会把状态文字一起压暗，
+      ``.fm-pu-git{flex:0 0 auto}`` 会让长备注把左侧结论挤成 0 宽，
+      两者都会让「未知」看着像没显示。
+    """
+
+    def _css(self) -> str:
+        return (ROOT / "web" / "find_models.css").read_text(encoding="utf-8")
+
+    def _js(self) -> str:
+        return (ROOT / "web" / "find_models.js").read_text(encoding="utf-8")
+
+    @staticmethod
+    def _block(source: str, selector: str) -> str:
+        start = source.index(selector)
+        return source[start : source.index("}", start) + 1]
+
+    def test_row_status_is_unknown_when_blocked(self):
+        source = self._js()
+        self.assertIn(
+            'const unknownState = plugin.status === "blocked";',
+            source,
+            "后端文案之外还要有前端兜底：旧任务结果里的 status_text 可能是过期说法",
+        )
+        self.assertIn('unknownState ? "未知" : (plugin.status_text || "未知")', source)
+
+    def test_blocked_row_never_echoes_file_names(self):
+        source = self._js()
+        start = source.index('title="${escapeHtml([plugin.name, url, statusText')
+        title = source[start : source.index(">", start)]
+        self.assertIn('unknownState ? "" : plugin.message', title, "被挡住的行不许把明细塞回 title")
+        self.assertNotIn(
+            "[plugin.name, url, statusText, lagNote, plugin.message, dirtyNote]",
+            title,
+            "这就是旧写法：blocked 行会原样回放「本地改动 …；未跟踪同名 …」",
+        )
+        self.assertIn(
+            "!unknownState && (plugin.dirty_files || []).length",
+            source,
+            "本地改动清单同样要挡掉，规则的第二种情况",
+        )
+
+    def test_locked_rows_do_not_dim_the_status_cell(self):
+        css = self._css()
+        block = self._block(css, ".fm-pu-row.is-locked {")
+        self.assertNotIn("opacity", block, "整行降透明度会把「未知」一起压到读不出来")
+        self.assertIn(
+            ".fm-pu-row.is-locked .fm-pu-state { opacity: 1; }",
+            css,
+            "状态格必须显式恢复全不透明，不能跟着整行灰",
+        )
+
+    def test_status_cell_shrinks_into_its_track(self):
+        # 换行锚定，避免匹配到 `.fm-pu-row.is-locked .fm-pu-state {` 这条子规则
+        block = self._block(self._css(), "\n.fm-pu-state {")
+        self.assertIn(
+            "justify-self: stretch",
+            block,
+            "justify-self:start 时格子按内容定宽，超宽会被 .fm-pu-rows 的 overflow-x 裁掉",
+        )
+        self.assertIn("min-width: 0", block)
+        self.assertIn("text-overflow: ellipsis", block)
+
+    def test_statusbar_never_crushes_a_side(self):
+        css = self._css()
+        self.assertIn(
+            "flex-wrap: wrap",
+            self._block(css, ".fm-pu-statusbar {"),
+            "单一 flex 行放不下时长备注会溢出面板被裁",
+        )
+        git_note = self._block(css, ".fm-pu-git {")
+        self.assertNotIn("flex: 0 0 auto", git_note, "不许收缩就会把左侧「更新完成…」挤成 0 宽")
+        self.assertIn("overflow-wrap: anywhere", git_note)
+        self.assertIn("flex: 1 1 auto", self._block(css, ".fm-pu-status {"))
 
 
 if __name__ == "__main__":

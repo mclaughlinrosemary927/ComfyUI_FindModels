@@ -5419,10 +5419,14 @@ function puRender(panel) {
       const detail = puState.dataMode
         ? `<em>${escapeHtml(plugin.directory || "")}${plugin.branch ? ` · ${escapeHtml(plugin.branch)}` : ""}${plugin.requirements ? " · requirements" : ""}${plugin.self ? " · 自身" : ""}</em>`
         : "";
-      const dirtyNote = (plugin.dirty_files || []).length
+      // 1.49.5：被挡住的行只报「未知」。本地改动 / 同名未跟踪文件让「这次能不能装上」
+      // 无法判定，界面不再回放具体文件名与计数——明细留在任务结果与日志里，
+      // 既不给用户过期结论，也不会把状态列挤成省略号。
+      const unknownState = plugin.status === "blocked";
+      const dirtyNote = !unknownState && (plugin.dirty_files || []).length
         ? `本地改动：${plugin.dirty_files.slice(0, 4).join("、")}`
         : "";
-      const statusText = busy ? "更新中…" : (plugin.status_text || "未知");
+      const statusText = busy ? "更新中…" : (unknownState ? "未知" : (plugin.status_text || "未知"));
       // 状态列按参照样式只留一个短词：落后多少、几个本地改动全部进 tooltip
       const lagNote = Number(plugin.behind) > 0 ? `落后 ${plugin.behind} 个提交` : "";
       const stateTone = busy ? "busy" : tone;
@@ -5438,7 +5442,7 @@ function puRender(panel) {
       <div class="fm-pu-row${selected}${planned}${busy}${checked ? " is-checked" : ""}${updatable ? " is-update" : " is-locked"}"
            role="button" tabindex="0" data-pu-row="${escapeHtml(plugin.directory || "")}"
            aria-disabled="${updatable ? "false" : "true"}"
-           title="${escapeHtml([plugin.name, url, statusText, lagNote, plugin.message, dirtyNote].filter(Boolean).join(" · "))}">
+           title="${escapeHtml([plugin.name, url, statusText, lagNote, unknownState ? "" : plugin.message, dirtyNote].filter(Boolean).join(" · "))}">
         ${mark}
         <span class="fm-pu-name"><strong>${escapeHtml(plugin.name || plugin.directory || "")}</strong>${detail}</span>
         <span class="fm-pu-url" title="${escapeHtml(url)}">${url ? escapeHtml(url) : "—"}</span>
