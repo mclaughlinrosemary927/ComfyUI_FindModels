@@ -2630,14 +2630,32 @@ async function mkPollInstalls(panel) {
   try {
     const data = await get("/findnodes/install/jobs", { timeoutMs: 15000 });
     const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+    // 后端 _run_install_job 的终态只有 completed / failed（INSTALL_FINISHED_STATUSES）；
+    // 这里写成 done / error 时，装成功的任务永远算「还在跑」——状态栏卡在 100%、
+    // installs 清不掉，install.disabled = count === 0 || installs.size > 0 恒为 true，
+    // 选中行再多按钮也是死的，点下去浏览器连 click 都不派发。
+    const seen = new Set(jobs.map((job) => String(job.id)));
+    // 结束超过 30 分钟的任务会被 _purge_install_jobs 回收、ComfyUI 重启也会丢任务表；
+    // 本地还留着这些 id 就永远等不到终态，必须按「服务端查不到 = 已结束」收尾。
+    for (const id of Array.from(mkState.installs.keys())) {
+      if (!seen.has(String(id))) mkState.installs.delete(id);
+    }
     const mine = jobs.filter((job) => mkState.installs.has(job.id));
-    const finished = mine.filter((job) => job.status === "done" || job.status === "error" || job.status === "failed");
-    const running = mine.filter((job) => !finished.includes(job));
+    const finished = mine.filter((job) => job.status === "completed" || job.status === "failed");
+    const running = mine.filter((job) => job.status !== "completed" && job.status !== "failed");
     if (running.length) {
       const current = running[0];
       const percent = Math.round(Number(current.progress) || 0);
       mkSetStatus(panel, `正在安装 ${mkState.installs.get(current.id)} · ${percent}%`, "busy");
     }
+    const failed = finished.filter((job) => job.status === "failed");
+    // 结论要在 mkLoad 之后再写：mkLoad 收尾会用「插件扫描完成」覆盖状态栏
+    const outcome = finished.length
+      ? {
+          text: String(finished[finished.length - 1].message || (failed.length ? "安装结束：有任务失败" : "安装完成")),
+          tone: failed.length ? "error" : "",
+        }
+      : null;
     finished.forEach((job) => mkState.installs.delete(job.id));
     if (!mkState.installs.size) {
       window.clearTimeout(mkState.installTimer);
@@ -2645,6 +2663,7 @@ async function mkPollInstalls(panel) {
       mkSetStatus(panel, "安装任务已结束，正在刷新清单…", "busy");
       mkState.selected.clear();
       await mkLoad(panel, { reset: true });
+      if (outcome) mkSetStatus(panel, outcome.text, outcome.tone);
       return;
     }
     mkState.installTimer = window.setTimeout(() => void mkPollInstalls(panel), 1500);

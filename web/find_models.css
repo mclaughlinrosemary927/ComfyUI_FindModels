@@ -1781,8 +1781,14 @@
 .fm-mk-row:nth-child(even) { background: #232323; }
 .fm-mk-row:hover { background: #2d2d2d; }
 .fm-mk-row.is-installed .fm-mk-name-text { color: #9a9a9a; }
-.fm-mk-row.is-selected { background: #2b3a4d; box-shadow: inset 2px 0 0 var(--fm-mk-accent); }
-.fm-mk-row.is-selected .fm-mk-name-text { color: #eaf3ff; }
+/* 选中态跟本板块的灰阶走：之前是蓝底 #2b3a4d + 亮蓝条，整张表只有这一处带蓝，
+   图2 的配色是纯中性灰，蓝块看着像另一个组件的行串进来。蓝色只留给可点控件
+   （主按钮 / 焦点框 / 胶囊勾选），数据行高亮一律用灰。 */
+.fm-mk-row.is-selected { background: #3a3a3a; box-shadow: inset 2px 0 0 #b0b0b0; }
+.fm-mk-row.is-selected:hover { background: #414141; }
+.fm-mk-row.is-selected .fm-mk-name-text { color: #fff; }
+.fm-mk-row.is-selected .fm-mk-author,
+.fm-mk-row.is-selected .fm-mk-desc { color: #dcdcdc; }
 
 .fm-mk-name {
   display: flex;
