@@ -1441,31 +1441,118 @@
 .fm-pu-modal-card header { display: flex; align-items: baseline; gap: 8px; }
 .fm-pu-modal-card header strong { color: #eef2f8; font-size: 13px; font-weight: 700; }
 .fm-pu-modal-card header em { overflow: hidden; color: #9aa5b4; font-size: 11px; font-style: normal; text-overflow: ellipsis; white-space: nowrap; }
-.fm-pu-modal-hint { margin: 0; color: #8c96a5; font-size: 11px; line-height: 1.5; }
-.fm-pu-modal-card .fm-pu-field { display: grid; gap: 4px; }
-.fm-pu-modal-card .fm-pu-field input {
-  box-sizing: border-box;
-  width: 100%;
-  padding: 5px 8px !important;
-  color: #e5e7eb;
-  background: #0f141a;
-  border: 1px solid #333c48;
+.fm-pu-modal-card.is-versions .fm-pu-modal-state { color: #9aa5b4; }
+.fm-pu-modal-card footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.fm-pu-modal-state { margin-right: auto; min-width: 0; color: #8c96a5; font-size: 10px; line-height: 1.4; overflow-wrap: anywhere; }
+
+/* 版本列表弹窗：一行 = 一个可 checkout 的提交，三列固定（版本ID / 更新日期 / 更新内容）。
+   表头脱离滚动区，行数再多也不会把列名滚走；卡片用 flex 列而不是写死高度，
+   这样 200 行长列表在矮屏上收缩的是中间那块，标题与按钮始终留在原位。 */
+.fm-pu-modal-card.is-versions {
+  width: min(880px, 100%);
+  max-height: min(84vh, 720px);
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  gap: 10px;
+  padding: 16px;
+}
+.fm-pu-modal-card.is-versions header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.fm-pu-modal-card.is-versions header strong { display: flex; flex: 1 1 auto; min-width: 0; align-items: baseline; gap: 4px; overflow: hidden; font-size: 14px; }
+.fm-pu-modal-card.is-versions header em { min-width: 0; max-width: min(420px, 46vw); }
+.fm-pu-modal-x {
+  display: grid;
+  width: 22px;
+  height: 22px;
+  padding: 0 !important;
+  place-items: center;
+  color: #9aa5b4 !important;
+  background: transparent !important;
+  border: 1px solid transparent !important;
   border-radius: 5px;
+  font-size: 15px;
+  line-height: 1;
+}
+.fm-pu-modal-x:hover { color: #eef2f8 !important; background: #232c38 !important; border-color: #3a4351 !important; }
+.fm-pu-ver-meta { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; color: #8c96a5; font-size: 11px; }
+.fm-pu-ver-meta b { color: #dfe6f1; font-weight: 600; }
+.fm-pu-ver-chip {
+  padding: 2px 8px;
+  color: #cfd8e6 !important;
+  background: #1d2530;
+  border: 1px solid #38424f;
+  border-radius: 999px;
   font-size: 11px;
 }
-.fm-pu-refs { display: flex; max-height: 132px; flex-wrap: wrap; gap: 5px; overflow-y: auto; }
-.fm-pu-ref {
-  padding: 2px 7px !important;
-  color: #cfd8e6 !important;
-  background: #1a2130 !important;
-  border: 1px solid #3a4a63 !important;
-  border-radius: 999px;
-  font-size: 10px;
+.fm-pu-ver-table { display: grid; min-height: 0; grid-template-rows: auto minmax(0, 1fr); border: 1px solid #2f3844; border-radius: 8px; overflow: hidden; }
+.fm-pu-ver-head,
+.fm-pu-ver-row { display: grid; grid-template-columns: 132px 132px minmax(0, 1fr); gap: 10px; align-items: center; }
+.fm-pu-ver-head {
+  padding: 7px 12px;
+  color: #9aa5b4;
+  background: #1b2129;
+  border-bottom: 1px solid #2f3844;
+  font-size: 11px;
 }
-.fm-pu-ref.is-branch { color: #bfdbfe !important; border-color: #33507a !important; }
-.fm-pu-ref-hint { color: #8c96a5; font-size: 10px; }
-.fm-pu-modal-card footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
-.fm-pu-modal-state { margin-right: auto; color: #8c96a5; font-size: 10px; }
+.fm-pu-ver-rows { min-height: 0; max-height: 52vh; overflow-y: auto; overscroll-behavior: contain; }
+.fm-pu-ver-rows::-webkit-scrollbar { width: 8px; }
+.fm-pu-ver-rows::-webkit-scrollbar-thumb { background: #39424f; border-radius: 4px; }
+.fm-pu-ver-rows::-webkit-scrollbar-track { background: #10151b; }
+.fm-pu-ver-row {
+  padding: 6px 12px;
+  color: #cfd8e6;
+  border-bottom: 1px solid #1f2630;
+  font-size: 11px;
+  cursor: pointer;
+}
+.fm-pu-ver-row:last-child { border-bottom: 0; }
+.fm-pu-ver-row:hover { background: #1c232d; }
+.fm-pu-ver-row.is-selected { background: #2c3a4d; }
+.fm-pu-ver-row:focus-visible { outline: 1px solid #6863ff; outline-offset: -1px; }
+.fm-pu-ver-id { display: flex; min-width: 0; flex-wrap: wrap; gap: 4px; align-items: center; }
+.fm-pu-ver-id b { color: #e5e7eb; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 600; }
+/* 当前 HEAD 那一行给一条左边色条：图2 靠「当前版本」文字表达，行列很多时更需要视觉锚点 */
+.fm-pu-ver-row.is-current { box-shadow: inset 2px 0 #86efac; }
+.fm-pu-ver-now {
+  padding: 0 5px;
+  color: #86efac;
+  background: #193024;
+  border: 1px solid #2f5c42;
+  border-radius: 4px;
+  font-size: 9px;
+  font-style: normal;
+}
+.fm-pu-ver-ref {
+  padding: 0 5px !important;
+  color: #bfdbfe !important;
+  background: #1a2433 !important;
+  border: 1px solid #33507a !important;
+  border-radius: 999px;
+  font-size: 9px;
+  line-height: 15px;
+}
+.fm-pu-ver-ref:hover { color: #fff !important; background: #26364d !important; }
+.fm-pu-ver-date { color: #9aa5b4; font-size: 11px; white-space: nowrap; }
+.fm-pu-ver-msg { overflow: hidden; color: #cfd8e6; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.fm-pu-ver-row.is-selected .fm-pu-ver-msg { color: #eef2f8; }
+.fm-pu-ver-empty { padding: 22px 12px; color: #8c96a5; font-size: 11px; text-align: center; }
+.fm-pu-ver-empty button { margin-left: 6px; }
+/* 没选中版本时的「切换」必须一眼看出不可点：.fm-primary 的渐变是 !important，
+   面板那条 opacity:.5 的通用规则压不住它，紫色底只要半透明，看起来仍然像能点。 */
+.fm-pu-modal-card .fm-primary:disabled {
+  color: #8c96a5 !important;
+  background: #262e3a !important;
+  border-color: #3a4351 !important;
+  box-shadow: none !important;
+  opacity: 1;
+}
+
+/* 窄屏：三列一起缩，表头和数据行必须用同一套列宽，否则表头比行少一格就对不齐了 */
+@media (max-width: 620px) {
+  .fm-pu-ver-head,
+  .fm-pu-ver-row { grid-template-columns: 100px 100px minmax(0, 1fr); gap: 8px; }
+  .fm-pu-modal-card.is-versions { max-height: 88vh; padding: 12px; }
+  .fm-pu-ver-head { padding: 7px 9px; }
+  .fm-pu-ver-row { padding: 6px 9px; }
+}
 
 /* 窄栏：先收「网址」，再收「更新日期」；工具条与操作按钮整行折下去 */
 @container (max-width: 560px) {

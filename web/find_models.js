@@ -5552,7 +5552,12 @@ function puSyncButtons(panel) {
 }
 
 function puSelectPlugin(panel, directory) {
-  puState.selected = directory === puState.selected ? "" : directory;
+  // 点行 = 选中这一行，再点一次不取消。
+  // 原来的切换语义会把人带进坑里：点第二下把选中清空，紧跟着「切换版本 / 更新」一起变灰，
+  // 看上去就是「点了没反应」（1.49.1 修的就是这类按钮恒灰）。取消选中走「选择插件」下拉的空选项。
+  const next = String(directory || "");
+  if (!next || next === puState.selected) return;
+  puState.selected = next;
   puRender(panel);
 }
 
@@ -5722,11 +5727,19 @@ function puEnsureVersionModal(panel) {
   modal.setAttribute("data-pu-version-modal", "");
   modal.hidden = true;
   modal.innerHTML = `
-    <div class="fm-pu-modal-card" role="dialog" aria-modal="true" aria-label="切换插件版本">
-      <header><strong>切换版本</strong><em data-pu-version-name></em></header>
-      <p class="fm-pu-modal-hint">选一个标签 / 分支，或直接填提交哈希。切换后插件停在该版本，重启 ComfyUI 生效。</p>
-      <label class="fm-pu-field"><span>版本</span><input type="text" data-pu-version-input placeholder="例如 v2.1.0 或 a1b2c3d" autocomplete="off"></label>
-      <div class="fm-pu-refs" data-pu-refs></div>
+    <div class="fm-pu-modal-card is-versions" role="dialog" aria-modal="true" aria-labelledby="fm-pu-ver-title">
+      <header>
+        <strong id="fm-pu-ver-title">选择 <em data-pu-version-name></em> 的版本</strong>
+        <button type="button" class="fm-pu-modal-x" data-pu-version-close aria-label="关闭">×</button>
+      </header>
+      <div class="fm-pu-ver-meta">
+        <span class="fm-pu-ver-plugin">插件：<b data-pu-version-plugin>—</b></span>
+        <span class="fm-pu-ver-chip">当前版本：<b data-pu-version-current>—</b></span>
+      </div>
+      <div class="fm-pu-ver-table">
+        <div class="fm-pu-ver-head"><span>版本ID</span><span>更新日期</span><span>更新内容</span></div>
+        <div class="fm-pu-ver-rows" data-pu-ver-rows role="listbox" aria-label="可切换的版本" tabindex="0"></div>
+      </div>
       <footer>
         <span class="fm-pu-modal-state" data-pu-version-state></span>
         <button type="button" data-pu-version-cancel>取消</button>
@@ -5734,7 +5747,157 @@ function puEnsureVersionModal(panel) {
       </footer>
     </div>`;
   panel.appendChild(modal);
+  // 键盘：↑↓ 在版本之间移动、Enter 直接切、Esc 关窗。图2 那种长列表不给人键盘操作很难用，
+  // 而 div[role=option] 本身不会触发浏览器的默认行为，全部得自己接线。
+  modal.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      modal.hidden = true;
+      return;
+    }
+    const rows = [...modal.querySelectorAll("[data-pu-ver]")];
+    if (!rows.length) return;
+    const current = rows.findIndex((row) => row === document.activeElement);
+    if (event.key === "Enter") {
+      if (current >= 0 || modal.dataset.puSelected) {
+        event.preventDefault();
+        puVerCommit(panel, modal);
+      }
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    let next = current;
+    if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = rows.length - 1;
+    else if (event.key === "ArrowDown") next = current < 0 ? 0 : Math.min(current + 1, rows.length - 1);
+    else next = current <= 0 ? 0 : current - 1;
+    rows[next].focus();
+    puVerSelect(modal, rows[next].dataset.puVer || "", "");
+  });
   return modal;
+}
+
+function puVerSetState(modal, text) {
+  const slot = modal.querySelector("[data-pu-version-state]");
+  if (slot) slot.textContent = text;
+}
+
+// 选中态、当前版本、按钮可用性全在这一个函数里收敛：
+// 散在三个地方各自 setAttribute 的话，键盘移动和鼠标点击迟早会跑出两种状态。
+function puVerSync(modal) {
+  const head = String(modal.dataset.puHead || "");
+  const selected = String(modal.dataset.puSelected || "");
+  const target = String(modal.dataset.puSelectedRef || "");
+  let selectedRow = null;
+  modal.querySelectorAll("[data-pu-ver]").forEach((row) => {
+    const id = String(row.dataset.puVer || "");
+    const hit = Boolean(id) && id === selected;
+    row.classList.toggle("is-selected", hit);
+    row.classList.toggle("is-current", Boolean(head) && id === head);
+    row.setAttribute("aria-selected", hit ? "true" : "false");
+    if (hit) selectedRow = row;
+  });
+  const ok = modal.querySelector("[data-pu-version-ok]");
+  const isCurrent = Boolean(selected) && selected === head;
+  if (ok) ok.disabled = !selected || isCurrent;
+  if (!selected) {
+    puVerSetState(modal, String(modal.dataset.puBaseNote || ""));
+    return;
+  }
+  if (isCurrent) {
+    puVerSetState(modal, "这已经是当前版本");
+    return;
+  }
+  const message = selectedRow ? String(selectedRow.querySelector(".fm-pu-ver-msg")?.textContent || "") : "";
+  puVerSetState(modal, `将切到 ${target || selected}${message ? `：${message}` : ""}`);
+}
+
+function puVerSelect(modal, id, ref) {
+  modal.dataset.puSelected = id || "";
+  modal.dataset.puSelectedRef = ref || "";
+  puVerSync(modal);
+}
+
+function puVerCommit(panel, modal) {
+  const directory = String(modal.dataset.puDirectory || "");
+  const id = String(modal.dataset.puSelected || "");
+  const ref = String(modal.dataset.puSelectedRef || "") || id;
+  if (!directory || !ref) return;
+  if (id && id === String(modal.dataset.puHead || "")) {
+    puVerSetState(modal, "这已经是当前版本");
+    return;
+  }
+  modal.hidden = true;
+  // 分支 / 标签要按名字 checkout（留在分支上），只点行则按提交哈希切（分离 HEAD）
+  void puStart(panel, "switch", [directory], { ref });
+}
+
+function puVerRowHtml(row, head) {
+  const id = String(row.id || "");
+  const refs = Array.isArray(row.refs) ? row.refs.slice(0, 3) : [];
+  const badges = refs
+    .map(
+      (ref) =>
+        `<button type="button" class="fm-pu-ver-ref" data-pu-ver-ref="${escapeHtml(ref)}" data-pu-ver-ref-id="${escapeHtml(id)}" title="切到 ${escapeHtml(ref)}">${escapeHtml(ref)}</button>`,
+    )
+    .join("");
+  const isHead = id && id === head;
+  return `<div class="fm-pu-ver-row" role="option" aria-selected="false" tabindex="-1" data-pu-ver="${escapeHtml(id)}">
+      <span class="fm-pu-ver-id"><b>${escapeHtml(id)}</b>${badges}${isHead ? '<i class="fm-pu-ver-now">当前</i>' : ""}</span>
+      <span class="fm-pu-ver-date">${escapeHtml(row.date || "")}</span>
+      <span class="fm-pu-ver-msg" title="${escapeHtml(row.subject || "")}">${escapeHtml(row.subject || "(无提交说明)")}</span>
+    </div>`;
+}
+
+async function puLoadVersions(panel, modal) {
+  const nameSlot = modal.querySelector("[data-pu-version-name]");
+  const pluginSlot = modal.querySelector("[data-pu-version-plugin]");
+  const currentSlot = modal.querySelector("[data-pu-version-current]");
+  const rowsBox = modal.querySelector("[data-pu-ver-rows]");
+  const ok = modal.querySelector("[data-pu-version-ok]");
+  const directory = String(modal.dataset.puDirectory || "");
+  puVerSelect(modal, "", "");
+  modal.dataset.puHead = "";
+  modal.dataset.puBaseNote = "";
+  if (ok) ok.disabled = true;
+  if (nameSlot) nameSlot.textContent = String(modal.dataset.puName || directory);
+  if (pluginSlot) pluginSlot.textContent = String(modal.dataset.puName || directory);
+  if (currentSlot) currentSlot.textContent = "读取中…";
+  if (rowsBox) {
+    rowsBox.innerHTML = '<div class="fm-pu-ver-empty">正在读取提交历史…</div>';
+  }
+  puVerSetState(modal, "正在读取版本…");
+  try {
+    const data = await get(`/findmodels/plugin-updates/refs?name=${encodeURIComponent(directory)}`, { timeoutMs: 90000 });
+    const head = String(data.version || "");
+    modal.dataset.puHead = head;
+    if (currentSlot) currentSlot.textContent = `${head || "未知"}${data.branch ? ` · ${data.branch}` : ""}`;
+    const versions = Array.isArray(data.versions) ? data.versions : [];
+    const total = Number(data.total || versions.length);
+    if (!versions.length) {
+      if (rowsBox) rowsBox.innerHTML = '<div class="fm-pu-ver-empty">这个仓库没有可切换的提交</div>';
+      modal.dataset.puBaseNote = "没有可切换的版本";
+      puVerSync(modal);
+      return;
+    }
+    if (rowsBox) {
+      rowsBox.innerHTML = versions.map((row) => puVerRowHtml(row, head)).join("");
+      rowsBox.scrollTop = 0;
+    }
+    // 标签 / 分支如果都没挂在最近 200 个提交上，至少别让它们彻底消失
+    const note = data.truncated ? `刷新完成，共 ${total} 个版本，仅显示最近 ${versions.length} 个` : `刷新完成，共 ${total} 个版本`;
+    modal.dataset.puBaseNote = note;
+    puVerSync(modal);
+  } catch (error) {
+    modal.dataset.puBaseNote = "";
+    if (currentSlot) currentSlot.textContent = "未知";
+    if (rowsBox) {
+      rowsBox.innerHTML = `<div class="fm-pu-ver-empty">读取版本失败：${escapeHtml(requestErrorText(error))}
+        <button type="button" data-pu-version-retry>重试</button></div>`;
+    }
+    puVerSetState(modal, "读取版本失败，可重试");
+  }
 }
 
 async function puOpenVersions(panel) {
@@ -5745,38 +5908,12 @@ async function puOpenVersions(panel) {
   }
   if (plugin.self || plugin.disabled) return;
   const modal = puEnsureVersionModal(panel);
-  const nameSlot = modal.querySelector("[data-pu-version-name]");
-  const input = modal.querySelector("[data-pu-version-input]");
-  const refsBox = modal.querySelector("[data-pu-refs]");
-  const state = modal.querySelector("[data-pu-version-state]");
-  const ok = modal.querySelector("[data-pu-version-ok]");
-  if (nameSlot) nameSlot.textContent = plugin.name || plugin.directory;
-  if (input) input.value = "";
-  if (refsBox) refsBox.innerHTML = '<span class="fm-pu-ref-hint">正在读取标签…</span>';
-  if (state) state.textContent = "";
-  if (ok) ok.disabled = true;
-  modal.hidden = false;
-  const refreshOk = () => {
-    if (ok) ok.disabled = !String(input?.value || "").trim();
-  };
-  if (input) input.oninput = refreshOk;
-  const choose = (ref) => {
-    if (input) input.value = ref;
-    refreshOk();
-  };
   modal.dataset.puDirectory = plugin.directory || "";
-  try {
-    const data = await get(`/findmodels/plugin-updates/refs?name=${encodeURIComponent(plugin.directory || "")}`, { timeoutMs: 90000 });
-    const chips = []
-      .concat((data.tags || []).map((ref) => `<button type="button" class="fm-pu-ref" data-pu-ref="${escapeHtml(ref)}">${escapeHtml(ref)}</button>`))
-      .concat((data.branches || []).map((ref) => `<button type="button" class="fm-pu-ref is-branch" data-pu-ref="${escapeHtml(ref)}">${escapeHtml(ref)}</button>`));
-    refsBox.innerHTML = chips.length
-      ? chips.join("")
-      : '<span class="fm-pu-ref-hint">这个仓库没有标签或分支，直接填提交哈希</span>';
-    if (state) state.textContent = `当前 ${data.version || "未知"}${data.branch ? ` · ${data.branch}` : ""}`;
-  } catch (error) {
-    refsBox.innerHTML = `<span class="fm-pu-ref-hint">读取版本失败：${escapeHtml(requestErrorText(error))}</span>`;
-  }
+  modal.dataset.puName = plugin.name || plugin.directory || "";
+  modal.hidden = false;
+  await puLoadVersions(panel, modal);
+  const rowsBox = modal.querySelector("[data-pu-ver-rows]");
+  if (rowsBox) rowsBox.focus();
 }
 
 function wirePluginUpdates(panel) {
@@ -5989,31 +6126,45 @@ function wirePluginUpdates(panel) {
     };
   }
 
-  // 版本弹窗：点遮罩 / 取消都关上；标签点一下就填进输入框
+  // 版本弹窗：点遮罩 / 取消 / ✕ 都关上；行是选择，双击直接切；分支徽章按名字切
   panel.addEventListener("click", (event) => {
     const modal = event.target.closest("[data-pu-version-modal]");
     if (!modal) return;
-    if (event.target.closest("[data-pu-version-cancel]") || event.target === modal) {
+    if (
+      event.target.closest("[data-pu-version-close]") ||
+      event.target.closest("[data-pu-version-cancel]") ||
+      event.target === modal
+    ) {
       modal.hidden = true;
       return;
     }
-    const ref = event.target.closest("[data-pu-ref]");
-    if (ref) {
-      const input = modal.querySelector("[data-pu-version-input]");
-      if (input) {
-        input.value = ref.dataset.puRef || "";
-        input.dispatchEvent(new Event("input"));
-      }
+    if (event.target.closest("[data-pu-version-retry]")) {
+      void puLoadVersions(panel, modal);
+      return;
+    }
+    // 徽章比行更具体，必须先判：否则点 main 会被行抢走，切成「按哈希」而不是「按分支」
+    const badge = event.target.closest("[data-pu-ver-ref]");
+    if (badge) {
+      puVerSelect(modal, String(badge.dataset.puVerRefId || ""), String(badge.dataset.puVerRef || ""));
+      return;
+    }
+    const row = event.target.closest("[data-pu-ver]");
+    if (row) {
+      puVerSelect(modal, String(row.dataset.puVer || ""), "");
       return;
     }
     if (event.target.closest("[data-pu-version-ok]")) {
-      const input = modal.querySelector("[data-pu-version-input]");
-      const value = String(input?.value || "").trim();
-      const directory = String(modal.dataset.puDirectory || "");
-      if (!value || !directory) return;
-      modal.hidden = true;
-      void puStart(panel, "switch", [directory], { ref: value });
+      puVerCommit(panel, modal);
     }
+  });
+  // 双击一行 = 不点「切换」直接切过去，省掉一次确认（单击已经选中，不会误触）
+  panel.addEventListener("dblclick", (event) => {
+    const modal = event.target.closest("[data-pu-version-modal]");
+    if (!modal) return;
+    const row = event.target.closest("[data-pu-ver]");
+    if (!row) return;
+    puVerSelect(modal, String(row.dataset.puVer || ""), "");
+    puVerCommit(panel, modal);
   });
 }
 

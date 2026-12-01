@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.49.5`
+> 当前项目版本：`1.49.6`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -194,6 +194,12 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **切换版本改成提交历史表（1.49.6）**：
+  - 数据：`plugin_refs()` 多回 `versions`（`id`/`date`/`subject`/`refs`）+ `total` + `truncated`，范围是 `HEAD` ∪ 上游，`VERSION_LOG_LIMIT=200`。
+  - 铁律：`%D` 装饰串只经 `_ref_decorations()` 解析，`origin/HEAD -> ...` 与裸 `HEAD` 必须丢掉，否则列表里会冒出不可切换的假条目。
+  - 铁律：选中态、`is-current`、按钮 `disabled`、底部预览全部由 `puVerSync()` 一处决定；分散赋值会让键盘移动与鼠标点击跑出两种状态。
+  - 铁律：行内徽章点击必须比行点击先判（`data-pu-ver-ref` 在 `data-pu-ver` 之前），否则点 `main` 会退化成「按哈希切」。
+  - 验收：`tests/test_plugin_updater.py::VersionListTests`（3 项，含真实 git 夹具）、`VersionModalUiTests`（5 项源码护栏）、`scratch/probe_version_picker_layout.py`（8899 实机，含真的把 HEAD 切走再切回）。
 - **状态显示被遮挡 / 报过期结论（1.49.5）**：
   - 规则：本地改动、同名未跟踪文件、两者都有，行状态与底部备注一律只报「未知」，不显示文件名、计数与原因。
   - 为什么：这些原因会被「自动 stash 保留本地改动」搬走，界面上的结论很快过期；40+ 字的长句还会撑破状态栏、把左侧任务结论挤掉。

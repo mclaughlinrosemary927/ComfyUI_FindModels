@@ -845,5 +845,121 @@ class UnknownStatusDisplayTests(unittest.TestCase):
         self.assertIn("flex: 1 1 auto", self._block(css, ".fm-pu-status {"))
 
 
+class VersionListTests(unittest.TestCase):
+    """1.49.6：切换版本改成「提交历史表」，后端必须给出 版本ID / 日期 / 提交说明。"""
+
+    IDENT = ["-c", "user.email=t@t", "-c", "user.name=t"]
+
+    def _repo(self, tmp: Path) -> tuple[Path, Path]:
+        remote = tmp / "remote.git"
+        remote.mkdir()
+        git(remote, "init", "-q", "--bare", "-b", "main")
+        seed = tmp / "seed"
+        seed.mkdir()
+        git(seed, "init", "-q", "-b", "main")
+        write(seed / "node.py", "print('v1')\n")
+        git(seed, *self.IDENT, "add", "-A")
+        git(seed, *self.IDENT, "commit", "-q", "-m", "first commit")
+        git(seed, "tag", "v1.0.0")
+        git(seed, "remote", "add", "origin", str(remote))
+        git(seed, "push", "-q", "-u", "origin", "main")
+        git(seed, "push", "-q", "--tags")
+        local = tmp / "local"
+        git(tmp, "clone", "-q", str(remote), str(local))
+        write(seed / "node.py", "print('v2')\n")
+        git(seed, *self.IDENT, "commit", "-qam", "second commit")
+        git(seed, "push", "-q")
+        git(local, "fetch", "-q", "origin")  # 只拿对象，不合并：本地落后一个是常态
+        return local, seed
+
+    def test_decorations_become_switchable_names(self):
+        cases = {
+            "HEAD -> main, origin/main, tag: v0.1.4, origin/HEAD -> origin/main": ["main", "v0.1.4"],
+            "tag: v1.0.0": ["v1.0.0"],
+            "HEAD": [],
+            "origin/HEAD -> origin/main": [],
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(plugin_updater._ref_decorations(raw), expected)
+
+    def test_rows_cover_head_and_upstream(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local, _ = self._repo(Path(tmp))
+            _, git_bin, env = plugin_updater._install_environment(Path(tmp))
+            rows, total, truncated = plugin_updater._version_rows(local, git_bin or GIT, env, "main")
+        self.assertEqual([row["subject"] for row in rows], ["second commit", "first commit"], "必须新→旧")
+        self.assertEqual(total, 2)
+        self.assertFalse(truncated)
+        self.assertRegex(rows[0]["date"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$", "日期列要能直接显示")
+        self.assertEqual(len(rows[0]["id"]), 7, "版本ID 用短哈希，和面板其它地方一致")
+        self.assertIn("main", rows[0]["refs"])
+        self.assertIn("v1.0.0", rows[1]["refs"], "标签要挂在它指向的那个提交上")
+
+    def test_refs_response_keeps_old_keys_and_adds_versions(self):
+        source = (ROOT / "plugin_updater.py").read_text(encoding="utf-8")
+        body = source[source.index("def plugin_refs(") : source.index("def _purge_jobs(")]
+        for key in ('"tags"', '"branches"', '"version"', '"versions"', '"total"', '"truncated"'):
+            self.assertIn(key, body, f"前端与回归脚本都依赖 {key}")
+
+
+class VersionModalUiTests(unittest.TestCase):
+    """切换版本弹窗的交互契约：选中驱动按钮、当前行不可切、✕ / 双击 / 键盘都要接上。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.js = (ROOT / "web" / "find_models.js").read_text(encoding="utf-8")
+        cls.css = (ROOT / "web" / "find_models.css").read_text(encoding="utf-8")
+
+    def _fn(self, name: str) -> str:
+        start = self.js.index(f"function {name}(")
+        rest = self.js[start + 1 :]
+        keys = ["\nfunction ", "\nasync function "]
+        end = min([rest.index(key) for key in keys if key in rest] or [len(rest)])
+        return self.js[start : start + 1 + end]
+
+    def test_three_columns_match_the_reference_layout(self):
+        modal = self._fn("puEnsureVersionModal")
+        for label in ("版本ID", "更新日期", "更新内容"):
+            self.assertIn(label, modal, f"表头缺少「{label}」列")
+        self.assertIn('role="listbox"', modal)
+        self.assertIn("data-pu-ver-rows", modal)
+        self.assertIn("data-pu-version-close", modal, "右上角必须有 ✕")
+        self.assertIn("当前版本", modal)
+        self.assertNotIn("data-pu-version-input", modal, "自由文本输入已被提交列表取代")
+
+    def test_selection_drives_the_switch_button(self):
+        sync = self._fn("puVerSync")
+        self.assertIn("ok.disabled", sync, "按钮可用性必须由选中态决定")
+        self.assertIn('aria-selected', sync)
+        self.assertIn("is-selected", sync)
+        self.assertIn("这已经是当前版本", sync, "选中 HEAD 时不能让人点出一个空操作")
+
+    def test_commit_prefers_branch_name(self):
+        commit = self._fn("puVerCommit")
+        self.assertIn("puSelectedRef", commit, "点分支徽章时按分支名 checkout，不能退化成分离 HEAD")
+        self.assertIn('"switch"', commit)
+        self.assertIn("modal.hidden = true", commit, "切换后立刻关窗，结果由任务轮询回填")
+
+    def test_keyboard_and_double_click_are_wired(self):
+        modal = self._fn("puEnsureVersionModal")
+        for key in ("ArrowDown", "ArrowUp", "Enter", "Escape", "Home", "End"):
+            self.assertIn(key, modal, f"缺 {key} 键处理")
+        self.assertIn('"dblclick"', self.js, "双击行应直接切换")
+        self.assertIn("data-pu-version-retry", self.js, "读取失败必须有重试入口")
+
+    def test_rows_scroll_inside_a_fixed_height_card(self):
+        for selector in (".fm-pu-modal-card.is-versions {", ".fm-pu-ver-rows {", ".fm-pu-ver-head,"):
+            self.assertIn(selector, self.css, f"缺样式 {selector}")
+        card = self.css[self.css.index(".fm-pu-modal-card.is-versions {") :]
+        card = card[: card.index("}")]
+        self.assertIn("minmax(0, 1fr)", card, "中间表格要能收缩，否则长列表把按钮顶出屏幕")
+        rows = self.css[self.css.index(".fm-pu-ver-rows {") :]
+        rows = rows[: rows.index("}")]
+        self.assertIn("overflow-y: auto", rows)
+        self.assertIn(".fm-pu-ver-row.is-selected", self.css)
+        self.assertIn("grid-template-columns: 132px 132px minmax(0, 1fr)", self.css, "三列宽度要与表头一致")
+
+
 if __name__ == "__main__":
     unittest.main()
