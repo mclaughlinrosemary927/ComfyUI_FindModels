@@ -87,6 +87,41 @@ class MarketBlockUiTests(unittest.TestCase):
         self.assertIn(".fm-mk-git i {", self.css)
         self.assertIn("background: #4caf50;", self.css)
 
+    def test_poll_uses_the_backend_finish_statuses(self):
+        """后端 INSTALL_FINISHED_STATUSES 只有 completed / failed。
+
+        写成 done / error 时，装成功的任务永远算「还在跑」：状态栏卡在 100%、
+        installs 清不掉，install.disabled = count === 0 || installs.size > 0 恒为 true，
+        选中行再多按钮也是死的（浏览器对 disabled 按钮不派发 click）。
+        """
+        poll = self.js[self.js.index("async function mkPollInstalls("):]
+        poll = poll[: poll.index("async function mkInstall(")]
+        self.assertIn('job.status === "completed"', poll, "必须认 completed")
+        self.assertIn('job.status === "failed"', poll, "必须认 failed")
+        self.assertNotIn('job.status === "done"', poll, "后端没有 done 这个终态")
+        self.assertNotIn('job.status === "error"', poll, "后端没有 error 这个终态")
+
+    def test_poll_clears_jobs_the_server_forgot(self):
+        """任务被 _purge_install_jobs 回收或 ComfyUI 重启后，本地 id 永远等不到终态。"""
+        poll = self.js[self.js.index("async function mkPollInstalls("):]
+        poll = poll[: poll.index("async function mkInstall(")]
+        self.assertIn("const seen = new Set(", poll)
+        self.assertIn("!seen.has(String(id))", poll)
+
+    def test_outcome_is_written_after_the_list_refresh(self):
+        """mkLoad 收尾会用「插件扫描完成」覆盖状态栏，结论必须排在它后面。"""
+        poll = self.js[self.js.index("async function mkPollInstalls("):]
+        poll = poll[: poll.index("async function mkInstall(")]
+        refresh = poll.index("await mkLoad(panel, { reset: true });")
+        self.assertGreater(poll.index("if (outcome) mkSetStatus("), refresh)
+
+    def test_selected_row_stays_in_the_block_grey_scale(self):
+        """图2 的配色是纯中性灰；蓝底选中行是整表唯一的蓝块，看着像别的组件串进来。"""
+        row = self.css[self.css.index(".fm-mk-row.is-selected {"):]
+        row = row[: row.index("}")]
+        self.assertIn("background: #3a3a3a;", row)
+        self.assertNotIn("2b3a4d", row)
+
     def test_market_never_reuses_the_updater_classes(self):
         """两套事件委托混用会把「更新」按钮接到市场行上。"""
         section = self.js[self.js.index('data-mk>') :]

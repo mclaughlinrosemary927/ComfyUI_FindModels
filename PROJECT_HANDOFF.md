@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.50.0`
+> 当前项目版本：`1.50.1`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -194,6 +194,7 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **安装无响应与配色统一（1.50.1）**：市场板块选行后点「安装选中插件」无响应——`mkPollInstalls` 终态判定词（done/error）与后端（completed/failed）不一致，装成功的任务永远算运行中，按钮被 `installs.size>0` 恒禁用。修正判定 + 「服务端查不到 id = 已结束」兜底 + 结论文案在刷新后回写；选中行配色从蓝底改灰阶（`#3a3a3a` 底 + `#b0b0b0` 左条），蓝色只留给可点控件；`_run()` 零输出失败时补退出码与 git 可用性提示。验收：`probe_151_install_flow.py` 13 项 + `probe_market_board.py` 26 项 + 413 单测。
 - **官方插件市场（1.50.0）**：
   - 诉求：把「官方插件市场」模块放进面板第 3 块位置（插件节点更新与工作流识别安装之间），按 ComfyUI-Manager 的版式复刻。
   - 数据源：`user/__manager/cache/<hash>_custom-node-list.json` + `<hash>_extension-node-map.json`。**哈希前缀每次刷新都变，只能按 mtime 挑最新**，写死文件名下次就空表。

@@ -536,7 +536,14 @@ def _run(
         raise subprocess.TimeoutExpired(command, timeout)
     output = "\n".join(lines).strip()
     if process.returncode and not allow_failure:
-        raise RuntimeError(output or f"Command failed: {command[0]}")
+        # 一句 "Command failed: <exe>" 对排查毫无用处：既没退出码也没原因，用户只能看到
+        # 一个路径。无输出退出通常意味着可执行文件根本起不来（PATH 指向的 git 不被当前
+        # 环境接受、缺运行库、被杀软拦下），要把退出码和这个判断一起说清楚。
+        detail = output or (
+            f"命令没有任何输出就退出（退出码 {process.returncode}）：{command[0]}；"
+            "可执行文件可能存在但无法在此环境运行（PATH 指向了不可用的 git / 缺少运行库 / 被安全软件拦截）"
+        )
+        raise RuntimeError(detail)
     return output
 
 
