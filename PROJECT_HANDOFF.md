@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.49.9`
+> 当前项目版本：`1.50.0`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -194,6 +194,16 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **官方插件市场（1.50.0）**：
+  - 诉求：把「官方插件市场」模块放进面板第 3 块位置（插件节点更新与工作流识别安装之间），按 ComfyUI-Manager 的版式复刻。
+  - 数据源：`user/__manager/cache/<hash>_custom-node-list.json` + `<hash>_extension-node-map.json`。**哈希前缀每次刷新都变，只能按 mtime 挑最新**，写死文件名下次就空表。
+  - 铁律：user 目录**不能**从 `custom_nodes` 的父目录推。本机 `custom_nodes` 是 ReparsePoint（D 盘指向 E 盘），父目录是数据盘，Manager 的缓存其实在安装目录下的 `user/`。走 `folder_paths.get_user_directory()`，回退 `user_directory` / `base_path`。
+  - 铁律：`installable` 不能只判「包含 github.com」——`gist.github.com/xxx` 也包含，点了会拼出不存在的仓库。要求 host 是 `github.com` 且路径至少两段，`gist.*` 直接排除。
+  - 铁律：分页而不是一次下发。6078 条 = 3MB JSON + 上万个 DOM 节点；按 300 条分页，过滤 / 排序在服务端对完整集合做，滚动到底再 append。
+  - 铁律：判断「数据到位」只认外壳上的 `is-loading` class。排序箭头、表头高亮都是同步翻的，拿它们当信号会读到上一轮的顺序（探针因此先快后慢地翻过两次车）。
+  - 铁律：表头要 `padding: 0 20px 0 10px`。数据行在滚动容器里要给滚动条让 10px，表头不让就会整体错 10px（实测 `[353,612,908]` vs `[353,609,902]`）。
+  - 逻辑落在 `plugin_market.py`（纯文件 + 纯数据，不 import `folder_paths`），`find_models.py` 只做「拿 user 目录 + 拿已安装清单 + 转 HTTP」，这样单测能脱离运行中的 ComfyUI 跑。
+  - 验收：`tests/test_plugin_market.py`（15 项）、`tests/test_plugin_market_ui.py`（11 项）、`scratch/probe_market_board.py`（8899 实机 26 项，含列对齐、滚动加载、节点名命中、排序与选中）。
 - **彻底删除（1.49.9）**：
   - 现象：插件显示「已停用」，点「卸载」毫无文件变化，用户判断成「卸载不掉 / 只停用了」。
   - 根因：`start_job` 的 `uninstall` 分支只调 `_disable_one()` —— 它做的是 `os.rename(dir, dir + ".disabled")`，**不删任何文件**；目录已是 `.disabled` 时还幂等早退，回报「此前已停用，文件原样保留」。所以「卸载」在本插件里的真实语义一直是「停用」。

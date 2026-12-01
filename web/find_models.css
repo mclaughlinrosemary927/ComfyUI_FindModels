@@ -1600,3 +1600,326 @@
   .fm-pu-table-head .fm-pu-head-date { display: none; }
   .fm-pu-search { flex: 1 1 100%; }
 }
+/* ---------------------------------------------------------------- 官方插件市场
+   版式与配色照 ComfyUI-Manager 的「官方插件市场」板块复刻：灰黑面板、表头三列居中、
+   行高 30px、底部操作行 + 状态栏。类名统一 fm-mk-*，与 fm-pu-* 互不干扰。 */
+.fm-mk-chip {
+  display: inline-flex;
+  max-width: 260px;
+  padding: 3px 9px;
+  align-items: center;
+  color: #b9c1cf;
+  background: #1b212a;
+  border: 1px solid #39414f;
+  border-radius: 999px;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fm-mk-chip.is-busy { color: #bfdbfe; background: #16202e; border-color: #33507a; }
+.fm-mk-chip.is-warn { color: #fcd34d; background: #2a2114; border-color: #7a5a20; }
+
+.fm-mk-shell {
+  --fm-mk-cols: minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, 1.85fr);
+  --fm-mk-line: #3a3a3a;
+  --fm-mk-surface: #202020;
+  --fm-mk-raised: #2b2b2b;
+  --fm-mk-accent: #4a9eff;
+  overflow: hidden;
+  color: #d6d6d6;
+  background: var(--fm-mk-surface);
+  border: 1px solid var(--fm-mk-line);
+  border-radius: 4px;
+  font: 12px/1.5 "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+}
+
+.fm-mk-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid var(--fm-mk-line);
+}
+.fm-mk-label { flex: 0 0 auto; color: #c8c8c8; font-size: 12px; white-space: nowrap; }
+
+#find-models-panel .fm-mk-search {
+  flex: 1 1 260px;
+  min-width: 140px;
+  height: 28px;
+  padding: 0 8px !important;
+  box-sizing: border-box;
+  color: #e6e6e6;
+  background: #2a2a2a;
+  border: 1px solid #3f3f3f;
+  border-radius: 3px;
+  font: inherit;
+}
+#find-models-panel .fm-mk-search:focus { outline: none; border-color: var(--fm-mk-accent); }
+#find-models-panel .fm-mk-search::placeholder { color: #8a8a8a; }
+
+#find-models-panel .fm-mk-mirror {
+  height: 28px;
+  max-width: 150px;
+  padding: 0 6px;
+  box-sizing: border-box;
+  color: #e0e0e0;
+  background: #2a2a2a;
+  border: 1px solid #3f3f3f;
+  border-radius: 3px;
+  font: inherit;
+}
+
+/* 「数据模式 / 屏蔽已安装插件」：图2 是带边框的方角胶囊，不是一个裸勾选框 */
+.fm-mk-pill {
+  position: relative;
+  display: inline-flex;
+  height: 28px;
+  padding: 0 10px;
+  align-items: center;
+  gap: 6px;
+  color: #cfcfcf;
+  background: #2a2a2a;
+  border: 1px solid #4a4a4a;
+  border-radius: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.fm-mk-pill:hover { border-color: #6a6a6a; }
+/* 图2 的胶囊里没有勾选框方块，状态靠边框 + 圆形 i 图标表达；input 只留可点区域 */
+.fm-mk-pill input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+.fm-mk-pill-dot {
+  display: none;
+  width: 12px;
+  height: 12px;
+  place-items: center;
+  color: var(--fm-mk-accent);
+  border: 1px solid var(--fm-mk-accent);
+  border-radius: 50%;
+  font-size: 8px;
+  line-height: 1;
+}
+.fm-mk-pill-dot::before { content: "i"; font-style: normal; font-weight: 700; }
+/* 图2 的「数据模式」是选中态：蓝框 + 蓝字 + 圆形 i 图标 */
+.fm-mk-pill:has(input:checked) { color: #8ec5ff; border-color: var(--fm-mk-accent); background: #1d2b3d; }
+.fm-mk-pill:has(input:checked) .fm-mk-pill-dot { display: inline-grid; }
+
+#find-models-panel .fm-mk-refresh {
+  height: 28px;
+  margin-left: auto;
+  padding: 0 12px !important;
+  color: #e2e2e2;
+  background: var(--fm-mk-raised);
+  border: 1px solid #4a4a4a;
+  border-radius: 3px;
+  font: inherit;
+  white-space: nowrap;
+}
+#find-models-panel .fm-mk-refresh:hover { background: #343434; border-color: #6a6a6a; }
+
+.fm-mk-table { display: grid; min-width: 0; }
+
+.fm-mk-head {
+  display: grid;
+  grid-template-columns: var(--fm-mk-cols);
+  height: 32px;
+  /* 右侧多让出 10px：数据行在 .fm-mk-rows 里要给滚动条腾位，表头不让就会整体错 10px */
+  padding: 0 20px 0 10px;
+  align-items: center;
+  gap: 8px;
+  color: #cfcfcf;
+  background: var(--fm-mk-raised);
+  border-bottom: 1px solid var(--fm-mk-line);
+}
+.fm-mk-head > * { text-align: center; font-size: 12px; }
+.fm-mk-head-desc { text-align: center; }
+
+#find-models-panel .fm-mk-sort {
+  display: inline-flex;
+  padding: 0 !important;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  color: #cfcfcf !important;
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0;
+  font: inherit !important;
+  cursor: pointer;
+}
+#find-models-panel .fm-mk-sort:hover { color: #fff !important; }
+.fm-mk-sort em { font-size: 9px; font-style: normal; opacity: 0.35; }
+.fm-mk-sort.is-active em { opacity: 0.95; }
+
+.fm-mk-rows {
+  height: min(310px, 46vh);
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+.fm-mk-rows::-webkit-scrollbar { width: 10px; }
+.fm-mk-rows::-webkit-scrollbar-track { background: #232323; }
+.fm-mk-rows::-webkit-scrollbar-thumb { background: #4d4d4d; border: 2px solid #232323; border-radius: 6px; }
+
+.fm-mk-row {
+  display: grid;
+  grid-template-columns: var(--fm-mk-cols);
+  min-height: 30px;
+  padding: 2px 10px;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid #2e2e2e;
+  cursor: pointer;
+}
+.fm-mk-row:nth-child(even) { background: #232323; }
+.fm-mk-row:hover { background: #2d2d2d; }
+.fm-mk-row.is-installed .fm-mk-name-text { color: #9a9a9a; }
+.fm-mk-row.is-selected { background: #2b3a4d; box-shadow: inset 2px 0 0 var(--fm-mk-accent); }
+.fm-mk-row.is-selected .fm-mk-name-text { color: #eaf3ff; }
+
+.fm-mk-name {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: #e6e6e6;
+}
+.fm-mk-name-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fm-mk-badge {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  color: #7fbf7f;
+  border: 1px solid #3f5f3f;
+  border-radius: 3px;
+  font-size: 10px;
+  font-style: normal;
+  line-height: 15px;
+}
+.fm-mk-author {
+  overflow: hidden;
+  color: #cfcfcf;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fm-mk-desc {
+  overflow: hidden;
+  color: #b9b9b9;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fm-mk-repo {
+  display: none;
+  margin-left: 8px;
+  color: #6f8faf;
+  font-size: 11px;
+  font-style: normal;
+}
+.fm-mk-shell.is-data-mode .fm-mk-repo { display: inline; }
+
+.fm-mk-empty { padding: 26px 12px; color: #8a8a8a; text-align: center; }
+
+.fm-mk-actions {
+  display: flex;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  align-items: center;
+  gap: 8px;
+  border-top: 1px solid var(--fm-mk-line);
+}
+.fm-mk-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #cfcfcf;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.fm-mk-check input { width: 13px; height: 13px; margin: 0; accent-color: var(--fm-mk-accent); }
+
+#find-models-panel .fm-mk-url {
+  flex: 1 1 220px;
+  min-width: 150px;
+  height: 28px;
+  padding: 0 9px;
+  box-sizing: border-box;
+  color: #e6e6e6;
+  background: #2a2a2a;
+  border: 1px solid #3f3f3f;
+  border-radius: 3px;
+  font: inherit;
+}
+#find-models-panel .fm-mk-url:focus { outline: none; border-color: var(--fm-mk-accent); }
+#find-models-panel .fm-mk-url::placeholder { color: #8a8a8a; }
+
+#find-models-panel .fm-mk-link,
+#find-models-panel .fm-mk-primary {
+  height: 28px;
+  padding: 0 14px !important;
+  color: #e2e2e2;
+  background: var(--fm-mk-raised);
+  border: 1px solid #4a4a4a;
+  border-radius: 3px;
+  font: inherit;
+  white-space: nowrap;
+}
+#find-models-panel .fm-mk-primary {
+  margin-left: auto;
+  color: #dce9f7;
+  background: #2f3f52;
+  border-color: #47617d;
+}
+#find-models-panel .fm-mk-link:hover:not(:disabled),
+#find-models-panel .fm-mk-primary:hover:not(:disabled) { background: #3a4b5f; border-color: #587797; }
+/* 面板通用 button:disabled 只给 opacity，图2 的灰按钮是「暗字 + 暗底」，必须显式配色 */
+#find-models-panel .fm-mk-link:disabled,
+#find-models-panel .fm-mk-primary:disabled {
+  color: #6f6f6f;
+  background: #262626;
+  border-color: #3a3a3a;
+  opacity: 1;
+}
+
+.fm-mk-statusbar {
+  display: flex;
+  min-height: 26px;
+  padding: 3px 10px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: #b6b6b6;
+  background: #1d1d1d;
+  border-top: 1px solid var(--fm-mk-line);
+  font-size: 11px;
+}
+.fm-mk-status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fm-mk-status.is-error { color: #e8a3a3; }
+.fm-mk-status.is-busy { color: #8ec5ff; }
+.fm-mk-git { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 6px; color: #b6b6b6; }
+.fm-mk-git i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #4caf50;
+  box-shadow: 0 0 6px #4caf5088;
+}
+.fm-mk-git.is-bad i { background: #d9534f; box-shadow: none; }
+
+@container (max-width: 640px) {
+  .fm-mk-head, .fm-mk-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.2fr); }
+  .fm-mk-actions { gap: 6px; }
+  #find-models-panel .fm-mk-primary { margin-left: 0; }
+}
