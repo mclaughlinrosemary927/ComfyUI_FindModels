@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.49.1`
+> 当前项目版本：`1.49.2`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -194,6 +194,26 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **插件永远更新不了 / 受阻原因归错（1.49.2）**：
+  - 症状：批量更新后 7 个插件停在「更新受阻」，底部写「7 个插件有本地改动挡住了更新」，但
+    `audio-separation-nodes-comfyui` 用 `git status` 看**没有任何跟踪文件改动**，用户无从下手。
+  - 根因一（假阳性）：`git merge --ff-only` 判未跟踪文件时只看路径是否存在。覆盖安装 / 手工解压
+    留下的同名副本会让快进永远失败；本机该插件 15 个未跟踪文件与上游**逐字节相同**
+    （`git hash-object` == `git rev-parse origin/master:<path>`），本可无损更新。
+  - 根因二（归因错）：`_dirty_files()` 用 `--untracked-files=no`，与 merge 的判据不一致，
+    于是把「未跟踪同名副本」报成「本地改动」。
+  - 铁律：只有「未跟踪 **且** 与上游目标版本 blob 完全相同」的副本允许挪开；必须是
+    `os.replace` 挪进 `<repo>/.git/fm-salvage-<ts>/`，**不能直接删**——合并成功才
+    `_drop_backup()`，失败必须 `_restore_salvage()` 放回（删了而合并又失败就真的丢文件，
+    实测已经丢过一次 11 个）。
+  - 铁律：`blocked` 必须带 `blocked_reason`（`local` / `untracked` / `mixed`），底部汇总按原因
+    分开计数；两种原因混成一句会把没改过任何东西的用户送去清理空气。
+  - 铁律：`_dirty_files()` 不要解析 `status --porcelain` 的固定偏移——`_run` 会 `.strip()`
+    掉首行状态位的前导空格，`__init__.py` 会被读成 `_init__.py`；用 `git diff --name-only`
+    + `git diff --cached --name-only` 取路径。
+  - 护栏：`tests/test_plugin_updater.py`（解析 3 项 + 文件名校验 2 项 + salvage/restore 3 项 +
+    源码 4 项）、`scratch/probe_update_e2e.py` 六条链路、`scratch/probe_audio_salvage.py`
+    在真实插件上验证无损快进。
 - **底部「更新」按钮无响应（1.49.1）**：
   - 症状：勾选列里勾了 45 个，底部「更新」是灰的，点了没反应。两处独立死因：
     `puSyncButtons()` 里 `set("[data-pu-update]", selfBlocked)` 的 `selfBlocked` 来自

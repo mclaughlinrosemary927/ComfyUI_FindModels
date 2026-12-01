@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -48,6 +49,10 @@ PIP_TIMEOUT = 900
 # fetch 是纯 I/O 等待，天然可并发；8 路是实测拐点（再高会被系统代理与 GitHub 限流拖慢）。
 CHECK_CONCURRENCY = 8
 SELF_PACKAGE = "ComfyUI_FindModels"
+# 文件名里的中文 / 空格在默认 core.quotepath=true 下会被写成 "\346\217\220..." 转义串，
+# 既没法回填到界面（用户看到的是乱码），也没法再喂回 git 做逐文件比对。
+# 凡是有路径输出的命令统一关掉 quotepath。
+_PATH_SAFE_OPTIONS = [*GIT_SAFE_OPTIONS, "-c", "core.quotepath=false"]
 # status 取值与界面文案的对应关系（界面按 code 决定颜色，文案由后端给，避免两边各写一套）
 STATUS_LABELS = {
     "unknown": "未知",
@@ -330,25 +335,26 @@ def _dirty_files(directory: Path, git: str, env: dict[str, str]) -> list[str]:
 
     只取路径，用来两件事：① 更新后告诉用户保留了多少本地改动；
     ② 合并被拒时把具体文件摆出来，而不是一句「有改动，已跳过」。
+
+    这里刻意**不解析 ``status --porcelain``**：``_run`` 会对整段输出做 ``.strip()``，
+    porcelain 第一行的状态位前导空格因此被吃掉，``" M __init__.py"`` 变成
+    ``"M __init__.py"``，再按固定偏移 ``line[3:]`` 切就得到 ``"_init__.py"``——
+    界面把不存在的文件名摆给用户，照着清理必然找不到。改成两次 ``diff --name-only``
+    只取路径，既没有状态位宽度问题，也不受首行被 strip 影响。
     """
-    output = _run(
-        [git, *GIT_SAFE_OPTIONS, "status", "--porcelain", "--untracked-files=no"],
-        directory,
-        env,
-        timeout=60,
-        allow_failure=True,
-    )
     files: list[str] = []
-    for raw in output.splitlines():
-        line = raw.rstrip()
-        if len(line) < 4:
-            continue
-        path = line[3:].strip()
-        if " -> " in path:  # 重命名条目形如 "R  old -> new"
-            path = path.split(" -> ", 1)[1].strip()
-        path = path.strip('"')
-        if path:
-            files.append(path)
+    for args in (["diff", "--name-only"], ["diff", "--cached", "--name-only"]):
+        output = _run(
+            [git, *_PATH_SAFE_OPTIONS, *args],
+            directory,
+            env,
+            timeout=60,
+            allow_failure=True,
+        )
+        for raw in output.splitlines():
+            name = raw.strip().strip('"')
+            if name and name not in files:
+                files.append(name)
     return files
 
 
@@ -356,11 +362,33 @@ def _is_dirty(directory: Path, git: str, env: dict[str, str]) -> bool:
     return bool(_dirty_files(directory, git, env))
 
 
+def _untracked_files(directory: Path, git: str, env: dict[str, str]) -> set[str]:
+    """列出「Git 没跟踪、也没被 .gitignore 忽略」的文件，路径统一成正斜杠。
+
+    ``_dirty_files`` 有意排除未跟踪文件（插件运行时产物都落在那里），
+    但 ``git merge`` 拒绝快进的理由里未跟踪文件同样算数：两边判据不一致，
+    就会把「覆盖安装留下的同名副本」误报成「本地有未提交改动」。
+    """
+    output = _run(
+        [git, *_PATH_SAFE_OPTIONS, "ls-files", "--others", "--exclude-standard"],
+        directory,
+        env,
+        timeout=60,
+        allow_failure=True,
+    )
+    return {line.strip().replace("\\", "/") for line in output.splitlines() if line.strip()}
+
+
 _CONFLICT_HEADER_RE = re.compile(
     r"(would be overwritten by merge|following untracked working tree files would be|"
-    r"local changes to the following files would be overwritten)",
+    r"local changes to the following files would be overwritten|not uptodate\.\s*Cannot merge)",
     re.IGNORECASE,
 )
+# 单文件形态把路径直接写在报错行里，例如
+#   error: Untracked working tree file 'py/utils_graph.py' would be overwritten by merge.
+#   error: Entry 'py/utils_graph.py' not uptodate. Cannot merge.
+# 只在标题行里抠引号内的路径，多文件形态仍然是后面缩进的列表。
+_INLINE_PATH_RE = re.compile(r"'([^']+)'|\"([^\"]+)\"")
 
 
 def _conflict_files(output: str) -> list[str]:
@@ -374,6 +402,9 @@ def _conflict_files(output: str) -> list[str]:
     for raw in output.splitlines():
         line = raw.rstrip()
         if _CONFLICT_HEADER_RE.search(line):
+            inline = [quoted or double for quoted, double in _INLINE_PATH_RE.findall(line)]
+            if inline:
+                files.extend(item.strip() for item in inline if item.strip())
             collecting = True
             continue
         if not collecting:
@@ -490,6 +521,93 @@ def _pip_install(directory: Path, python: str, env: dict[str, str], requirement:
     return tail[0][:160]
 
 
+_MERGE_HASH_RE = re.compile(r"^[0-9a-f]{40,64}$")
+
+
+def _merge_ff(directory: Path, git: str, env: dict[str, str], upstream: str) -> None:
+    """快进到 ``upstream``；被拒绝时抛 ``RuntimeError``，输出里是 git 的原话。"""
+    _run(
+        [git, *_PATH_SAFE_OPTIONS, "merge", "--ff-only", upstream],
+        directory,
+        env,
+        timeout=GIT_TIMEOUT,
+        allow_failure=False,
+    )
+
+
+def _salvage_untracked(
+    directory: Path,
+    git: str,
+    env: dict[str, str],
+    upstream: str,
+    names: list[str],
+    backup: Path,
+) -> list[str]:
+    """把「未跟踪、且与上游目标版本逐字节相同」的同名文件挪进 ``backup``，返回挪动的名字。
+
+    ``git merge --ff-only`` 判未跟踪文件时**只看路径在不在，不看内容**，所以覆盖安装
+    或手工解压留下的同名副本会让快进永远失败——本机 ``audio-separation-nodes-comfyui``
+    就是 15 个未跟踪文件全部与上游同内容，被误判成「本地冲突」卡了整整一个版本。
+    这类文件合并后会被写成同一份字节，挪开零损失；内容不同的一个都不动。
+
+    注意是**挪**不是删：万一挪完合并仍被别的文件（真正的本地改动）挡住，
+    调用方要用 ``_restore_salvage`` 把它们原样放回，磁盘不能因为一次失败的尝试少文件。
+    """
+    if not names or not upstream:
+        return []
+    untracked = _untracked_files(directory, git, env)
+    moved: list[str] = []
+    for raw in names:
+        rel = raw.replace("\\", "/").strip()
+        if rel.startswith("./"):  # 只削掉真正的当前目录前缀，别动点开头的目录
+            rel = rel[2:]
+        if not rel or rel not in untracked:
+            continue
+        local = _run(
+            [git, *_PATH_SAFE_OPTIONS, "hash-object", "--", rel],
+            directory,
+            env,
+            timeout=60,
+            allow_failure=True,
+        ).strip()
+        remote = _run(
+            [git, *_PATH_SAFE_OPTIONS, "rev-parse", "--verify", "--quiet", f"{upstream}:{rel}"],
+            directory,
+            env,
+            timeout=60,
+            allow_failure=True,
+        ).strip()
+        if not _MERGE_HASH_RE.match(local) or local != remote:
+            continue
+        target = backup / rel
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(directory / rel, target)
+        except OSError:
+            continue
+        moved.append(rel)
+    return moved
+
+
+def _restore_salvage(directory: Path, backup: Path, names: list[str]) -> None:
+    """把 ``_salvage_untracked`` 挪走的文件按原路径放回。"""
+    for rel in names:
+        source = backup / rel
+        if not source.is_file():
+            continue
+        target = directory / rel
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(source, target)
+        except OSError:
+            continue
+
+
+def _drop_backup(backup: Path) -> None:
+    """合并成功后才允许删备份；``backup`` 是本次新建的仓内临时目录。"""
+    shutil.rmtree(backup, ignore_errors=True)
+
+
 def _update_one(
     directory: Path,
     entry: dict[str, Any],
@@ -540,34 +658,73 @@ def _update_one(
             "status_text": "分离 HEAD",
             "message": f"当前处于分离 HEAD（{upstream}），请先用「切换版本」切回分支再更新",
         }
+    salvaged: list[str] = []
+    backup: Path | None = None
+    failure = ""
     try:
-        _run(
-            [git, *GIT_SAFE_OPTIONS, "merge", "--ff-only", upstream],
-            directory,
-            env,
-            timeout=GIT_TIMEOUT,
-            allow_failure=False,
-        )
+        _merge_ff(directory, git, env, upstream)
     except (RuntimeError, OSError) as error:
-        text = str(error)
-        conflicts = _conflict_files(text) or dirty_before
+        failure = str(error)
+        # 未跟踪同名文件多半是覆盖安装留下的副本：内容与上游一致时挪开再合并零损失。
+        git_dir = _resolve_git_dir(directory) or (directory / ".git")
+        backup = git_dir / f"fm-salvage-{int(time.time() * 1000)}"
+        salvaged = _salvage_untracked(
+            directory, git, env, upstream, _conflict_files(failure), backup
+        )
+        if salvaged:
+            try:
+                _merge_ff(directory, git, env, upstream)
+                failure = ""
+            except (RuntimeError, OSError) as retry_error:
+                failure = str(retry_error)
+    if failure:
+        if salvaged and backup is not None:
+            # 合并最终还是被别的文件挡住：把挪走的副本原样放回，用户的磁盘必须保持原状。
+            _restore_salvage(directory, backup, salvaged)
+            _drop_backup(backup)
+        conflicts = _conflict_files(failure) or dirty_before
         detail = "、".join(conflicts[:6]) or "未能定位具体文件"
+        untracked = _untracked_files(directory, git, env)
+        untracked_hits = [name for name in conflicts if name.replace("\\", "/") in untracked]
+        local_hits = [name for name in conflicts if name.replace("\\", "/") not in untracked]
+        if untracked_hits and local_hits:
+            reason = "mixed"
+            headline = "这些文件一部分是本地未提交改动，一部分是 Git 没跟踪、上游这次也新增了同名文件："
+        elif untracked_hits:
+            reason = "untracked"
+            headline = "这些文件 Git 没有跟踪，上游这次正好新增了同名文件，合并会覆盖它们："
+        else:
+            reason = "local"
+            headline = "这些文件你本地有未提交改动，上游这次也改了它们："
+        if reason == "untracked":
+            hint = "内容与上游一致的副本会自动清掉；内容不同的必须先备份 / 挪走，或用「切换版本」跳到目标版本"
+        else:
+            hint = "先提交 / 备份 / 挪走它们，或用「切换版本」跳到目标版本后再更新"
+        message = f"{headline}{detail}。{hint}"
+        if salvaged:
+            message = (
+                f"已尝试挪开 {len(salvaged)} 个与上游完全相同的未跟踪副本，但仍被剩下这些挡住，"
+                "已把它们原样放回。" + message
+            )
         return {
             "status": "blocked",
             # 短词只说明结果，原因在 message 里。行仍带 behind > 0，所以「有更新」
             # 与红标都会保留：这次装不上不代表它已经是最新的。
             "status_text": "更新受阻",
-            "message": (
-                f"这些文件你本地有未提交改动或未跟踪版本，上游也动了它们：{detail}。"
-                "先把它们提交 / 备份 / 挪走，或用「切换版本」跳到目标版本后再更新"
-            ),
+            "message": message,
+            "blocked_reason": reason,
             "behind": behind,
             "ahead": ahead,
             "conflict_files": conflicts[:12],
+            "untracked_conflict_files": untracked_hits[:12],
             "dirty_files": dirty_before[:12],
         }
+    if salvaged and backup is not None:
+        _drop_backup(backup)
     short, date = _commit_meta(directory, git, env)
     message = f"已从 {_short(str(entry.get('version') or '')) or '旧版本'} 快进到 {short}"
+    if salvaged:
+        message += f" · 已清掉 {len(salvaged)} 个与上游完全相同的未跟踪副本"
     if dirty_before:
         message += f" · 本地改动 {len(dirty_before)} 个文件已保留"
     requirement = _requirements_path(directory)
@@ -906,20 +1063,32 @@ def start_job(
                 for value in results.values()
                 if "已更新" in str(value.get("status_text", ""))
             )
-            blocked = sum(1 for value in results.values() if value.get("status") == "blocked")
+            blocked_rows = [value for value in results.values() if value.get("status") == "blocked"]
+            blocked = len(blocked_rows)
+            # 「被本地改动挡住」和「被同名未跟踪文件挡住」是两件事：前者要用户处理自己的改动，
+            # 后者多半是覆盖安装留下的副本。混成一句会把什么都没改过的用户送去清理空气。
+            local_blocked = sum(1 for value in blocked_rows if value.get("blocked_reason") in {"local", "mixed"})
+            untracked_blocked = sum(
+                1 for value in blocked_rows if value.get("blocked_reason") in {"untracked", "mixed"}
+            )
             failed = sum(1 for value in results.values() if value.get("status") == "error")
             if kind == "update":
                 if updated and not blocked and not failed:
                     note = "Git拉取成功（最新）"
                 elif blocked:
-                    note = f"{blocked} 个插件有本地改动挡住了更新"
+                    if local_blocked and untracked_blocked:
+                        note = f"{local_blocked} 个有本地改动、{untracked_blocked} 个有同名未跟踪文件，挡住了更新"
+                    elif untracked_blocked:
+                        note = f"{untracked_blocked} 个插件有同名未跟踪文件挡住了更新"
+                    else:
+                        note = f"{local_blocked or blocked} 个插件有本地改动挡住了更新"
                 elif failed:
                     note = "部分插件更新失败"
                 else:
                     note = "没有需要更新的插件"
                 parts = [f"成功 {updated} 个"]
                 if blocked:
-                    parts.append(f"本地冲突 {blocked} 个")
+                    parts.append(f"受阻 {blocked} 个")
                 if failed:
                     parts.append(f"失败 {failed} 个")
                 message = "更新完成：" + "，".join(parts)
