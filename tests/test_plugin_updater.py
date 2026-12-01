@@ -599,6 +599,98 @@ class UntrackedFixGuardTests(unittest.TestCase):
         )
 
 
+class PreserveLocalTests(unittest.TestCase):
+    """1.49.4：本地改动与上游撞车时，先 stash 保住改动再快进，不能原地卡死。"""
+
+    IDENT = ["-c", "user.email=t@t", "-c", "user.name=t"]
+
+    def _fixture(self, tmp: Path) -> tuple[Path, Path]:
+        remote = tmp / "remote.git"
+        remote.mkdir()
+        git(remote, "init", "-q", "--bare", "-b", "main")
+        seed = tmp / "seed"
+        seed.mkdir()
+        git(seed, "init", "-q", "-b", "main")
+        write(seed / "node.py", "print('v1')\n")
+        write(seed / "keep.txt", "keep\n")
+        git(seed, *self.IDENT, "add", "-A")
+        git(seed, *self.IDENT, "commit", "-q", "-m", "v1")
+        git(seed, "remote", "add", "origin", str(remote))
+        git(seed, "push", "-q", "-u", "origin", "main")
+        local = tmp / "local"
+        git(tmp, "clone", "-q", str(remote), str(local))
+        write(seed / "node.py", "print('v2')\n")
+        git(seed, *self.IDENT, "commit", "-qam", "v2")
+        git(seed, "push", "-q")
+        return local, seed
+
+    def _entry(self, local: Path) -> dict:
+        return {
+            "name": local.name,
+            "directory": local.name,
+            "path": str(local),
+            "remote": git(local, "remote", "get-url", "origin").strip(),
+            "branch": "main",
+            "version": git(local, "rev-parse", "--short", "HEAD").strip(),
+        }
+
+    def test_conflicting_local_edit_still_updates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local, _ = self._fixture(Path(tmp))
+            # 本地也改 node.py，与上游 v2 冲突
+            write(local / "node.py", "print('local-patch')\n")
+            result = plugin_updater._update_one(
+                local, self._entry(local), GIT, dict(os.environ), "github", False, sys.executable, True
+            )
+            self.assertEqual(result["status"], "latest", result.get("message"))
+            self.assertEqual(result["status_text"], "已更新")
+            self.assertEqual(git(local, "log", "-1", "--format=%s").strip(), "v2", "代码必须先到最新")
+            self.assertIn("stash", result["message"])
+            self.assertIn("fm-auto-", git(local, "stash", "list"), "本地改动必须原样留在 stash 里")
+            self.assertEqual(
+                git(local, "diff", "--name-only", "--diff-filter=U").strip(),
+                "",
+                "不能把冲突标记留在工作区，否则插件直接加载失败",
+            )
+            self.assertEqual((local / "node.py").read_text(encoding="utf-8"), "print('v2')\n")
+
+    def test_disabling_preserve_keeps_old_blocked_behaviour(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local, _ = self._fixture(Path(tmp))
+            write(local / "node.py", "print('local-patch')\n")
+            result = plugin_updater._update_one(
+                local, self._entry(local), GIT, dict(os.environ), "github", False, sys.executable, False
+            )
+            self.assertEqual(result["status"], "blocked")
+            self.assertEqual(git(local, "log", "-1", "--format=%s").strip(), "v1", "关闭保留时不许动 HEAD")
+            self.assertEqual((local / "node.py").read_text(encoding="utf-8"), "print('local-patch')\n")
+
+    def test_untracked_name_clash_still_updates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local, seed = self._fixture(Path(tmp))
+            # 上游新增一个本地也有同名未跟踪文件、且内容不同的路径
+            write(seed / "extra.py", "print('upstream')\n")
+            git(seed, *self.IDENT, "add", "-A")
+            git(seed, *self.IDENT, "commit", "-q", "-m", "add extra")
+            git(seed, "push", "-q")
+            write(local / "extra.py", "print('local-copy')\n")
+            result = plugin_updater._update_one(
+                local, self._entry(local), GIT, dict(os.environ), "github", False, sys.executable, True
+            )
+            self.assertEqual(result["status"], "latest", result.get("message"))
+            self.assertEqual(git(local, "log", "-1", "--format=%s").strip(), "add extra")
+            self.assertIn("fm-auto-", git(local, "stash", "list"))
+
+    def test_clean_local_tree_is_unaffected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local, _ = self._fixture(Path(tmp))
+            result = plugin_updater._update_one(
+                local, self._entry(local), GIT, dict(os.environ), "github", False, sys.executable, True
+            )
+            self.assertEqual(result["status"], "latest")
+            self.assertEqual(git(local, "stash", "list").strip(), "", "没冲突就不该凭空造出 stash")
+
+
 class ConflictDetailTests(unittest.TestCase):
     """1.49.3：两类被挡住的文件必须都露脸，不能被另一类挤掉。"""
 

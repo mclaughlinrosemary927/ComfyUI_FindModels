@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.49.3`
+> 当前项目版本：`1.49.4`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -194,6 +194,17 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **真本地改动导致永远更新不了（1.49.4）**：
+  - 症状：6 个插件一直「更新受阻」，底部能说清原因（4 本地 / 1 未跟踪 / 1 两者都有），但从来没有一次更新成功。
+  - 根因：这些是真本地补丁（Whisper 的 wav 保存、zhenzhen 的子进程管理重写），与上游同文件必然撞车，
+    `merge --ff-only` 只能拒绝；旧实现把「让用户自己 stash」当成解法，等于永久卡死。
+  - 铁律：**本地改动不许静默丢弃，也不许因此永远卡住**。必须是「stash 保住 → 快进 → 尝试重放」，
+    pop 冲突时改动留在 stash、冲突文件回退上游版本（保证插件可加载），并在结果里给出 stash 名。
+  - 铁律：stash **只收冲突文件**（`-- <paths>`），不能对整个目录 `-u`，否则 Goohaitools 的 203 个素材图片
+    会被一起收进去。
+  - 落地：`_preserve_and_update()`、`preserve_local` 选项（默认 True）、前端 `data-pu-preserve` 复选框。
+  - 验收：`tests/test_plugin_updater.py::PreserveLocalTests`（4 项）、`scratch/check_plugin_updater.py` 5a 组、
+    真实 6 个插件全部快进成功（HEAD 前进、无 unmerged、入口可编译）。
 - **底部汇总数字对不上 / 两类原因只露出一类（1.49.3）**：
   - 症状：6 行「更新受阻」，底部写「5 个有本地改动、2 个有同名未跟踪文件」，5 + 2 = 7 ≠ 6。
   - 根因一：`mixed`（同一插件既有本地改动又有上游新增同名文件）被「有本地改动」与

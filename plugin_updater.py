@@ -632,6 +632,119 @@ def _drop_backup(backup: Path) -> None:
     shutil.rmtree(backup, ignore_errors=True)
 
 
+def _unmerged_files(directory: Path, git: str, env: dict[str, str]) -> list[str]:
+    """``stash pop`` 之后仍然冲突的文件（index 里处于 unmerged 状态）。"""
+    output = _run(
+        [git, *_PATH_SAFE_OPTIONS, "diff", "--name-only", "--diff-filter=U"],
+        directory,
+        env,
+        timeout=60,
+        allow_failure=True,
+    )
+    return [line.strip() for line in output.splitlines() if line.strip()]
+
+
+def _stash_listed(directory: Path, git: str, env: dict[str, str], label: str) -> bool:
+    """stash 还在列表里 = ``pop`` 没成功（git 只有在干净应用后才 drop）。"""
+    output = _run(
+        [git, *_PATH_SAFE_OPTIONS, "stash", "list"],
+        directory,
+        env,
+        timeout=60,
+        allow_failure=True,
+    )
+    return label in output
+
+
+def _preserve_and_update(
+    directory: Path,
+    git: str,
+    env: dict[str, str],
+    upstream: str,
+    names: list[str],
+) -> tuple[bool, str]:
+    """把挡住快进的本地改动收进 stash，先让代码到最新，再尝试把改动重放回去。
+
+    这是「用户点了更新就得更新成功」的最后一段路。前面的 ``_salvage_untracked`` 只能
+    处理「未跟踪且与上游逐字节相同」的副本；剩下的是**真的本地改动**（本机 ``ComfyUI-Whisper``
+    改了 ``apply_whisper.py`` 加 wav 保存、``ComfyUI-zhenzhen`` 重写了 ``__init__.py`` 的子进程管理），
+    直接覆盖等于替用户删代码，原地卡住等于永远更新不了，两条路都不能走。
+
+    流程：同内容副本照旧挪开 → 其余冲突文件 ``git stash push -u`` → 快进 → ``stash pop``。
+    - ``pop`` 成功：本地改动已重放到新版本，工作区干净，返回 True。
+    - ``pop`` 冲突：改动**完整留在 stash 里**（git 失败时不会 drop），冲突文件回退为上游版本
+      以保证插件还能加载，返回 True 并在说明里给出 stash 名，用户可随时 ``git stash pop`` 手动合并。
+    - 快进仍失败：``pop`` 复原 + 副本放回，磁盘恢复原状，返回 False 走原来的「更新受阻」。
+    """
+    targets = [name for name in dict.fromkeys(names) if name]
+    if not targets or not upstream:
+        return False, ""
+    stamp = int(time.time() * 1000)
+    label = f"fm-auto-{stamp}"
+    git_dir = _resolve_git_dir(directory) or (directory / ".git")
+    backup = git_dir / label
+    moved = _salvage_untracked(directory, git, env, upstream, targets, backup)
+    remaining = [name for name in targets if name not in moved]
+    stashed = False
+    if remaining:
+        _run(
+            [git, *_PATH_SAFE_OPTIONS, "stash", "push", "-u", "-m", label, "--", *remaining],
+            directory,
+            env,
+            timeout=GIT_TIMEOUT,
+            allow_failure=True,
+        )
+        stashed = _stash_listed(directory, git, env, label)
+    try:
+        _merge_ff(directory, git, env, upstream)
+    except (RuntimeError, OSError):
+        if stashed:
+            _run(
+                [git, *_PATH_SAFE_OPTIONS, "stash", "pop"],
+                directory,
+                env,
+                timeout=GIT_TIMEOUT,
+                allow_failure=True,
+            )
+        if moved:
+            _restore_salvage(directory, backup, moved)
+        _drop_backup(backup)
+        return False, ""
+    notes: list[str] = []
+    if moved:
+        _drop_backup(backup)
+        notes.append(f"已清掉 {len(moved)} 个与上游完全相同的副本")
+    if stashed:
+        _run(
+            [git, *_PATH_SAFE_OPTIONS, "stash", "pop"],
+            directory,
+            env,
+            timeout=GIT_TIMEOUT,
+            allow_failure=True,
+        )
+        if _stash_listed(directory, git, env, label):
+            unmerged = _unmerged_files(directory, git, env)
+            if unmerged:
+                # 冲突标记会让插件直接加载失败，先回退到上游版本；用户版本仍在 stash 里。
+                _run(
+                    [git, *_PATH_SAFE_OPTIONS, "checkout", "HEAD", "--", *unmerged],
+                    directory,
+                    env,
+                    timeout=GIT_TIMEOUT,
+                    allow_failure=True,
+                )
+            notes.append(
+                f"本地改动与上游冲突，已原样存入 stash「{label}」"
+                f"（{len(unmerged)} 个冲突文件已回退为上游版本）"
+                if unmerged
+                else f"本地改动未能自动重放，已原样存入 stash「{label}」"
+            )
+            notes.append("需要时在该插件目录执行 git stash list / git stash pop 手动合并")
+        else:
+            notes.append("本地改动已重放到新版本")
+    return True, "；".join(notes)
+
+
 def _update_one(
     directory: Path,
     entry: dict[str, Any],
@@ -640,6 +753,7 @@ def _update_one(
     mirror: str,
     install_dependencies: bool,
     python: str,
+    preserve_local: bool = False,
 ) -> dict[str, Any]:
     """快进一个插件。
 
@@ -707,6 +821,29 @@ def _update_one(
             _restore_salvage(directory, backup, salvaged)
             _drop_backup(backup)
         conflicts = _conflict_files(failure) or dirty_before
+        if preserve_local:
+            # 保留本地改动 = 先 stash 再快进再重放；插件能到最新，改动一分不丢。
+            updated, note = _preserve_and_update(directory, git, env, upstream, conflicts)
+            if updated:
+                short, date = _commit_meta(directory, git, env)
+                message = (
+                    f"已从 {_short(str(entry.get('version') or '')) or '旧版本'} 快进到 {short}"
+                    + (f" · {note}" if note else "")
+                )
+                requirement = _requirements_path(directory)
+                if install_dependencies and requirement is not None:
+                    pip_note = _pip_install(directory, python, env, requirement)
+                    message += f" · 依赖已处理（{pip_note}）" if pip_note else " · 依赖已处理"
+                return {
+                    "status": "latest",
+                    "status_text": "已更新",
+                    "version": short,
+                    "date": date,
+                    "behind": 0,
+                    "ahead": 0,
+                    "message": message,
+                    "dirty_files": _dirty_files(directory, git, env)[:12],
+                }
         untracked = _untracked_files(directory, git, env)
         untracked_hits = list(
             dict.fromkeys(name for name in conflicts if name.replace("\\", "/") in untracked)
@@ -1085,6 +1222,8 @@ def start_job(
             python, git, env = _install_environment(root)
             mirror = str(options.get("mirror") or "github")
             install_dependencies = bool(options.get("install_dependencies", True))
+            # 默认开启：本地改动与上游撞车时先 stash 再快进，代码到最新且改动可恢复。
+            preserve_local = bool(options.get("preserve_local", True))
             ref = str(options.get("ref") or "")
             if kind == "check":
                 # 检查是纯网络等待，走并发；更新/切换/停用会写盘、装依赖、合并，
@@ -1106,7 +1245,14 @@ def start_job(
                     else:
                         try:
                             result = _update_one(
-                                directory, entry, git, env, mirror, install_dependencies, python
+                                directory,
+                                entry,
+                                git,
+                                env,
+                                mirror,
+                                install_dependencies,
+                                python,
+                                preserve_local,
                             )
                         except (RuntimeError, OSError) as error:
                             result = {"status": "error", "status_text": "更新失败", "message": str(error)[:200]}
