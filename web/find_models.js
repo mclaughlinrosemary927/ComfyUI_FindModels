@@ -2998,7 +2998,7 @@ function ensurePanel() {
           <span class="fm-block-index" aria-hidden="true">2</span>
           <div class="fm-block-copy">
             <strong>插件节点更新</strong>
-            <span>扫描 custom_nodes 里的 Git 插件，检查远端更新、切换版本或停用；「卸载」只改名停用（文件保留），要删文件用「彻底删除」</span>
+            <span>扫描 custom_nodes 里的 Git 插件，检查远端更新、切换版本或卸载；「卸载」会把整个插件目录从磁盘上删掉（含 .git / 配置 / 缓存），不可恢复，只能重装</span>
           </div>
           <span class="fm-pu-chip" data-pu-chip>尚未扫描</span>
         </header>
@@ -3043,7 +3043,6 @@ function ensurePanel() {
             <label class="fm-pu-field"><span>选择插件</span><select data-pu-select></select></label>
             <div class="fm-pu-buttons">
               <button type="button" class="fm-pu-danger" data-pu-uninstall>卸载</button>
-              <button type="button" class="fm-pu-danger" data-pu-purge title="从磁盘删除整个插件目录（含 .git、config、缓存），不可恢复">彻底删除</button>
               <button type="button" data-pu-switch>切换版本</button>
               <button type="button" class="fm-primary" data-pu-update>更新</button>
             </div>
@@ -5636,7 +5635,7 @@ async function wfInstallChecked(panel) {
 }
 
 // ---------------------------------------------------------------------------
-// 插件节点更新：custom_nodes 里的 Git 插件扫描 / 检查 / 更新 / 切换版本 / 停用
+// 插件节点更新：custom_nodes 里的 Git 插件扫描 / 检查 / 更新 / 切换版本 / 卸载（真删）
 //
 // 所有网络操作（git fetch、merge、checkout）都拆成「起任务 + 轮询」：
 // 一百多个插件逐个 fetch 要几分钟，一次性请求必然撞上前端 60 秒超时。
@@ -5680,7 +5679,6 @@ const puState = {
 };
 let puTimer = 0;
 let puUninstallTimer = 0;
-let puPurgeTimer = 0;
 let puSearchTimer = 0;
 
 async function puLoad(panel, { force = false } = {}) {
@@ -5926,7 +5924,7 @@ function puUpdateTargets() {
 function puSyncButtons(panel) {
   const plugin = puSelectedPlugin();
   const blocked = !plugin || puState.running;
-  // 「已停用」不是「不可操作」：卸载就是把目录改名成 .disabled，切换版本只碰 git，
+  // 「已停用」不是「不可操作」：卸载就是删掉 .disabled 目录，切换版本只碰 git，
   // 两者都不需要插件被加载。把 disabled 也算进禁用条件，按钮会变成真 disabled，
   // 而浏览器对 disabled 按钮不派发 click —— 表现正是「点卸载完全没反应」。
   // 唯一必须挡住的是「自己」：把正在运行的自身目录改名会当场打断模块。
@@ -5946,9 +5944,6 @@ function puSyncButtons(panel) {
   set("[data-pu-update]", puState.running || !updateTargets.length);
   set("[data-pu-switch]", selfBlocked);
   set("[data-pu-uninstall]", selfBlocked);
-  // 「彻底删除」同样只挡「自身 / 任务运行中」：已停用的目录更要能删，
-  // 否则用户永远停在「已停用」这一步，看着像卸不干净。
-  set("[data-pu-purge]", selfBlocked);
   set("[data-pu-check-current]", blocked);
   set("[data-pu-check-all]", puState.running);
   set("[data-pu-refresh]", puState.running);
@@ -6049,11 +6044,11 @@ async function puPoll(panel, jobId) {
       || Object.values(data.job?.results || {}).some((item) => ["error", "blocked"].includes(item.status));
     puSetGitNote(panel, note || (data.status === "failed" ? "任务失败" : ""), failed ? "warn" : "ok");
     puRender(panel);
-    // 卸载会改名，目录清单必须重新读一遍；其余任务把结果留在行里即可。
+    // 卸载会删目录，目录清单必须重新读一遍；其余任务把结果留在行里即可。
     // 但 puLoad 会把状态栏刷成「插件扫描完成 · N 个目录」——那句话恰好把刚拿到的
     // 卸载结论冲掉，用户点完卸载只看到一句和卸载无关的扫描摘要，于是又变成
     // 「点了没反应」。读盘结束后把结论补回状态栏。
-    if (data.job?.kind === "uninstall" || data.job?.kind === "purge") {
+    if (data.job?.kind === "uninstall") {
       const conclusion = String(data.job?.message || "");
       puState.loaded = false;
       await puLoad(panel, { force: true });
@@ -6089,9 +6084,7 @@ async function puStart(panel, kind, names, extra = {}) {
         ? "正在拉取更新…"
         : kind === "switch"
           ? "正在切换版本…"
-          : kind === "purge"
-            ? "正在删除目录…"
-            : "正在停用…",
+          : "正在删除目录…",
   );
   puRender(panel);
   try {
@@ -6532,7 +6525,8 @@ function wirePluginUpdates(panel) {
   const switchButton = section.querySelector("[data-pu-switch]");
   if (switchButton) switchButton.onclick = () => void puOpenVersions(panel);
 
-  // 卸载 = 改名停用，文件不删。要求点两次：第一次只把按钮切成「确认卸载？」，4 秒后自动收回
+  // 卸载 = 从磁盘真删目录（1.50.2 起「彻底删除」并入本按钮）。不可恢复，
+  // 所以要求点两次：第一次只把按钮切成「确认删除？」，5 秒后自动收回
   const uninstall = section.querySelector("[data-pu-uninstall]");
   if (uninstall) {
     uninstall.onclick = () => {
@@ -6541,67 +6535,23 @@ function wirePluginUpdates(panel) {
         puSetStatus(panel, "卸载要针对单个插件：先在下方「选择插件」下拉框里选一个");
         return;
       }
-      // 已停用的插件没有可再改的名字（再套一层就成了 .disabled.disabled），但同样
-      // 必须给结论：「此前已停用」= 卸载早已完成。这条不做二次确认，直接交给后台任务
-      // 回报，界面能看到进度和结论，而不是点完毫无动静。
-      if (plugin.disabled) {
-        uninstall.dataset.armed = "";
-        window.clearTimeout(puUninstallTimer);
-        uninstall.textContent = "卸载";
-        uninstall.classList.remove("is-armed");
-        void puStart(panel, "uninstall", [plugin.directory]);
-        return;
-      }
       if (uninstall.dataset.armed !== "1") {
         uninstall.dataset.armed = "1";
-        uninstall.textContent = "确认卸载？";
+        uninstall.textContent = "确认删除？";
         uninstall.classList.add("is-armed");
-        puSetStatus(panel, `再次点击「确认卸载？」把 ${plugin.directory} 改名成 ${plugin.directory}.disabled（文件保留）`);
+        puSetStatus(panel, `再次点击「确认删除？」将从磁盘移除 ${plugin.directory} 整个目录（含 .git / 配置 / 缓存，不可恢复，只能重装）`);
         window.clearTimeout(puUninstallTimer);
         puUninstallTimer = window.setTimeout(() => {
           uninstall.dataset.armed = "";
           uninstall.textContent = "卸载";
           uninstall.classList.remove("is-armed");
-        }, 4000);
+        }, 5000);
         return;
       }
       uninstall.dataset.armed = "";
       uninstall.textContent = "卸载";
       uninstall.classList.remove("is-armed");
       void puStart(panel, "uninstall", [plugin.directory]);
-    };
-  }
-
-  // 「卸载」只改名，文件全在；要真删文件走「彻底删除」。破坏性且不可恢复，
-  // 所以不分启用/停用一律两段确认，第二次点击才落盘。
-  const purge = section.querySelector("[data-pu-purge]");
-  if (purge) {
-    purge.onclick = () => {
-      const plugin = puSelectedPlugin();
-      if (!plugin) {
-        puSetStatus(panel, "彻底删除要针对单个插件：先在下方「选择插件」下拉框里选一个");
-        return;
-      }
-      if (purge.dataset.armed !== "1") {
-        purge.dataset.armed = "1";
-        purge.textContent = "确认彻底删除？";
-        purge.classList.add("is-armed");
-        puSetStatus(
-          panel,
-          `再次点击「确认彻底删除？」将从磁盘移除 ${plugin.directory} 整个目录（含 .git / 配置 / 缓存，不可恢复，只能重装）`,
-        );
-        window.clearTimeout(puPurgeTimer);
-        puPurgeTimer = window.setTimeout(() => {
-          purge.dataset.armed = "";
-          purge.textContent = "彻底删除";
-          purge.classList.remove("is-armed");
-        }, 5000);
-        return;
-      }
-      purge.dataset.armed = "";
-      purge.textContent = "彻底删除";
-      purge.classList.remove("is-armed");
-      void puStart(panel, "purge", [plugin.directory]);
     };
   }
 

@@ -988,45 +988,6 @@ def _switch_one(
     }
 
 
-def _disable_one(directory: Path) -> dict[str, Any]:
-    """改名停用：不删任何文件，改回原名即可恢复。
-
-    停用与卸载在这个约定里是同一件事（都靠 ``.disabled`` 后缀让 ComfyUI 不加载），
-    所以对已经是 ``X.disabled`` 的目录必须**幂等成功**：回报「此前就已停用」并带上
-    ``already``，由任务结束语汇总成真实结论。历史上这里只回一句 message，而 ``start_job``
-    的卸载结束语写死「目录已改名为 .disabled」，于是「已停用插件点卸载」得到的是一句
-    自相矛盾的假成功——界面没变化、磁盘没变化、结论却说改好了。
-    """
-    base = directory.name
-    if base.lower().endswith(".disabled"):
-        return {
-            "status": "disabled",
-            "status_text": "已停用",
-            "already": True,
-            "directory": base,
-            "path": str(directory),
-            "message": (
-                f"{base} 此前已是停用状态（等同于已卸载），文件原样保留，"
-                "改回不带 .disabled 的原名即可恢复"
-            ),
-        }
-    target = directory.with_name(f"{base}.disabled")
-    if target.exists():
-        target = directory.with_name(f"{base}.disabled-{int(time.time())}")
-    try:
-        os.rename(directory, target)
-    except OSError as error:
-        return {"status": "error", "status_text": "卸载失败", "message": f"改名失败：{error}"}
-    return {
-        "status": "disabled",
-        "status_text": "已停用",
-        "already": False,
-        "directory": target.name,
-        "path": str(target),
-        "message": f"已改名为 {target.name}（重启 ComfyUI 后不再加载，改回原名即可恢复）",
-    }
-
-
 def _rmtree_force(target: Path) -> None:
     """删目录；遇到只读文件先清只读位再重试。
 
@@ -1060,11 +1021,21 @@ def _size_text(size: int) -> str:
 def _purge_one(directory: Path) -> dict[str, Any]:
     """彻底删除：真的把目录从磁盘上移除，而不是补一个 ``.disabled`` 后缀。
 
-    ``_disable_one()`` 那条路只改名，文件一个都不会少——用户点十次「卸载」也看不到
-    任何文件消失，于是判断成「卸载不掉 / 只停用了」。要真删必须走这里：先统计文件数
-    与占用，再 ``shutil.rmtree``，并把释放空间写进结论，让用户能核对磁盘变化。
+    1.50.2 起「彻底删除」按钮合并进「卸载」，这里就是「卸载」的唯一实现。先统计
+    文件数与占用，再 ``shutil.rmtree``，并把释放空间写进结论，让用户能核对磁盘变化。
     """
     base = directory.name
+    if not directory.exists():
+        # 上一轮已经删掉 / 用户在资源管理器里删了：这不是失败，必须按成功收尾，
+        # 否则结束语一直是「没有目录被删除」，看着像卸不干净。
+        return {
+            "status": "purged",
+            "status_text": "已删除",
+            "already": True,
+            "directory": base,
+            "path": str(directory),
+            "message": f"{base} 此前已删除（磁盘上已无此目录），无需重复删除",
+        }
     if SELF_PACKAGE.lower() in base.lower():
         return {
             "status": "error",
@@ -1412,7 +1383,7 @@ def start_job(
 ) -> dict[str, Any]:
     """创建并在后台线程里跑一个插件维护任务，立刻返回任务快照。"""
     _purge_jobs()
-    if kind not in {"check", "update", "switch", "uninstall", "purge"}:
+    if kind not in {"check", "update", "switch", "uninstall"}:
         raise ValueError(f"不支持的任务类型：{kind}")
     options = dict(options or {})
     root = _comfy_root(folder_paths_module)
@@ -1471,8 +1442,8 @@ def start_job(
                     if kind != "uninstall" and not (directory / ".git").exists():
                         result = {"status": "error", "status_text": "非 Git 目录", "message": "该插件不是 git 仓库，无法检查或更新"}
                     elif kind == "uninstall":
-                        result = _disable_one(directory)
-                    elif kind == "purge":
+                        # 1.50.2：「彻底删除」已合并进「卸载」——这里就是真的 rmtree，
+                        # 文件名、.git、配置、缓存一起从磁盘移除，不可恢复。
                         result = _purge_one(directory)
                     elif str(entry.get("name")) == SELF_PACKAGE:
                         result = {"status": "self", "status_text": "自身", "message": "不更新正在运行的插件，请用安装器覆盖安装"}
@@ -1537,34 +1508,14 @@ def start_job(
                     note = f"共 {pending} 个可更新" if pending else "全部已是最新"
                     message = f"检查完成：{pending} 个可更新"
             elif kind == "uninstall":
-                already = sum(1 for value in results.values() if value.get("already"))
-                renamed = sum(
-                    1
-                    for value in results.values()
-                    if value.get("status") == "disabled" and not value.get("already")
-                )
-                if already and not renamed and not failed:
-                    note = "此前已停用"
-                    message = f"卸载完成：{already} 个插件此前已是停用状态，文件原样保留"
-                elif renamed:
-                    parts = [f"已改名停用 {renamed} 个"]
-                    if already:
-                        parts.append(f"此前已停用 {already} 个")
-                    if failed:
-                        parts.append(f"失败 {failed} 个")
-                    note = "已停用（文件保留）"
-                    message = "卸载完成：" + "，".join(parts)
-                else:
-                    note = "卸载失败"
-                    message = "卸载失败：没有目录被改名，详情见任务日志"
-            elif kind == "purge":
+                # 与「切换」分开：卸载不可恢复，结束语必须能让人一眼看出文件真没了
                 purged = [value for value in results.values() if value.get("status") == "purged"]
                 if purged and not failed:
                     files = sum(int(value.get("files") or 0) for value in purged)
                     freed = _size_text(sum(int(value.get("bytes") or 0) for value in purged))
-                    note = "已彻底删除"
+                    note = "已删除"
                     message = (
-                        f"彻底删除完成：{len(purged)} 个插件，共 {files} 个文件，"
+                        f"卸载完成：{len(purged)} 个插件已从磁盘删除，共 {files} 个文件，"
                         f"释放 {freed}"
                     )
                 elif purged:
@@ -1572,7 +1523,7 @@ def start_job(
                     message = f"部分删除：成功 {len(purged)} 个，失败 {failed} 个，详情见任务日志"
                 else:
                     note = "删除失败"
-                    message = "彻底删除失败：没有目录被删除，详情见任务日志"
+                    message = "卸载失败：没有目录被删除，详情见任务日志"
             else:
                 note = f"已切换：{ref}"
                 message = f"切换完成：{ref}"
