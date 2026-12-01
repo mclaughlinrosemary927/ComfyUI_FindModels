@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.49.2`
+> 当前项目版本：`1.49.3`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -194,6 +194,18 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **底部汇总数字对不上 / 两类原因只露出一类（1.49.3）**：
+  - 症状：6 行「更新受阻」，底部写「5 个有本地改动、2 个有同名未跟踪文件」，5 + 2 = 7 ≠ 6。
+  - 根因一：`mixed`（同一插件既有本地改动又有上游新增同名文件）被「有本地改动」与
+    「有同名未跟踪文件」两个桶各计一次，求和必然大于受阻数。
+  - 根因二：`detail` 按 git 原始顺序 `conflicts[:6]` 截断，tracked 块排在 untracked 块之前，
+    未跟踪文件永远进不了提示；用户清理完本地改动后再次更新仍被挡住，且提示不再提它们。
+  - 铁律：汇总文案的计数必须互斥，**任何一行只落进一个桶**，求和 == 受阻数；
+    冲突明细必须两类都露脸，不许按原始顺序一刀切。
+  - 落地：`_blocked_note()`（四桶互斥）、`_conflict_detail()`（分组 + 每类上限 4 + 总数）。
+  - 验收：`tests/test_plugin_updater.py::UntrackedFixGuardTests` 三项计数用例、
+    `ConflictDetailTests` 五项分组用例；`scratch/probe_blocked_real_merge.py` 对 6 个真实受阻
+    插件跑真 merge 并核对求和。
 - **插件永远更新不了 / 受阻原因归错（1.49.2）**：
   - 症状：批量更新后 7 个插件停在「更新受阻」，底部写「7 个插件有本地改动挡住了更新」，但
     `audio-separation-nodes-comfyui` 用 `git status` 看**没有任何跟踪文件改动**，用户无从下手。

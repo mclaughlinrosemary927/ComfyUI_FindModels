@@ -17,6 +17,7 @@
 
 import importlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -558,12 +559,36 @@ class UntrackedFixGuardTests(unittest.TestCase):
             "两种原因混成一句，会把没改过任何东西的用户送去清理空气",
         )
 
-    def test_summary_splits_reasons(self):
-        source = self._source()
-        body = source[source.index("def _run_job(") : source.index("threading.Thread(target=_run_job")]
-        self.assertIn('value.get("blocked_reason") in {"local", "mixed"}', body)
-        self.assertIn('value.get("blocked_reason") in {"untracked", "mixed"}', body)
-        self.assertIn("同名未跟踪文件", body)
+    def test_summary_counts_are_exclusive(self):
+        rows = (
+            [{"status": "blocked", "blocked_reason": "local"} for _ in range(4)]
+            + [{"status": "blocked", "blocked_reason": "untracked"}]
+            + [{"status": "blocked", "blocked_reason": "mixed"}]
+        )
+        note = plugin_updater._blocked_note(rows)
+        self.assertIn("4 个有本地改动", note)
+        self.assertIn("1 个有同名未跟踪文件", note)
+        self.assertIn("1 个两者都有", note)
+        self.assertNotIn("5 个有本地改动", note, "mixed 不能再被算进「有本地改动」")
+        self.assertNotIn("2 个有同名未跟踪文件", note, "mixed 不能再被算进「同名未跟踪文件」")
+        numbers = [int(item) for item in re.findall(r"(\d+) 个", note)]
+        self.assertEqual(sum(numbers), len(rows), "三个桶必须互斥，求和要等于受阻数")
+
+    def test_summary_never_invents_a_reason(self):
+        # 旧任务结果里没有 blocked_reason，不能硬算成「有本地改动」把用户送去清理空气。
+        note = plugin_updater._blocked_note([{"status": "blocked"}, {"status": "blocked"}])
+        self.assertIn("2 个原因未知", note)
+        self.assertNotIn("本地改动", note)
+
+    def test_summary_handles_single_reason(self):
+        self.assertEqual(
+            plugin_updater._blocked_note([{"blocked_reason": "untracked"}]),
+            "1 个有同名未跟踪文件，挡住了更新",
+        )
+        self.assertEqual(
+            plugin_updater._blocked_note([{"blocked_reason": "local"} for _ in range(3)]),
+            "3 个有本地改动，挡住了更新",
+        )
 
     def test_path_outputs_disable_quotepath(self):
         self.assertIn('"core.quotepath=false"', self._source())
@@ -572,6 +597,39 @@ class UntrackedFixGuardTests(unittest.TestCase):
         self.assertIn(
             "_PATH_SAFE_OPTIONS", body, "中文文件名必须原样回填，不能再输出 \\346\\217 转义串"
         )
+
+
+class ConflictDetailTests(unittest.TestCase):
+    """1.49.3：两类被挡住的文件必须都露脸，不能被另一类挤掉。"""
+
+    def test_mixed_shows_both_groups(self):
+        detail = plugin_updater._conflict_detail(
+            ["nodes/Qwen image 2.1 提示词优化.py", "web/js/GoohaiNote.js"],
+            ["nodes/外补画板（可视化）.py", "web/js/goohai_outpaint_visual.js"],
+        )
+        self.assertIn("本地改动", detail)
+        self.assertIn("未跟踪同名", detail)
+        self.assertIn("外补画板（可视化）.py", detail, "未跟踪那一类必须出现在提示里")
+        self.assertIn("GoohaiNote.js", detail)
+
+    def test_untracked_only_has_no_local_claim(self):
+        detail = plugin_updater._conflict_detail([], ["py/utils_graph.py"])
+        self.assertEqual(detail, "未跟踪同名 py/utils_graph.py")
+
+    def test_long_group_is_capped_but_reports_total(self):
+        names = [f"f{i}.py" for i in range(9)]
+        detail = plugin_updater._conflict_detail([], names)
+        self.assertIn("等 9 个", detail)
+        self.assertNotIn("f8.py", detail, "超过上限只列前几个，但总数要如实报")
+
+    def test_empty_conflicts_stay_explicit(self):
+        self.assertEqual(plugin_updater._conflict_detail([], []), "未能定位具体文件")
+
+    def test_update_uses_grouped_detail(self):
+        source = (ROOT / "plugin_updater.py").read_text(encoding="utf-8")
+        body = source[source.index("def _update_one(") : source.index("def _switch_one(")]
+        self.assertIn("_conflict_detail(", body)
+        self.assertNotIn('"、".join(conflicts[:6])', body, "不能再按原始顺序截断，否则后一类被挤掉")
 
 
 class DirtyFileNameTests(unittest.TestCase):
