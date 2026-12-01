@@ -3379,6 +3379,8 @@ async def plugin_update_start(request: web.Request) -> web.Response:
     options = {
         "mirror": str(payload.get("mirror") or "github"),
         "install_dependencies": bool(payload.get("install_dependencies", True)),
+        # 本地改动与上游撞车时先 stash 再快进：不丢改动，也不再把插件永久卡在「更新受阻」。
+        "preserve_local": bool(payload.get("preserve_local", True)),
         "ref": str(payload.get("ref") or ""),
     }
     try:

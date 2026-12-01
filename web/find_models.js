@@ -2678,6 +2678,7 @@ function ensurePanel() {
           <strong class="fm-pu-ops-title">插件操作</strong>
           <div class="fm-pu-ops-row">
             <label class="fm-pu-switch"><input type="checkbox" data-pu-deps checked><span>自动安装依赖requirements.txt</span></label>
+            <label class="fm-pu-switch" title="本地改动与上游撞车时，先 git stash 暂存改动再快进，插件能到最新；改动可在该插件目录用 git stash pop 取回"><input type="checkbox" data-pu-preserve checked><span>自动 stash 保留本地改动</span></label>
             <label class="fm-pu-field"><span>选择插件</span><select data-pu-select></select></label>
             <label class="fm-pu-field"><span>依赖镜像源</span>
               <select data-pu-mirror title="只影响这个模块里拉取更新时使用的地址">
@@ -5638,6 +5639,7 @@ async function puStart(panel, kind, names, extra = {}) {
   }
   if (puState.running) return;
   const deps = panel.querySelector("[data-pu-deps]");
+  const preserve = panel.querySelector("[data-pu-preserve]");
   puState.running = true;
   puState.progress = 0;
   puState.jobKind = kind;
@@ -5652,6 +5654,7 @@ async function puStart(panel, kind, names, extra = {}) {
       names: list,
       mirror: nodeMirrorKey,
       install_dependencies: deps ? deps.checked : true,
+      preserve_local: preserve ? preserve.checked : true,
       ref: extra.ref || "",
     }, { timeoutMs: 30000 });
     puState.jobId = String(response.job?.id || "");
