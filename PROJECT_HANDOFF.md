@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.49.4`
+> 当前项目版本：`1.49.5`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -194,6 +194,12 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **状态显示被遮挡 / 报过期结论（1.49.5）**：
+  - 规则：本地改动、同名未跟踪文件、两者都有，行状态与底部备注一律只报「未知」，不显示文件名、计数与原因。
+  - 为什么：这些原因会被「自动 stash 保留本地改动」搬走，界面上的结论很快过期；40+ 字的长句还会撑破状态栏、把左侧任务结论挤掉。
+  - 铁律：状态词只有一个来源 `UNKNOWN_TEXT`；前端 `unknownState` 必须同时挡掉 `plugin.message` 与 `dirty_files`，不许「后端说未知、tooltip 还在列文件」。
+  - 铁律：`.fm-pu-git` 不许 `flex: 0 0 auto`，`.fm-pu-statusbar` 必须允许换行；`.fm-pu-state` 必须 `justify-self: stretch`；行 `.is-locked` 不许用 `opacity` 整行降透明度（会把状态一起压暗）。
+  - 验收：`tests/test_plugin_updater.py::UnknownStatusDisplayTests`（5 项源码护栏）、`scratch/probe_unknown_status_layout.py`（8899 实机 18 项，含窄栏与长备注）。
 - **真本地改动导致永远更新不了（1.49.4）**：
   - 症状：6 个插件一直「更新受阻」，底部能说清原因（4 本地 / 1 未跟踪 / 1 两者都有），但从来没有一次更新成功。
   - 根因：这些是真本地补丁（Whisper 的 wav 保存、zhenzhen 的子进程管理重写），与上游同文件必然撞车，
