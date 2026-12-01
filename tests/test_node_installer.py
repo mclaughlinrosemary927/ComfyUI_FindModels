@@ -1,4 +1,6 @@
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import types
@@ -507,6 +509,111 @@ class InstallConflictTests(unittest.TestCase):
             self.assertEqual((backup / "old_marker.txt").read_text(encoding="utf-8"), "keep me")
             self.assertTrue((custom_nodes / "ComfyUI-Foo" / "__init__.py").is_file())
             self.assertEqual(result["duplicate_left"], 0)
+
+
+class UpdateRollbackTests(unittest.TestCase):
+    """覆盖安装同一仓库时，pull 成功但后续失败，必须把 Git 提交退回去。"""
+
+    GIT = shutil.which("git")
+    IDENT = ["-c", "user.email=t@t", "-c", "user.name=t"]
+    REPO_URL = "https://github.com/owner/ComfyUI-Foo.git"
+
+    @classmethod
+    def _git(cls, cwd: Path, *args: str) -> str:
+        return subprocess.check_output(
+            [cls.GIT or "git", *args], cwd=cwd, text=True, encoding="utf-8", errors="replace"
+        ).strip()
+
+    @classmethod
+    def _fixture(cls, temp: str) -> tuple[Path, types.SimpleNamespace, str]:
+        root = Path(temp) / "ComfyUI"
+        custom_nodes = root / "custom_nodes"
+        custom_nodes.mkdir(parents=True)
+        (root / "folder_paths.py").write_text("", encoding="utf-8")
+        folder_paths = types.SimpleNamespace(__file__=str(root / "folder_paths.py"))
+
+        remote = Path(temp) / "remote.git"
+        remote.mkdir()
+        cls._git(remote, "init", "-q", "--bare", "-b", "main")
+        seed = Path(temp) / "seed"
+        seed.mkdir()
+        cls._git(seed, "init", "-q", "-b", "main")
+        (seed / "readme.txt").write_text("v1\n", encoding="utf-8")
+        (seed / "notes.txt").write_text("upstream\n", encoding="utf-8")
+        cls._git(seed, *cls.IDENT, "add", "-A")
+        cls._git(seed, *cls.IDENT, "commit", "-qm", "v1")
+        cls._git(seed, "remote", "add", "origin", str(remote))
+        cls._git(seed, "push", "-q", "-u", "origin", "main")
+
+        local = custom_nodes / "ComfyUI-Foo"
+        cls._git(custom_nodes, "clone", "-q", str(remote), str(local))
+        old_head = cls._git(local, "rev-parse", "HEAD")
+        # 上游只改 readme.txt，本地改 notes.txt：pull 能成功，且本地改动不会冲突。
+        (seed / "readme.txt").write_text("v2\n", encoding="utf-8")
+        cls._git(seed, *cls.IDENT, "commit", "-qam", "v2")
+        cls._git(seed, "push", "-q")
+        (local / "notes.txt").write_text("local\n", encoding="utf-8")
+        return local, folder_paths, old_head
+
+    def _candidate(self) -> dict:
+        return {
+            "id": "owner/ComfyUI-Foo",
+            "title": "owner/ComfyUI-Foo",
+            "repo_url": self.REPO_URL,
+            "installable": True,
+            "pip": [],
+            "apt_dependency": None,
+        }
+
+    @unittest.skipUnless(GIT, "需要本机 git")
+    def test_failed_init_rolls_back_pull_and_keeps_local_changes(self):
+        from unittest import mock
+
+        import node_installer
+
+        with tempfile.TemporaryDirectory() as temp:
+            local, folder_paths, old_head = self._fixture(temp)
+            with mock.patch.object(node_installer, "_git_origin_url", return_value=self.REPO_URL):
+                with self.assertRaises(InstallError) as caught:
+                    install_plugin(folder_paths, self._candidate(), False, None, overwrite=True)
+            self.assertEqual(caught.exception.stage, "init", str(caught.exception))
+            self.assertEqual(self._git(local, "rev-parse", "HEAD"), old_head)
+            self.assertEqual((local / "readme.txt").read_text(encoding="utf-8"), "v1\n")
+            self.assertEqual((local / "notes.txt").read_text(encoding="utf-8"), "local\n")
+            self.assertIn("notes.txt", self._git(local, "status", "--porcelain"))
+            self.assertIn("已将 Git 回退到", str(caught.exception))
+            self.assertIn("本地未提交改动保留", str(caught.exception))
+
+    @unittest.skipUnless(GIT, "需要本机 git")
+    def test_failed_rollback_is_reported_honestly(self):
+        from unittest import mock
+
+        import node_installer
+
+        real_run = node_installer._run
+
+        def fake_run(command, cwd, env, timeout=900, allow_failure=False, on_line=None):
+            if "reset" in command and "--keep" in command:
+                return "error: simulated rollback failure"
+            return real_run(command, cwd, env, timeout=timeout, allow_failure=allow_failure, on_line=on_line)
+
+        with tempfile.TemporaryDirectory() as temp:
+            local, folder_paths, old_head = self._fixture(temp)
+            with mock.patch.object(node_installer, "_git_origin_url", return_value=self.REPO_URL), mock.patch.object(
+                node_installer, "_run", side_effect=fake_run
+            ):
+                with self.assertRaises(InstallError) as caught:
+                    install_plugin(folder_paths, self._candidate(), False, None, overwrite=True)
+            self.assertIn("自动回退失败", str(caught.exception))
+            self.assertNotEqual(self._git(local, "rev-parse", "HEAD"), old_head)
+
+    def test_rollback_never_destroys_uncommitted_changes(self):
+        import node_installer
+
+        source = Path(node_installer.__file__).read_text(encoding="utf-8")
+        body = source[source.index("def _rollback_failed_update(") : source.index("def install_plugin(")]
+        self.assertIn('"reset", "--keep"', body)
+        self.assertNotIn('"--hard"', body)
 
 
 class MirrorAndRescueInstallTests(unittest.TestCase):

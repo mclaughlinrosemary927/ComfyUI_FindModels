@@ -115,12 +115,18 @@ class MarketBlockUiTests(unittest.TestCase):
         refresh = poll.index("await mkLoad(panel, { reset: true });")
         self.assertGreater(poll.index("if (outcome) mkSetStatus("), refresh)
 
-    def test_selected_row_stays_in_the_block_grey_scale(self):
-        """图2 的配色是纯中性灰；蓝底选中行是整表唯一的蓝块，看着像别的组件串进来。"""
+    def test_selected_row_uses_the_requested_grey(self):
+        """选中行底色锁定 #15181c——用户指着 ComfyUI 原生界面指定的颜色。
+
+        历史上两轮都改过：先是蓝底 #2b3a4d（和灰阶表格冲突），再是 #3a3a3a
+       （比面板底还亮，Hover 一加压就和未选中行分不清）。这一版用更暗的
+        #15181c，靠左侧强调条与白字保证可识别。
+        """
         row = self.css[self.css.index(".fm-mk-row.is-selected {"):]
         row = row[: row.index("}")]
-        self.assertIn("background: #3a3a3a;", row)
-        self.assertNotIn("2b3a4d", row)
+        self.assertIn("background: #15181c;", row)
+        self.assertNotIn("2b3a4d", row, "不许回到蓝底")
+        self.assertNotIn("#3a3a3a", row, "#3a3a3a 已被用户指掉的旧值")
 
     def test_market_never_reuses_the_updater_classes(self):
         """两套事件委托混用会把「更新」按钮接到市场行上。"""

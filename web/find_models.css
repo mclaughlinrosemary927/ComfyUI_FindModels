@@ -1784,11 +1784,12 @@
 .fm-mk-row:nth-child(even) { background: #232323; }
 .fm-mk-row:hover { background: #2d2d2d; }
 .fm-mk-row.is-installed .fm-mk-name-text { color: #9a9a9a; }
-/* 选中态跟本板块的灰阶走：之前是蓝底 #2b3a4d + 亮蓝条，整张表只有这一处带蓝，
-   图2 的配色是纯中性灰，蓝块看着像另一个组件的行串进来。蓝色只留给可点控件
-   （主按钮 / 焦点框 / 胶囊勾选），数据行高亮一律用灰。 */
-.fm-mk-row.is-selected { background: #3a3a3a; box-shadow: inset 2px 0 0 #b0b0b0; }
-.fm-mk-row.is-selected:hover { background: #414141; }
+/* 选中态颜色与图2 箭头所指一致（#15181c）：1.50.1 从蓝底 #2b3a4d 改成 #3a3a3a，
+   用户指着 ComfyUI 原生界面说「就要这个灰」。它比面板底 #202020 更暗，是深色 UI 里
+   常见的「凹陷选中」；可识别性不再靠明度，靠左侧 2px #b0b0b0 强调条 + 白字。 */
+.fm-mk-row.is-selected { background: #15181c; box-shadow: inset 2px 0 0 #b0b0b0; }
+/* hover 仍要给出反馈：比选中态亮一档，但绝不能亮到和未选中行 #232323 混淆。 */
+.fm-mk-row.is-selected:hover { background: #1e2228; }
 .fm-mk-row.is-selected .fm-mk-name-text { color: #fff; }
 .fm-mk-row.is-selected .fm-mk-author,
 .fm-mk-row.is-selected .fm-mk-desc { color: #dcdcdc; }

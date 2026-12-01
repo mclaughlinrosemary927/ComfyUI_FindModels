@@ -949,6 +949,57 @@ def _backup_duplicate_dir(directory: Path) -> str:
     raise InstallError(f"无法备份旧目录 {directory.name}：同名备份已存在", stage="resolve")
 
 
+_GIT_HASH_RE = re.compile(r"^[0-9a-f]{40,64}$", re.IGNORECASE)
+
+
+def _git_head(directory: Path, git: str, env: dict[str, str]) -> str:
+    """读取当前 HEAD；读不出来只返回空串，不影响安装主流程。"""
+    try:
+        head = _run(
+            [git, "rev-parse", "HEAD"], directory, env, timeout=60, allow_failure=True
+        ).strip()
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return ""
+    return head if _GIT_HASH_RE.match(head) else ""
+
+
+def _brief_git_error(value: Any) -> str:
+    lines = [line.strip() for line in str(value).splitlines() if line.strip()]
+    return (lines[-1] if lines else str(value).strip())[:160]
+
+
+def _rollback_failed_update(
+    directory: Path,
+    git: str,
+    env: dict[str, str],
+    old_head: str,
+) -> str:
+    """把成功 pull 过的插件退回更新前提交，不带走用户的未提交改动。
+
+    必须用 ``git reset --keep``，不能用 ``--hard``：后者会把用户为插件打的本地补丁
+    连同失败的安装一起抹掉。``--keep`` 遇到会覆盖未提交内容的情况自己拒绝，
+    这时如实回报「自动回退失败」，绝不谎称磁盘已经恢复。
+    """
+    if not old_head:
+        return ""
+    current = _git_head(directory, git, env)
+    if not current or current == old_head:
+        return ""
+    try:
+        output = _run(
+            [git, *GIT_SAFE_OPTIONS, "reset", "--keep", old_head],
+            directory,
+            env,
+            timeout=120,
+            allow_failure=True,
+        )
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        return f"自动回退失败：{_brief_git_error(error)}"
+    if _git_head(directory, git, env) != old_head:
+        return f"自动回退失败：{_brief_git_error(output) or 'git reset --keep 被拒绝，当前提交未变'}"
+    return f"已将 Git 回退到 {old_head[:7]}（本地未提交改动保留）"
+
+
 def install_plugin(
     folder_paths_module: Any,
     candidate: dict[str, Any],
@@ -1033,9 +1084,19 @@ def install_plugin(
     install_py_ran = False
     # 用户确认覆盖后，被顶掉的旧目录（同名不同源）改名成 .disabled 备份的目录名
     replaced_from = ""
+    # 只对「同一仓库原地 pull 成功」的情况做回退：新克隆失败有 finally 清临时目录，
+    # 这里的 HEAD 变更才是真正需要收尾的副作用。
+    rollback: dict[str, Any] = {"head": "", "eligible": False}
+
+    def _roll_back_if_needed() -> str:
+        if not rollback["eligible"] or existing is None:
+            return ""
+        return _rollback_failed_update(existing, git, env, str(rollback["head"]))
+
     try:
         if existing:
             enter("clone")
+            rollback["head"] = _git_head(existing, git, env)
             report(FETCH_START, "已安装过同一仓库，正在更新（git pull --ff-only）")
 
             def _update_line(line: str) -> None:
@@ -1045,6 +1106,7 @@ def install_plugin(
                     report(FETCH_START + (FETCH_END - FETCH_START) * percent / 100, f"正在更新仓库：{percent}%")
 
             _run([git, *GIT_SAFE_OPTIONS, "pull", "--ff-only", "--progress"], existing, env, on_line=_update_line)
+            rollback["eligible"] = True
             repo = existing
         else:
             target = resolve_target_dir(custom_nodes, repo_url)
@@ -1212,13 +1274,22 @@ def install_plugin(
             "disabled": bool(rescue and installed_path is not None and installed_path.name.endswith(".disabled")),
             "restart_required": not rescue,
         }
-    except InstallError:
-        raise
+    except InstallError as error:
+        note = _roll_back_if_needed()
+        if not note:
+            raise
+        raise InstallError(
+            f"{error}\n{note}", stage=error.stage, log_tail=f"{error.log_tail}\n{note}".strip()
+        ) from error
     except subprocess.TimeoutExpired as error:
-        raise InstallError(f"命令执行超时：{' '.join(map(str, error.cmd or []))}", stage=stage["name"]) from error
+        note = _roll_back_if_needed()
+        message = f"命令执行超时：{' '.join(map(str, error.cmd or []))}"
+        raise InstallError(f"{message}\n{note}" if note else message, stage=stage["name"]) from error
     except RuntimeError as error:
         # git / pip 的原始输出原样带上，界面才能说清“哪一步、为什么失败”
-        raise InstallError(str(error), stage=stage["name"]) from error
+        note = _roll_back_if_needed()
+        message = str(error)
+        raise InstallError(f"{message}\n{note}" if note else message, stage=stage["name"]) from error
     finally:
         if temp_path and temp_path.exists():
             shutil.rmtree(temp_path, ignore_errors=True)
