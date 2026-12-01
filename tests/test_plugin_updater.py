@@ -164,6 +164,45 @@ class LocalScanTests(unittest.TestCase):
         self.assertEqual(state["plugins"], [])
 
 
+class NodeIndexTests(unittest.TestCase):
+    """「按节点名搜插件」的数据来源：清单里每个插件要带上自己的节点名。"""
+
+    def test_nodes_are_attached_per_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write(Path(tmp) / "custom_nodes" / "Alpha" / "__init__.py", "x = 1\n")
+            write(Path(tmp) / "custom_nodes" / "Beta.disabled" / "__init__.py", "x = 1\n")
+            state = plugin_updater.list_plugins(
+                fake_folder_paths(Path(tmp)),
+                {"Alpha": ["AlphaNode", "AlphaNode2"], "Ghost": ["Nope"]},
+            )
+            by_dir = {plugin["directory"]: plugin for plugin in state["plugins"]}
+            self.assertEqual(by_dir["Alpha"]["nodes"], ["AlphaNode", "AlphaNode2"])
+            self.assertEqual(by_dir["Alpha"]["node_count"], 2)
+            # 停用目录里的节点不会注册，拿不到就是空列表，不能因此报错
+            self.assertEqual(by_dir["Beta.disabled"]["nodes"], [])
+            self.assertEqual(by_dir["Beta.disabled"]["node_count"], 0)
+
+    def test_without_index_the_field_still_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write(Path(tmp) / "custom_nodes" / "Alpha" / "__init__.py", "x = 1\n")
+            state = plugin_updater.list_plugins(fake_folder_paths(Path(tmp)))
+            plugin = state["plugins"][0]
+            self.assertEqual(plugin["nodes"], [])
+            self.assertEqual(plugin["node_count"], 0)
+
+    def test_node_names_are_capped(self):
+        limit = plugin_updater.NODE_NAME_LIMIT
+        with tempfile.TemporaryDirectory() as tmp:
+            write(Path(tmp) / "custom_nodes" / "Alpha" / "__init__.py", "x = 1\n")
+            state = plugin_updater.list_plugins(
+                fake_folder_paths(Path(tmp)),
+                {"Alpha": [f"Node{i}" for i in range(limit + 40)]},
+            )
+            plugin = state["plugins"][0]
+            self.assertEqual(len(plugin["nodes"]), limit)
+            self.assertEqual(plugin["node_count"], limit + 40, "计数要反映真实数量，不能等于截断后的长度")
+
+
 class DisableTests(unittest.TestCase):
     def test_rename_keeps_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -820,11 +859,11 @@ class UnknownStatusDisplayTests(unittest.TestCase):
 
     def test_blocked_row_never_echoes_file_names(self):
         source = self._js()
-        start = source.index('title="${escapeHtml([plugin.name, url, statusText')
+        start = source.index('title="${escapeHtml([plugin.name, nodeNote, url, statusText')
         title = source[start : source.index(">", start)]
         self.assertIn('unknownState ? "" : plugin.message', title, "被挡住的行不许把明细塞回 title")
         self.assertNotIn(
-            "[plugin.name, url, statusText, lagNote, plugin.message, dirtyNote]",
+            "statusText, lagNote, plugin.message, dirtyNote]",
             title,
             "这就是旧写法：blocked 行会原样回放「本地改动 …；未跟踪同名 …」",
         )
@@ -982,6 +1021,42 @@ class VersionModalUiTests(unittest.TestCase):
         self.assertIn("overflow-y: auto", rows)
         self.assertIn(".fm-pu-ver-row.is-selected", self.css)
         self.assertIn("grid-template-columns: 132px 132px minmax(0, 1fr)", self.css, "三列宽度要与表头一致")
+
+
+class SearchRowUiTests(unittest.TestCase):
+    """搜索行要跟「官方插件市场」一致：标签 + 宽输入 + 搜索引擎 + 勾选项 + 刷新。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.js = (ROOT / "web" / "find_models.js").read_text(encoding="utf-8")
+        cls.css = (ROOT / "web" / "find_models.css").read_text(encoding="utf-8")
+
+    def test_toolbar_has_the_labeled_wide_search(self):
+        self.assertIn('class="fm-pu-search-label">搜索插件<', self.js)
+        self.assertIn('placeholder="输入插件名 / 节点名"', self.js)
+        self.assertNotIn('placeholder="按插件名过滤"', self.js, "旧占位符已被新口径取代")
+        self.assertIn(".fm-pu-search-label {", self.css)
+
+    def test_engine_select_and_toggles_share_the_row(self):
+        toolbar = self.js[self.js.index('class="fm-pu-toolbar"'):]
+        toolbar = toolbar[: toolbar.index("fm-pu-table")]
+        for token in ("搜索引擎", "data-pu-mirror", "data-pu-data-mode", "data-pu-only-updates", "data-pu-refresh"):
+            self.assertIn(token, toolbar, f"搜索行缺 {token}")
+        # 原来在操作区的镜像源控件已经移上来：标记只有一处，其余是三个读取/绑定点
+        self.assertEqual(self.js.count("<select data-pu-mirror>"), 1, "镜像源下拉只能有一个")
+        section = self.js[self.js.index('class="fm-block fm-pu"'):]
+        section = section[: section.index("fm-pu-progress")]
+        self.assertNotIn("依赖镜像源", section, "本板块操作区的重复控件必须移除（板块 3 的保留）")
+
+    def test_search_button_is_replaced_by_live_filter(self):
+        self.assertNotIn("data-pu-search-run", self.js, "图2 的搜索是输入即筛，没有按钮")
+        self.assertIn("puSearchTimer", self.js, "按钮的计数反馈要由防抖提示接住")
+
+    def test_keyword_matches_node_names(self):
+        block = self.js[self.js.index("function puVisiblePlugins("):]
+        block = block[: block.index("function puIsUpdatable(")]
+        self.assertIn("plugin.nodes", block, "关键词要能命中节点名")
+        self.assertIn("toLowerCase().includes(keyword)", block)
 
 
 class UninstallUiTests(unittest.TestCase):

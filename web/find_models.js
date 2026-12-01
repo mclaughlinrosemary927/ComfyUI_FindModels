@@ -2650,17 +2650,24 @@ function ensurePanel() {
         </header>
         <div class="fm-pu-toolbar">
           <div class="fm-pu-search">
-            <input type="search" data-pu-search placeholder="按插件名过滤" autocomplete="off">
-            <button type="button" data-pu-search-run>搜索插件</button>
+            <span class="fm-pu-search-label">搜索插件</span>
+            <input type="search" data-pu-search placeholder="输入插件名 / 节点名" autocomplete="off"
+                   title="按插件名、目录名、仓库名或节点名过滤">
           </div>
-          <label class="fm-pu-switch"><input type="checkbox" data-pu-only-updates><span>仅显示有更新</span></label>
+          <label class="fm-pu-engine" title="检查与更新时连接的源：官方直连，或走镜像加速">
+            <span>搜索引擎</span>
+            <select data-pu-mirror>
+                ${NODE_REPO_MIRRORS.map((mirror) => `<option value="${escapeHtml(mirror.key)}" title="${escapeHtml(mirror.note || mirror.label)}">${escapeHtml(mirror.label)}</option>`).join("")}
+            </select>
+          </label>
           <label class="fm-pu-switch"><input type="checkbox" data-pu-data-mode><span>数据模式</span></label>
+          <label class="fm-pu-switch" title="只留下「检查过、确认落后上游」的插件"><input type="checkbox" data-pu-only-updates><span>仅显示有更新</span></label>
           <div class="fm-pu-tools">
+            <button type="button" data-pu-refresh>刷新插件列表</button>
             <button type="button" data-pu-plan>计划更新</button>
             <button type="button" data-pu-batch>批量选择更新</button>
             <button type="button" data-pu-check-current>检查当前插件</button>
             <button type="button" data-pu-check-all>检查全部更新</button>
-            <button type="button" data-pu-refresh>刷新插件列表</button>
           </div>
         </div>
         <div class="fm-pu-table" data-pu-table>
@@ -2680,11 +2687,6 @@ function ensurePanel() {
             <label class="fm-pu-switch"><input type="checkbox" data-pu-deps checked><span>自动安装依赖requirements.txt</span></label>
             <label class="fm-pu-switch" title="本地改动与上游撞车时，先 git stash 暂存改动再快进，插件能到最新；改动可在该插件目录用 git stash pop 取回"><input type="checkbox" data-pu-preserve checked><span>自动 stash 保留本地改动</span></label>
             <label class="fm-pu-field"><span>选择插件</span><select data-pu-select></select></label>
-            <label class="fm-pu-field"><span>依赖镜像源</span>
-              <select data-pu-mirror title="只影响这个模块里拉取更新时使用的地址">
-                ${NODE_REPO_MIRRORS.map((mirror) => `<option value="${escapeHtml(mirror.key)}" title="${escapeHtml(mirror.note || mirror.label)}">${escapeHtml(mirror.label === "GitHub 官方" ? "官方" : mirror.label)}</option>`).join("")}
-              </select>
-            </label>
             <div class="fm-pu-buttons">
               <button type="button" class="fm-pu-danger" data-pu-uninstall>卸载</button>
               <button type="button" data-pu-switch>切换版本</button>
@@ -5276,6 +5278,7 @@ const puState = {
 };
 let puTimer = 0;
 let puUninstallTimer = 0;
+let puSearchTimer = 0;
 
 async function puLoad(panel, { force = false } = {}) {
   if (puState.loading) return;
@@ -5309,9 +5312,13 @@ function puVisiblePlugins() {
     // 带上 ahead（本地领先）会把「远端没有新提交」的插件也塞进来，与状态胶囊自相矛盾
     if (puState.onlyUpdates && !puIsUpdatable(plugin)) return false;
     if (!keyword) return true;
+    // 与「官方插件市场」同一套口径：插件名 / 目录名 / 仓库名 / 节点名都能搜。
+    // 节点名来自后端下发的 plugin.nodes（NODE_CLASS_MAPPINGS 反查所属目录）。
     return String(plugin.name || "").toLowerCase().includes(keyword)
       || String(plugin.repo || "").toLowerCase().includes(keyword)
-      || String(plugin.directory || "").toLowerCase().includes(keyword);
+      || String(plugin.directory || "").toLowerCase().includes(keyword)
+      || (Array.isArray(plugin.nodes)
+        && plugin.nodes.some((node) => String(node).toLowerCase().includes(keyword)));
   });
 }
 
@@ -5416,8 +5423,12 @@ function puRender(panel) {
         : "";
       const updatable = puIsUpdatable(plugin);
       const url = String(plugin.url || "");
+      const nodeCount = Number(plugin.node_count) || (plugin.nodes || []).length;
+      const nodeNote = nodeCount
+        ? `节点 ${nodeCount} 个：${(plugin.nodes || []).slice(0, 8).join("、")}${nodeCount > 8 ? " 等" : ""}`
+        : "";
       const detail = puState.dataMode
-        ? `<em>${escapeHtml(plugin.directory || "")}${plugin.branch ? ` · ${escapeHtml(plugin.branch)}` : ""}${plugin.requirements ? " · requirements" : ""}${plugin.self ? " · 自身" : ""}</em>`
+        ? `<em>${escapeHtml(plugin.directory || "")}${plugin.branch ? ` · ${escapeHtml(plugin.branch)}` : ""}${plugin.requirements ? " · requirements" : ""}${nodeCount ? ` · ${nodeCount} 节点` : ""}${plugin.self ? " · 自身" : ""}</em>`
         : "";
       // 1.49.5：被挡住的行只报「未知」。本地改动 / 同名未跟踪文件让「这次能不能装上」
       // 无法判定，界面不再回放具体文件名与计数——明细留在任务结果与日志里，
@@ -5442,7 +5453,7 @@ function puRender(panel) {
       <div class="fm-pu-row${selected}${planned}${busy}${checked ? " is-checked" : ""}${updatable ? " is-update" : " is-locked"}"
            role="button" tabindex="0" data-pu-row="${escapeHtml(plugin.directory || "")}"
            aria-disabled="${updatable ? "false" : "true"}"
-           title="${escapeHtml([plugin.name, url, statusText, lagNote, unknownState ? "" : plugin.message, dirtyNote].filter(Boolean).join(" · "))}">
+           title="${escapeHtml([plugin.name, nodeNote, url, statusText, lagNote, unknownState ? "" : plugin.message, dirtyNote].filter(Boolean).join(" · "))}">
         ${mark}
         <span class="fm-pu-name"><strong>${escapeHtml(plugin.name || plugin.directory || "")}</strong>${detail}</span>
         <span class="fm-pu-url" title="${escapeHtml(url)}">${url ? escapeHtml(url) : "—"}</span>
@@ -5987,10 +5998,17 @@ function wirePluginUpdates(panel) {
   }
   const search = section.querySelector("[data-pu-search]");
   if (search) {
-    // 输入即过滤：搜到的行不用再点一次按钮，按钮只做「立即应用并回报数量」
+    // 输入即过滤（与「官方插件市场」一致）：搜到的行不用再点一次按钮。
+    // 原先靠「搜索插件」按钮回报的数量，改由输入后 400ms 的状态栏提示承担，
+    // 这样去掉按钮也不丢反馈。
     search.oninput = () => {
       puState.keyword = search.value;
       puRender(panel);
+      window.clearTimeout(puSearchTimer);
+      puSearchTimer = window.setTimeout(() => {
+        if (puState.running) return;
+        puSetStatus(panel, `筛选「${search.value || "全部"}」：${puVisiblePlugins().length} 个插件`);
+      }, 400);
     };
     search.onkeydown = (event) => {
       if (event.key === "Enter") {
@@ -5999,15 +6017,6 @@ function wirePluginUpdates(panel) {
         puRender(panel);
         puSetStatus(panel, `筛选「${search.value || "全部"}」：${puVisiblePlugins().length} 个插件`);
       }
-    };
-  }
-  const searchRun = section.querySelector("[data-pu-search-run]");
-  if (searchRun) {
-    searchRun.onclick = () => {
-      const keyword = String(search?.value || "");
-      puState.keyword = keyword;
-      puRender(panel);
-      puSetStatus(panel, `筛选「${keyword || "全部"}」：${puVisiblePlugins().length} 个插件`);
     };
   }
   const onlyUpdates = section.querySelector("[data-pu-only-updates]");

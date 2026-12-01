@@ -3348,12 +3348,55 @@ async def install_node_jobs(request: web.Request) -> web.Response:
 # ---------------------------------------------------------------------------
 
 
+_PLUGIN_NODE_INDEX: dict[str, Any] = {"stamp": None, "data": {}}
+PLUGIN_NODE_INDEX_TTL = 120.0
+
+
+def _plugin_node_index(folder_paths_module: Any) -> dict[str, list[str]]:
+    """节点类型 -> 所属 custom_nodes 一级目录名。
+
+    只读内存里的注册表，不跑子进程、不碰磁盘：``NODE_CLASS_MAPPINGS`` 的
+    ``__module__`` 反查 ``sys.modules[...].__file__``，再取路径里 ``custom_nodes``
+    后面那一段。结果按「注册表条数 + 120 秒」缓存，热装新插件后自动失效。
+    """
+    try:
+        import nodes as comfy_nodes
+    except Exception:  # noqa: BLE001 - 拿不到注册表就退化成「不能按节点名搜」
+        return {}
+    mapping = getattr(comfy_nodes, "NODE_CLASS_MAPPINGS", None) or {}
+    stamp = (len(mapping), int(time.time() // PLUGIN_NODE_INDEX_TTL))
+    if _PLUGIN_NODE_INDEX["stamp"] == stamp:
+        return dict(_PLUGIN_NODE_INDEX["data"])
+    index: dict[str, list[str]] = {}
+    for node_type, node_class in mapping.items():
+        module = sys.modules.get(str(getattr(node_class, "__module__", "") or ""))
+        file_path = str(getattr(module, "__file__", "") or "")
+        if not file_path:
+            continue
+        parts = [part for part in re.split(r"[\\/]+", file_path) if part]
+        lowered = [part.lower() for part in parts]
+        if "custom_nodes" not in lowered:
+            continue
+        position = lowered.index("custom_nodes") + 1
+        if position >= len(parts):
+            continue
+        directory = parts[position]
+        # 隐藏目录 / __pycache__ 不是插件；停用目录里的节点不会注册，自然也不会出现
+        if not directory or directory.startswith(".") or directory == "__pycache__":
+            continue
+        index.setdefault(directory, []).append(str(node_type))
+    data = {key: sorted(values)[: plugin_updater.NODE_NAME_LIMIT] for key, values in index.items()}
+    _PLUGIN_NODE_INDEX.update(stamp=stamp, data=data)
+    return dict(data)
+
+
 @PromptServer.instance.routes.get("/findmodels/plugin-updates")
 async def plugin_update_list(request: web.Request) -> web.Response:
     """首屏清单：只读 .git 里的文本文件，不联网、不跑 git 子进程。"""
     _bind_request_user(request)
     try:
-        state = await asyncio.to_thread(plugin_updater.list_plugins, folder_paths)
+        node_index = await asyncio.to_thread(_plugin_node_index, folder_paths)
+        state = await asyncio.to_thread(plugin_updater.list_plugins, folder_paths, node_index)
     except OSError as error:
         raise web.HTTPInternalServerError(text=f"读取 custom_nodes 失败：{error}") from error
     return web.json_response(state)

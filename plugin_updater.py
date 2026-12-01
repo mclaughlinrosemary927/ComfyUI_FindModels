@@ -40,6 +40,8 @@ from .node_installer import (
 )
 
 # 任务保留时长：界面轮询走到终点后就不再需要，但用户可能切走页签再回来，留半小时够用
+# 每个插件随清单下发的节点名条数上限（搜索与 tooltip 用，不是全量统计）
+NODE_NAME_LIMIT = 200
 JOB_TTL_SECONDS = 1800
 JOB_ACTIVE_STATUSES = {"queued", "running"}
 GIT_TIMEOUT = 180
@@ -198,8 +200,16 @@ def _local_entry(directory: Path) -> dict[str, Any] | None:
     }
 
 
-def list_plugins(folder_paths_module: Any) -> dict[str, Any]:
-    """列出 custom_nodes 下全部插件目录及本地 Git 信息（首屏用，纯文件读取）。"""
+def list_plugins(
+    folder_paths_module: Any,
+    node_index: dict[str, list[str]] | None = None,
+) -> dict[str, Any]:
+    """列出 custom_nodes 下全部插件目录及本地 Git 信息（首屏用，纯文件读取）。
+
+    ``node_index`` 是「插件目录名 -> 该目录注册到 ComfyUI 的节点类型」，由调用方从
+    运行中的 ``NODE_CLASS_MAPPINGS`` 反查后传入：本模块不 import ComfyUI 的节点树，
+    保持可单测。界面用它实现「按节点名搜插件」。
+    """
     root = _comfy_root(folder_paths_module)
     custom_nodes = root / "custom_nodes"
     try:
@@ -210,10 +220,15 @@ def list_plugins(folder_paths_module: Any) -> dict[str, Any]:
     except OSError:
         directories = []
     plugins = [entry for entry in (_local_entry(path) for path in directories) if entry]
+    index = node_index or {}
     for plugin in plugins:
         if plugin["self"]:
             plugin["status"] = "self"
             plugin["status_text"] = "自身"
+        names = [str(item) for item in (index.get(plugin["directory"]) or [])]
+        # 节点名只用于搜索与 tooltip：上限挡住个别插件注册上千个节点把回包撑大
+        plugin["nodes"] = names[:NODE_NAME_LIMIT]
+        plugin["node_count"] = len(names)
     return {
         "root": str(custom_nodes),
         "plugins": plugins,

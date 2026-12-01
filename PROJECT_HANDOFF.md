@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.49.7`
+> 当前项目版本：`1.49.8`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -194,6 +194,15 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **搜索行复刻 + 按节点名搜插件（1.49.8）**：
+  - 诉求：把「官方插件市场」红框里的搜索区（标签 + 宽输入 + 搜索引擎 + 勾选项 + 刷新）复刻到「插件节点更新」，且不丢原有功能。
+  - 版式：第一行 `搜索插件` + 宽输入（占位符「输入插件名 / 节点名」）+ `搜索引擎` + 数据模式 / 仅显示有更新（胶囊）+ `刷新插件列表`；第二行保留计划更新 / 批量 / 检查当前 / 检查全部。
+  - 铁律：镜像源只能有一个控件。它从操作区上移到搜索行后仍叫 `data-pu-mirror`、仍写 `nodeMirrorKey`；两处下拉会让「检查走哪个源」出现两种显示。
+  - 铁律：去掉「搜索插件」按钮就必须把它的反馈接住——输入即筛 + 400ms 防抖回报「筛选「…」：N 个插件」，否则筛选成功也像是没反应。
+  - 节点名来源：`_plugin_node_index()` 读运行中的 `NODE_CLASS_MAPPINGS`，`__module__` → `__file__` → `custom_nodes` 下一级目录；**不要**在 `plugin_updater.py` 里 import ComfyUI 节点树（会破坏单测）。
+  - 铁律：`node_count` 是真实总数，`nodes` 是截断后的前 `NODE_NAME_LIMIT` 条；别用 `len(nodes)` 当计数。
+  - 未搬项：「屏蔽已安装插件」在本面板会把 149 行全部清空（本面板列的全是已安装项），改由「仅显示有更新」承担筛选。
+  - 验收：`tests/test_plugin_updater.py::NodeIndexTests`（3 项）、`SearchRowUiTests`（4 项）、`scratch/probe_pu_search_row.py`（8899 实机 17 项）。
 - **已停用插件点卸载无效（1.49.7）**：
   - 症状：插件状态是「已停用」时，点「卸载」完全没有反应；即使有反应也只会得到一句「卸载完成：目录已改名为 .disabled」，而磁盘什么都没变。
   - 根因一（拦截）：`puSyncButtons()` 的 `selfBlocked` 里带了 `plugin.disabled`，停用插件的卸载按钮是真 `disabled`，浏览器对 `disabled` 按钮不派发 click。禁用条件现在只留「自身 / 任务运行中」——`disabled` 不等于不可操作，卸载本身就是把目录改名成 `.disabled`。

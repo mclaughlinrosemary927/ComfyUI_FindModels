@@ -1194,7 +1194,29 @@
 .fm-pu-chip.is-warn { color: #fcd34d; background: #2a2114; border-color: #7a5a20; }
 
 .fm-pu-toolbar { display: flex; flex-wrap: wrap; margin-bottom: 8px; align-items: center; gap: 8px; }
-.fm-pu-search { display: flex; flex: 1 1 210px; min-width: 140px; gap: 6px; }
+/* 搜索行比照「官方插件市场」：标签 + 宽输入框，右边依次是搜索引擎 / 勾选项 / 刷新 */
+.fm-pu-search { display: flex; flex: 1 1 320px; min-width: 220px; align-items: center; gap: 8px; }
+.fm-pu-search-label { flex: 0 0 auto; color: #cdd5e1; font-size: 12px; white-space: nowrap; }
+.fm-pu-engine { display: inline-flex; align-items: center; gap: 6px; color: #9aa5b4; font-size: 11px; white-space: nowrap; }
+/* 图2 的「数据模式 / 屏蔽已安装插件」是带边框的胶囊，不是一个裸勾选框 */
+.fm-pu-toolbar .fm-pu-switch {
+  padding: 4px 10px;
+  border: 1px solid #3a4a63;
+  border-radius: 999px;
+  background: #1a2130;
+  color: #cdd5e1;
+}
+.fm-pu-toolbar .fm-pu-switch:hover { border-color: #4d6a99; background: #223049; }
+.fm-pu-toolbar .fm-pu-switch:has(input:checked) { border-color: #6b63ff; background: #232a4d; color: #dfe6ff; }
+.fm-pu-engine select {
+  max-width: 180px;
+  padding: 5px 6px;
+  color: #e5e7eb;
+  background: #0f141a;
+  border: 1px solid #333c48;
+  border-radius: 5px;
+  font-size: 11px;
+}
 .fm-pu-search input {
   flex: 1 1 auto;
   min-width: 0;
@@ -1208,7 +1230,6 @@
 }
 .fm-pu-search input:focus { outline: none; border-color: #5b8def; box-shadow: 0 0 0 2px #5b8def33; }
 .fm-pu-search input::placeholder { color: #6f7987; }
-.fm-pu-search button { flex: 0 0 auto; padding: 4px 9px !important; font-size: 11px; }
 
 .fm-pu-switch { display: inline-flex; align-items: center; gap: 5px; color: #cdd5e1; font-size: 11px; white-space: nowrap; }
 .fm-pu-switch input { width: 13px; height: 13px; margin: 0; accent-color: #6b63ff; }
