@@ -7,7 +7,7 @@
 - 项目名：`ComfyUI_FindModels`
 - GitHub：`https://github.com/mclaughlinrosemary927/ComfyUI_FindModels`
 - 主分支：`main`
-- 版本号：`1.52.0`（`pyproject.toml`）
+- 版本号：`1.52.1`（`pyproject.toml`）
 - 用途：扫描当前 ComfyUI 工作流，识别缺失模型与缺失节点，只显示尚未解决的依赖，并辅助加载、迁移、下载与安装。
 
 ## 模块职责
@@ -36,6 +36,8 @@
 - 夸克：加密登录态（按访问者隔离）、Cookie 抓取引导面板、模型库链接增删（数量不限，所有库处理逻辑完全一致）、持久索引、经官方客户端下载。
 
 ## 版本记录
+
+- `1.52.1`：「需要提取码」不再被当成链接失效，并清掉添加链接框的浏览器自动填充残留。① **根因**：检测链路固定发空 `passcode`（提取码不出本机），带码的分享必然 `reachable=False`；行状态早用 `needPwd` 排除了它，但告警条与「检测全部链接」反馈各写了一份 `library.reachable === false` 的 filter，于是同一行上出现「绿字『提取码已存』+ 红色『1 个链接不可访问』」。② **修法**：后端在检测结论与 payload 里显式上报 `needs_passcode`（`_library_needs_passcode()` 单一判据，启动日志也分开统计）；前端抽 `libNeedsPwdOf()` / `libFailedOf()`，行状态、告警条、检测反馈三处共用，源码护栏禁止再出现裸 `filter((library) => library.reachable === false)`。③ **文案**：已存码时结论为「N 个链接全部可访问，其中 M 个使用本机保存的提取码（未联网校验）」——验真就得把码发出去，所以只说保存、不说验证过。④ **输入框残留**：`[data-quark-lib-url]` / `[data-quark-lib-name]` 补 `autocomplete="off"`，并在面板初始化时清空一次；实测 Chrome 会把历史输入（用户的下载目录路径）填进备注名框，看起来像配置里的残留条目。⑤ **验收**：`QuarkLibraryVerdictUiTests` 6 项 + `test_passcode_reason_is_not_a_dead_link` / `test_payload_marks_passcode_rows_explicitly` 2 项，全量 433 项单测；`scratch/probe_157_lib_verdict.py` 实机 11 项全 PASS（8 行中 1 行「提取码已存」、告警条转绿、两个输入框为空）。
 
 - `1.52.0`：官方插件市场按参考截图重做版式与配色。① **取色方式**：不再凭印象调灰阶，改为对参考 PNG 逐像素取样（ClearType 抗锯齿下取区域内众数），得到 `#0b0d12` 底 / `#10141c` 行 / `#1d2330` 分隔 / `#1c222e` 表头 / `#1a1f29` 输入 / `#252b38` 描边 / `#e7eaf0` 正文 / `#8a93a6` 次要 / `#7c5cff` 强调 / `#4cc3f7` 青色，全部落成 `.fm-mk` 上的 CSS 变量。② **结构**：去掉「3 官方插件市场」标题头，板块顶部换成参考里的五 tab 条（ComfyUI更新 / 插件节点更新 / 官方插件市场 / TE插件市场 / 工作流识别安装），选中项白字加粗 + 3px `#7c5cff` 下划线；索引计数退成右上角淡字。③ **状态**：行去斑马纹、统一 `#10141c` + 1px 分隔；悬停 `#151a24`；选中 `#1d2330` + 左侧 2px 紫条；禁用按钮暗字 `#5a6376` + `#141922` 底且 `opacity: 1`；勾选框 accent 统一紫色。④ **未接入项**：`ComfyUI更新` 与 `TE插件市场` 没有数据源，点击不伪造数据，只在状态栏如实说明缺什么；另三个 tab 就地滚到对应板块并闪一次紫框。⑤ **验收**：`scratch/probe_156_market_palette.py` 40 项实机全 PASS（静态色 + hover / 选中 / 禁用 + tab 下划线与青色徽章）、`scratch/probe_market_board.py` 26 项全 PASS、全量 425 项单测。
 

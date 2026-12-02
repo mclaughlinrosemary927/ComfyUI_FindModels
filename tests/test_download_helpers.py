@@ -910,6 +910,36 @@ class QuarkLibraryLinkTests(unittest.TestCase):
         self.assertEqual(fm_module._library_probe_reason({"code": 41000, "message": "分享已取消"}), "分享已取消")
         self.assertIn("不可访问", fm_module._library_probe_reason({"code": 1}))
 
+    def test_passcode_reason_is_not_a_dead_link(self):
+        """「需要提取码」不是失效。
+
+        检测链路固定发空 passcode（提取码不出本机），所以带码的分享必然 reachable=False。
+        界面必须能用 needs_passcode 把它摘出来，否则用户填完码还会看到「1 个链接不可访问」。
+        """
+        need = fm_module._library_probe_reason({"code": 41004, "message": "分享需要提取码"})
+        dead = fm_module._library_probe_reason({"code": 1})
+        self.assertTrue(fm_module._library_needs_passcode(need))
+        self.assertFalse(fm_module._library_needs_passcode(dead))
+        self.assertFalse(fm_module._library_needs_passcode(""))
+        self.assertFalse(fm_module._library_needs_passcode(None))
+
+    def test_payload_marks_passcode_rows_explicitly(self):
+        fm_module._save_quark_libraries([
+            {"name": "A", "share_id": "aaa111", "url": "https://pan.quark.cn/s/aaa111"},
+            {"name": "B", "share_id": "bbb222", "url": "https://pan.quark.cn/s/bbb222"},
+        ])
+        fm_module._save_library_check({
+            "at": 1700000000.0,
+            "source": "startup",
+            "results": [
+                {"share_id": "aaa111", "reachable": True, "reason": "", "checked_at": 1.0},
+                {"share_id": "bbb222", "reachable": False, "reason": "需要提取码，无法自动读取", "checked_at": 1.0},
+            ],
+        })
+        first, second = _quark_library_payload()["libraries"]
+        self.assertFalse(first["needs_passcode"])
+        self.assertTrue(second["needs_passcode"], "前端靠这个字段分流，不能再靠文本猜")
+
     def test_run_library_check_persists_startup_result(self):
         fm_module._save_quark_libraries([
             {"name": "A", "share_id": "aaa111", "url": "https://pan.quark.cn/s/aaa111"},

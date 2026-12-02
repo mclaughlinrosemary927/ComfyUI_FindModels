@@ -173,6 +173,10 @@ QUARK_PASSCODES_CONFIG = Path(__file__).with_name("quark_passcodes.json")
 # 检测的瞬时状态（是否正在跑、最近一次异常）；持久结论落在上面的 JSON 里
 LIBRARY_CHECK_STATE: dict[str, Any] = {"running": False, "started_at": 0.0, "error": ""}
 LIBRARY_CHECK_STARTUP_DELAY = 8.0
+# 「链接需要提取码」不是「链接失效」：前者等用户填码，后者才是真挂了。
+# 检测时 passcode 恒为空串（提取码不出本机），所以带码的分享一定落在这条结论上，
+# 界面必须能把它和真正的失效分开，否则用户填完码仍会看到「1 个链接不可访问」。
+LIBRARY_PASSCODE_REASON = "需要提取码，无法自动读取"
 EXTERNAL_INDEX_CACHE: dict[str, list[dict[str, Any]]] = {}
 EXTERNAL_INDEX_KEY: tuple[str, ...] | None = None
 EXTERNAL_INDEX_TASK: asyncio.Task[Any] | None = None
@@ -2038,10 +2042,21 @@ def _library_probe_reason(token_data: Any) -> str:
     message = str((token_data or {}).get("message") or "").strip()
     lowered = message.lower()
     if "passcode" in lowered or "提取码" in message:
-        return "需要提取码，无法自动读取"
+        return LIBRARY_PASSCODE_REASON
     if message:
         return message[:80]
     return "分享链接不可访问（可能已失效或已取消分享）"
+
+
+def _library_needs_passcode(reason: Any) -> bool:
+    """结论是不是「只缺提取码」。
+
+    检测链路固定发空 passcode（这是 1.51.0 的硬边界：提取码不许进任何请求体），
+    因此「带码的分享」一定被判成不可达。调用方必须用本函数把它与真正的失效分开：
+    行状态、告警条、检测反馈三处共用这一条判据，不允许各写一份 filter。
+    """
+    text = str(reason or "")
+    return LIBRARY_PASSCODE_REASON in text or "passcode" in text.lower()
 
 
 async def _probe_library_links(libraries: list[dict[str, str]]) -> list[dict[str, Any]]:
@@ -2064,6 +2079,8 @@ async def _probe_library_links(libraries: list[dict[str, str]]) -> list[dict[str
                 "url": library["url"],
                 "reachable": not reason,
                 "reason": reason,
+                # 显式分开上报：前端不必再靠 reason 文本猜这一行是「缺码」还是「真失效」
+                "needs_passcode": _library_needs_passcode(reason),
                 "checked_at": time.time(),
             })
     return results
@@ -2108,10 +2125,23 @@ def _start_library_check_thread(delay: float = LIBRARY_CHECK_STARTUP_DELAY) -> N
             print(f"[ComfyUI_FindModels] 启动时模型库检测失败：{type(error).__name__}: {error}", flush=True)
             return
         if state.get("results"):
-            failed = [item for item in state["results"] if not item.get("reachable")]
+            # 「需要提取码」不算失效：检测固定发空 passcode，带码的分享必然落在这里，
+            # 把它混进「不可访问」会让用户以为分享挂了。
+            failed = [
+                item for item in state["results"]
+                if not item.get("reachable") and not _library_needs_passcode(item.get("reason"))
+            ]
+            waiting = [
+                item for item in state["results"]
+                if _library_needs_passcode(item.get("reason"))
+            ]
             scope = f"{len(state['results'])} 个模型库链接，{len(failed)} 个不可访问"
             if failed:
                 scope += "：" + "、".join(str(item.get("name") or "") for item in failed)
+            if waiting:
+                scope += f"；{len(waiting)} 个需要提取码：" + "、".join(
+                    str(item.get("name") or "") for item in waiting
+                )
             print(f"[ComfyUI_FindModels] 启动检测完成：{scope}", flush=True)
 
     threading.Thread(target=runner, name="findmodels-library-check", daemon=True).start()
@@ -2137,6 +2167,7 @@ def _quark_library_payload(libraries: list[dict[str, str]] | None = None) -> dic
         if probed:
             entry["reachable"] = bool(probed.get("reachable"))
             entry["reason"] = str(probed.get("reason") or "")
+            entry["needs_passcode"] = _library_needs_passcode(entry["reason"])
             entry["checked_at"] = float(probed.get("checked_at") or check["at"] or 0)
         entries.append(entry)
     return {
