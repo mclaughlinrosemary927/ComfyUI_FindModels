@@ -2734,33 +2734,6 @@ function mkBind(panel) {
     mkSyncChrome(panel);
   });
 
-  // tab 条：三个已有板块就地滚动过去并闪一下；两个没接入的给出明确说法，不做静默空操作
-  panel.querySelectorAll("[data-mk-tab]").forEach((tab) =>
-    tab.addEventListener("click", () => {
-      const key = tab.dataset.mkTab;
-      if (key === "market") return;
-      if (key === "comfyui" || key === "te") {
-        mkSetStatus(
-          panel,
-          key === "comfyui"
-            ? "ComfyUI 更新板块尚未接入：要先确定是直接对 ComfyUI 仓库做 git merge --ff-only，还是走官方更新脚本"
-            : "TE 插件市场尚未接入：还缺一个可用的索引地址（不能凭空造数据）",
-          "warn"
-        );
-        return;
-      }
-      const block = panel.querySelector(key === "plugins" ? "[data-pu]" : "[data-wf]");
-      if (!block) {
-        mkSetStatus(panel, "没找到对应板块，请改用页面上的板块标题定位", "error");
-        return;
-      }
-      block.scrollIntoView({ block: "start", behavior: "smooth" });
-      block.classList.add("is-flash");
-      window.setTimeout(() => block.classList.remove("is-flash"), 1400);
-      mkSetStatus(panel, key === "plugins" ? "已跳到「插件节点更新」板块" : "已跳到「工作流识别安装」板块");
-    })
-  );
-
   panel.querySelector("[data-mk-hide-installed]")?.addEventListener("change", (event) => {
     mkState.hideInstalled = event.target.checked;
     void mkLoad(panel, { reset: true });
@@ -3088,20 +3061,15 @@ function ensurePanel() {
         </div>
       </section>
       <section class="fm-block fm-mk" data-mk aria-label="官方插件市场">
-        <div class="fm-mk-shell" data-mk-shell>
-          <div class="fm-mk-tabs" role="tablist" aria-label="插件相关板块">
-            <button type="button" class="fm-mk-tab is-todo" role="tab" aria-selected="false" data-mk-tab="comfyui"
-                    title="ComfyUI 本体更新：本版本还没有接入（需要先确定是否直接对 ComfyUI 仓库做 merge --ff-only）">ComfyUI更新</button>
-            <button type="button" class="fm-mk-tab" role="tab" aria-selected="false" data-mk-tab="plugins"
-                    title="跳到「插件节点更新」板块">插件节点更新</button>
-            <button type="button" class="fm-mk-tab is-active" role="tab" aria-selected="true" data-mk-tab="market"
-                    title="当前板块">官方插件市场</button>
-            <button type="button" class="fm-mk-tab is-todo" role="tab" aria-selected="false" data-mk-tab="te"
-                    title="TE 插件市场：本版本还没有接入（缺索引地址）">TE插件市场</button>
-            <button type="button" class="fm-mk-tab" role="tab" aria-selected="false" data-mk-tab="workflow"
-                    title="跳到「工作流识别安装」板块">工作流识别安装</button>
-            <span class="fm-mk-chip" data-mk-chip>尚未读取索引</span>
+        <header class="fm-block-head">
+          <span class="fm-block-index" aria-hidden="true">3</span>
+          <div class="fm-block-copy">
+            <strong>官方插件市场</strong>
+            <span>ComfyUI-Manager 官方索引里的全部插件：按插件名 / 作者 / 简介检索，勾选后直接装进 custom_nodes</span>
           </div>
+          <span class="fm-mk-chip" data-mk-chip>尚未读取索引</span>
+        </header>
+        <div class="fm-mk-shell" data-mk-shell>
           <div class="fm-mk-toolbar">
             <span class="fm-mk-label">搜索插件:</span>
             <input class="fm-mk-search" type="search" data-mk-search placeholder="输入插件名 / 节点名" autocomplete="off"
@@ -3563,13 +3531,14 @@ function ensurePanel() {
     box.textContent = text;
   };
   // 单一判定，禁止各处再写自己的 filter：
-  // 检测链路固定发空 passcode（提取码不出本机），所以「带码的分享」一定 reachable=false，
-  // 但它不是失效 —— 行状态、告警条、检测反馈三处必须用同一套判定，否则就会出现
-  // 「行上绿字『提取码已存』、下面红色『1 个链接不可访问』」这种自相矛盾的界面。
+  // 「需要提取码」既可能是还没填，也可能是填了但被夸克拒绝；两者都由后端
+  // needs_passcode 标记，本地 verified 只负责再细分。行状态、告警条、检测反馈
+  // 三处必须共用这一套判定，否则会出现「行上绿字、下面红色」的自相矛盾界面。
   const libNeedsPwdOf = (library) =>
     library?.needs_passcode === true || /提取码|passcode|pwd/i.test(String(library?.reason || ""));
   const libFailedOf = (library) => library?.reachable === false && !libNeedsPwdOf(library);
-  // 自动检测结论：每个运行期启动后由后端检测一次，这里只负责把结论讲清楚
+  // 自动检测结论：每个运行期启动后由后端检测一次（带码的库会顺带联网校验提取码），
+  // 这里只负责把结论讲清楚
   const renderLibraryCheckLine = (result, libraries) => {
     const line = panel.querySelector("[data-quark-lib-check]");
     if (!line) return;
@@ -3580,10 +3549,15 @@ function ensurePanel() {
       return;
     }
     const failed = libraries.filter(libFailedOf);
-    // 需要提取码：没填码的等用户操作，已填码的已经把链接“建立”起来了，不该再报错
+    // 需要提取码：没填码的等用户操作，填了但没通过的要明确说“码不对”
     const waitingPwd = libraries.filter(libNeedsPwdOf);
-    const pwdSaved = waitingPwd.filter((library) => pwdStateOf(library.share_id).kind === "set");
-    const pwdMissing = waitingPwd.length - pwdSaved.length;
+    const pwdMissing = waitingPwd.filter((library) => pwdStateOf(library.share_id).kind === "none");
+    const pwdRejected = libraries.filter((library) => pwdStateOf(library.share_id).kind === "invalid");
+    const pwdVerified = libraries.filter((library) => pwdStateOf(library.share_id).verified === true);
+    const pwdUnverified = libraries.filter((library) => {
+      const state = pwdStateOf(library.share_id);
+      return state.kind === "set" && state.verified !== true;
+    });
     const pending = libraries.filter((library) => typeof library.reachable !== "boolean");
     const when = checkAgeText(check.at);
     // 不管是启动时自动检测还是手动点「检测全部链接」，结论行统一说“最近一次检测”，
@@ -3597,19 +3571,25 @@ function ensurePanel() {
     } else if (!Number(check.at) || !(check.results || []).length) {
       // 有库但还没有对应这批链接的检测结论（例如上次检测时列表是空的）
       kind = "idle";
-      text = "还没有这批链接的检测记录：点「检测全部链接」立即核对，之后每次启动都会自动检测。";
+      text = "还没有这批链接的检测记录：点「检测全部链接」立即核对，之后每次启动都会自动检测并校验提取码。";
     } else if (failed.length) {
       kind = "err";
       text = `${sourceText}：${libraries.length} 个链接中 ${failed.length} 个不可访问（${failed.map((item) => item.name).join("、")}）${when ? ` · ${when}` : ""}`;
-    } else if (pwdMissing) {
+    } else if (pwdRejected.length) {
+      kind = "err";
+      text = `${sourceText}：${pwdRejected.length} 个提取码未通过夸克校验（${pwdRejected.map((item) => item.name).join("、")}），请重新输入${when ? ` · ${when}` : ""}`;
+    } else if (pwdMissing.length) {
       kind = "warn";
-      text = `${sourceText}：${libraries.length} 个链接中 ${pwdMissing} 个需要提取码（${waitingPwd.filter((library) => pwdStateOf(library.share_id).kind !== "set").map((item) => item.name).join("、")}），填一次即可${when ? ` · ${when}` : ""}`;
+      text = `${sourceText}：${libraries.length} 个链接中 ${pwdMissing.length} 个需要提取码（${pwdMissing.map((item) => item.name).join("、")}），填一次即可${when ? ` · ${when}` : ""}`;
     } else if (pending.length) {
       kind = "warn";
       text = `${sourceText}：${libraries.length - pending.length} 个链接可访问，${pending.length} 个尚未检测${when ? ` · ${when}` : ""}`;
-    } else if (pwdSaved.length) {
-      // 有码的行无法联网验真（验真就得把码发出去），这里如实说“已保存、未联网校验”
-      text = `${sourceText}：${libraries.length} 个链接全部可访问，其中 ${pwdSaved.length} 个使用本机保存的提取码（未联网校验）${when ? ` · ${when}` : ""}`;
+    } else if (pwdUnverified.length) {
+      // 有码但这次没校验成功（网络/代理异常）：不能谎称已验证
+      kind = "warn";
+      text = `${sourceText}：${pwdUnverified.length} 个提取码这次没能确认校验结果（${pwdUnverified.map((item) => item.name).join("、")}），下次检测会重试${when ? ` · ${when}` : ""}`;
+    } else if (pwdVerified.length) {
+      text = `${sourceText}：${libraries.length} 个链接全部可访问，其中 ${pwdVerified.length} 个用的提取码已联网校验通过${when ? ` · ${when}` : ""}`;
     } else {
       text = `${sourceText}：${libraries.length} 个链接全部可访问${when ? ` · ${when}` : ""}`;
     }
@@ -3621,19 +3601,24 @@ function ensurePanel() {
     line.className = `fm-quark-lib-check ${kind}`;
     line.textContent = text;
   };
-  // 提取码只在本机流转：读出来只用于把 ?pwd= 拼进交给浏览器的跳转地址，写入走
-  // /findmodels/quark-passcodes 落到本机 json。它绝不进入任何夸克接口请求体
-  // （检测链接时 passcode 恒为空串），也不随任何外发请求离开本机。
+  // 提取码：既用于浏览器跳转地址的 ?pwd=，也用于 share_token 的联网校验（保存时一次、
+  // 每次启动检测时一次）。码存在本机 json，不写日志；界面只用 verified 一个字段判断状态。
   const quarkPwd = { map: {}, editing: "", last: null };
   const pwdStateOf = (shareId) => {
     const item = shareId ? quarkPwd.map[shareId] : null;
-    if (!item || !item.code) return { kind: "none", code: "", invalid: false };
-    return { kind: item.invalid ? "invalid" : "set", code: item.code, invalid: !!item.invalid };
+    if (!item || !item.code) return { kind: "none", code: "", verified: null, verifiedAt: 0 };
+    const verified = typeof item.verified === "boolean" ? item.verified : null;
+    return {
+      kind: verified === false ? "invalid" : "set",
+      code: item.code,
+      verified,
+      verifiedAt: Number(item.verified_at) || 0,
+    };
   };
   const browseUrlOf = (url, shareId) => {
     const state = pwdStateOf(shareId);
     if (!state.code) return url;
-    // 提取码只拼在交给浏览器的地址上，由夸克网页自己校验；本插件不拿它发请求。
+    // 码拼在交给浏览器的地址上，由夸克网页自己校验；后端另有一份用于 token 校验。
     return `${url}${url.includes("?") ? "&" : "?"}pwd=${encodeURIComponent(state.code)}`;
   };
   const loadQuarkPasscodes = async () => {
@@ -3646,12 +3631,14 @@ function ensurePanel() {
     }
     return quarkPwd.map;
   };
-  // 分享链接被替换后 share_id 会变，旧码对新链接没有意义：这里给出「需要重新输入」的理由
+  // 分享链接被替换后 share_id 会变，旧码对新链接没有意义：这里给出「需要重新输入」的理由。
+  // 顺序要紧：码被拒时后端同样会标 needs_passcode，必须先认 verified=False，否则
+  // 界面会把「码错了」说成「还没填」。
   const pwdHintOf = (library) => {
-    if (libNeedsPwdOf(library)) return "need";
     const state = pwdStateOf(library?.share_id);
     if (state.kind === "invalid") return "invalid";
-    return "";
+    if (libNeedsPwdOf(library)) return "need";
+    return state.kind === "set" ? "verified" : "";
   };
   const renderQuarkLibraries = (result) => {
     const box = panel.querySelector("[data-quark-libraries]");
@@ -3671,48 +3658,50 @@ function ensurePanel() {
       const pwd = pwdStateOf(library.share_id);
       const hint = pwdHintOf(library);
       const needPwd = hint === "need";
-      const failed = library.reachable === false && !needPwd;
-      // 需要提取码时状态要能一路走到底：需要提取码 → 已存（绿）→ 失效（琥珀）→ 重填。
-      // 已设码却仍显示「需要提取码」，用户会以为自己白填了 —— 这里必须区分开。
-      const statusText = needPwd
-        ? pwd.kind === "set"
-          ? "提取码已存"
-          : pwd.kind === "invalid"
-            ? "提取码失效"
-            : "需要提取码"
-        : failed
-          ? "链接失败"
-          : library.reachable === true
-            ? "链接正常"
-            : "已配置";
-      const statusClass = needPwd
-        ? pwd.kind === "set"
-          ? "ready"
-          : "pwd"
+      const pwdBad = hint === "invalid";
+      const pwdOk = hint === "verified";
+      const failed = library.reachable === false && !needPwd && !pwdBad;
+      // 需要提取码时状态要能一路走到底：需要提取码 → 待校验 → 已验证（绿）→ 失效（琥珀）→ 重填。
+      // 码被拒后仍显示「需要提取码」，用户会以为自己白填了 —— 这里必须区分开。
+      const statusText = pwdBad
+        ? "提取码失效"
+        : needPwd
+          ? "需要提取码"
+          : failed
+            ? "链接失败"
+            : pwdOk
+              ? "提取码已验证"
+              : library.reachable === true
+                ? "链接正常"
+                : "已配置";
+      const statusClass = pwdBad || needPwd
+        ? "pwd"
         : failed
           ? "failed"
           : library.reachable === true
             ? "ready"
             : "pending";
-      const statusTitle = needPwd
-        ? pwd.kind === "set"
-          ? "已保存提取码：点「打开」会自动带上，由夸克网页校验"
-          : pwd.kind === "invalid"
-            ? "上次保存的提取码被标记为失效，点「提取码失效」重新输入"
+      const statusTitle = pwdBad
+        ? "夸克拒绝了这组提取码（启动检测或保存时校验未通过）：点「提取码失效」重新输入"
+        : needPwd
+          ? pwd.kind === "set"
+            ? "提取码已保存，但这次没能联网校验；下次启动或检测会重试"
             : "这个分享需要提取码：点「＋提取码」填一次，之后点「打开」会自动带上"
-        : failed
-          ? (library.reason || "分享链接不可访问")
-          : "";
+          : pwdOk
+            ? "启动检测时已联网校验：夸克接受了这组提取码，链接可正常访问"
+            : failed
+              ? (library.reason || "分享链接不可访问")
+              : "";
       const pwdLabel = pwd.kind === "set" ? "提取码 ✓" : pwd.kind === "invalid" ? "提取码失效" : "＋提取码";
       const pwdTitle = pwd.kind === "set"
-        ? "已保存提取码（只在本机）：点击可更换或删除"
+        ? "已保存提取码：保存时与每次启动都会联网校验；点击可更换或删除"
         : pwd.kind === "invalid"
-          ? "上次保存的提取码可能已失效：点击重新输入"
-          : "为这个分享链接保存提取码（只存在本机，不上传）";
+          ? "这组提取码没通过夸克校验：点击重新输入"
+          : "为这个分享链接保存提取码（存本机；保存时联网校验一次）";
       const pwdClass = pwd.kind === "set" ? " is-set" : pwd.kind === "invalid" ? " is-invalid" : "";
       // 只有确实需要提取码的分享才出现这个按钮：普通分享多一个入口纯属噪音。
       // 已经存过码的照旧显示，否则用户没有地方更换或删除它。
-      const showPwd = needPwd || pwd.kind !== "none";
+      const showPwd = needPwd || pwdBad || pwd.kind !== "none";
       const editor = quarkPwd.editing === library.share_id
         ? `
         <div class="fm-quark-pwd-editor" data-quark-pwd-editor="${escapeHtml(library.share_id || "")}">
@@ -3721,11 +3710,11 @@ function ensurePanel() {
             <input type="text" maxlength="8" autocomplete="off" spellcheck="false" inputmode="latin"
                    placeholder="4 位字母数字" value="${escapeHtml(pwd.code || "")}" data-quark-pwd-input>
           </label>
-          <button class="fm-quark-pwd-save" data-quark-pwd-save>保存</button>
+          <button class="fm-quark-pwd-save" data-quark-pwd-save>保存并校验</button>
           ${pwd.kind === "none" ? "" : '<button data-quark-pwd-invalid title="打开分享页发现码不对时点这里，界面会提示重新输入">标记失效</button>'}
           ${pwd.kind === "none" ? "" : '<button class="fm-quark-pwd-clear" data-quark-pwd-clear title="删除这个链接的提取码">删除</button>'}
           <button data-quark-pwd-cancel>取消</button>
-          <span class="fm-quark-pwd-note">只存本机，点「打开」时自动带入，不上传。</span>
+          <span class="fm-quark-pwd-note">保存时联网校验一次，之后每次启动也会校验；码只存在本机，不写日志。</span>
         </div>`
         : "";
       return `
@@ -3774,10 +3763,19 @@ function ensurePanel() {
     });
     const submitPasscode = async (payload) => {
       try {
-        const result = await post("/findmodels/quark-passcodes", payload);
+        // 保存会在后端联网校验一次，超时按单条校验给足（不要用默认 60s 等到超时）
+        const result = await post("/findmodels/quark-passcodes", payload, { timeoutMs: 35000 });
         if (result && result.passcodes) quarkPwd.map = result.passcodes;
         quarkPwd.editing = "";
-        renderQuarkLibraries(quarkPwd.last);
+        // 校验会改变该行的 reachable / needs_passcode：重取库列表，避免行状态与结论行
+        // 停在上一轮（否则「码已经对了」还会显示需要提取码）
+        let fresh = null;
+        try {
+          fresh = await get("/findmodels/quark-libraries", { timeoutMs: 15000 });
+        } catch (error) {
+          fresh = null;
+        }
+        renderQuarkLibraries(fresh || quarkPwd.last);
         setLibFeedback(result?.ok === false ? "err" : "ok", result?.message || "已完成");
       } catch (error) {
         setLibFeedback("err", `保存提取码失败：${requestErrorText(error)}`);
@@ -3890,6 +3888,8 @@ function ensurePanel() {
   const recheckLibrariesSilently = async () => {
     try {
       const result = await post("/findmodels/quark-libraries/check", {}, { timeoutMs: 60000 });
+      // 检测会顺带联网校验提取码并回写 verified：不重读就会一直显示旧结论
+      await loadQuarkPasscodes();
       renderQuarkLibraries(result);
       if (result.configured) renderQuarkAuth(result);
     } catch (error) {
@@ -4248,6 +4248,8 @@ function ensurePanel() {
   const refreshLibraryCheck = async () => {
     try {
       const result = await post("/findmodels/quark-libraries/check", {}, { timeoutMs: 45000 });
+      // 本轮检测已把提取码的校验结论写回本机：先同步 verified 再渲染
+      await loadQuarkPasscodes();
       renderQuarkLibraries(result);
       if (result.configured) {
         renderQuarkAuth(result);
@@ -4271,13 +4273,16 @@ function ensurePanel() {
       // 与行状态、告警条共用 libFailedOf：需要提取码 ≠ 链接失效
       const failed = libraries.filter(libFailedOf);
       const waiting = libraries.filter(libNeedsPwdOf);
-      const missing = waiting.filter((library) => pwdStateOf(library.share_id).kind !== "set");
+      const missing = waiting.filter((library) => pwdStateOf(library.share_id).kind === "none");
+      const rejected = libraries.filter((library) => pwdStateOf(library.share_id).kind === "invalid");
       if (failed.length) {
         setLibFeedback("err", `有 ${failed.length} 个链接无法访问：${failed.map((library) => library.name).join("、")}`);
+      } else if (rejected.length) {
+        setLibFeedback("warn", `${rejected.length} 个提取码未通过夸克校验（${rejected.map((library) => library.name).join("、")}）：点该行的「提取码失效」重新输入。`);
       } else if (missing.length) {
-        setLibFeedback("warn", `${missing.length} 个链接需要提取码（${missing.map((library) => library.name).join("、")}）：填一次就能打开，检测程序不会替你发送提取码。`);
+        setLibFeedback("warn", `${missing.length} 个链接需要提取码（${missing.map((library) => library.name).join("、")}）：填一次会立即联网校验，通过后即可打开。`);
       } else if (waiting.length) {
-        setLibFeedback("ok", `${libraries.length} 个模型库链接全部可访问，其中 ${waiting.length} 个使用本机保存的提取码。`);
+        setLibFeedback("ok", `${libraries.length} 个模型库链接全部可访问。`);
       } else if (libraries.length) {
         setLibFeedback("ok", `${libraries.length} 个模型库链接全部可访问。`);
       } else {
@@ -4537,10 +4542,10 @@ function ensurePanel() {
         return;
       }
       // 模型库行会带 share_id：本机存了提取码就拼 ?pwd=，由夸克网页自己校验。
-      // 这一步只在浏览器地址里发生，插件不会拿提取码去发任何请求。
+      // 浏览器地址与后端 token 校验用的是同一份码，只是入口不同。
       const shareId = browseButton.dataset.quarkShare || "";
       const openUrl = shareId ? browseUrlOf(url, shareId) : url;
-      const pwdState = shareId ? pwdStateOf(shareId) : { kind: "none" };
+      const pwdState = shareId ? pwdStateOf(shareId) : { kind: "none", verified: null };
       let opened = null;
       try {
         // 注意：不能把 noopener 写进第三个参数——按规范带 noopener 时 window.open 一定返回 null，
@@ -4565,9 +4570,12 @@ function ensurePanel() {
           .catch(() => {
             panel.querySelector(".fm-summary").textContent = `无法自动打开，请手动访问：${openUrl}`;
           });
+      } else if (pwdState.kind === "set" && pwdState.verified === true) {
+        panel.querySelector(".fm-summary").textContent =
+          "已在夸克新窗口打开，并带上启动时校验通过的提取码；如果页面仍提示错误，点该行的「提取码」换一个。";
       } else if (pwdState.kind === "set") {
         panel.querySelector(".fm-summary").textContent =
-          "已带着本机保存的提取码在夸克新窗口打开；如果页面提示提取码错误，点该行的「提取码」换一个新的。";
+          "已带着本机保存的提取码在夸克新窗口打开（这组码还未联网校验）；如果页面提示错误，点该行的「提取码」换一个。";
       } else if (pwdState.kind === "invalid") {
         panel.querySelector(".fm-summary").textContent =
           "已用「提取码失效」的旧码打开：如果进不去，点该行的「提取码失效」重新输入。";

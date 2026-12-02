@@ -166,17 +166,20 @@ QUARK_INDEX_CONFIG = Path(__file__).with_name("quark_library_index.json")
 QUARK_LIBRARIES_CONFIG = Path(__file__).with_name("quark_libraries.json")
 # 模型库链接可达性检测结果：启动时自动检测一次，结果落盘供界面显示上次结论
 QUARK_LIBRARY_CHECK_CONFIG = Path(__file__).with_name("quark_library_check.json")
-# 分享提取码：**纯本地用途**——只用来把 ?pwd= 拼进浏览器跳转地址，交给夸克网页自己校验。
-# 铁律：它绝不进入任何夸克接口请求体（share_token 的 passcode 恒为空串），也绝不随
-# 任何外发请求上传；落盘在本机插件目录，和 quark_libraries.json 同级、同样不入库。
+# 分享提取码：既用于把 ?pwd= 拼进浏览器跳转地址，也用于 share_token 的联网校验
+# （1.53.0 起）。校验时机：插件启动自动检测、手动「检测全部链接」、保存/更换提取码。
+# 落盘在本机插件目录，和 quark_libraries.json 同级、同样不入库；码本身不回传前端以外
+# 的任何地方，也不写日志。
 QUARK_PASSCODES_CONFIG = Path(__file__).with_name("quark_passcodes.json")
 # 检测的瞬时状态（是否正在跑、最近一次异常）；持久结论落在上面的 JSON 里
 LIBRARY_CHECK_STATE: dict[str, Any] = {"running": False, "started_at": 0.0, "error": ""}
 LIBRARY_CHECK_STARTUP_DELAY = 8.0
-# 「链接需要提取码」不是「链接失效」：前者等用户填码，后者才是真挂了。
-# 检测时 passcode 恒为空串（提取码不出本机），所以带码的分享一定落在这条结论上，
-# 界面必须能把它和真正的失效分开，否则用户填完码仍会看到「1 个链接不可访问」。
+# 「链接需要提取码」不是「链接失效」：前者等用户填码/换码，后者才是真挂了。
+# 带码探测被夸克拒绝时也落在这条结论上（码错），界面靠本地 verified 字段区分
+# 「还没填」「填了但没通过」「已通过」三种状态。
 LIBRARY_PASSCODE_REASON = "需要提取码，无法自动读取"
+# 单条提取码校验的超时：保存按钮要等这个结论，不能按整批检测的 120s 来。
+PASSCODE_VERIFY_TIMEOUT = aiohttp.ClientTimeout(total=25, connect=8, sock_read=18)
 EXTERNAL_INDEX_CACHE: dict[str, list[dict[str, Any]]] = {}
 EXTERNAL_INDEX_KEY: tuple[str, ...] | None = None
 EXTERNAL_INDEX_TASK: asyncio.Task[Any] | None = None
@@ -1724,7 +1727,7 @@ async def _quark_candidates_walk(
         "POST",
         "/share/sharepage/token?pr=ucpro&fr=pc&uc_param_str=",
         share_id=share_id,
-        data={"pwd_id": share_id, "passcode": ""},
+        data={"pwd_id": share_id, "passcode": _library_passcode(share_id)},
     )
     stoken = ((token_data or {}).get("data") or {}).get("stoken")
     if not stoken:
@@ -1928,16 +1931,28 @@ QUARK_PASSCODE_RE = re.compile(r"^[A-Za-z0-9]{1,8}$")
 def _normalize_passcode(value: Any) -> str:
     """规整提取码：夸克官方是 4 位字母数字，这里放宽到 1-8 位以兼容个别变体。
 
-    只做格式校验，**不做任何网络校验**：提取码不允许离开本机，所以它的对错只能由
-    用户在夸克网页上看到的结果来判断，本模块不替用户去"验一遍"。
+    这里只做格式校验；能不能用由联网校验决定（见 :func:`_verify_passcode_now`），
+    结论落在 ``verified`` 上，不在这里猜。
     """
     text = re.sub(r"\s+", "", str(value or "")).strip()
     return text if QUARK_PASSCODE_RE.match(text) else ""
 
 
-def _quark_passcodes() -> dict[str, dict[str, Any]]:
-    """读取本机保存的提取码：{share_id: {code, invalid, updated_at}}。
+def _passcode_verified(value: Any) -> bool | None:
+    """把落盘/接口里的校验结论归一成 True / False / None（None = 还没校验过）。"""
+    if value is True:
+        return True
+    if value is False:
+        return False
+    return None
 
+
+def _quark_passcodes() -> dict[str, dict[str, Any]]:
+    """读取本机保存的提取码：{share_id: {code, verified, verified_at, updated_at}}。
+
+    ``verified`` 是唯一状态字段：True = 夸克接受了这组码，False = 被拒绝，
+    None = 还没联网校验过。旧版文件里的 ``invalid`` 只作为 False 的迁移来源读入，
+    新写入不再产生该字段（两套状态会让界面判据分裂）。
     读不出来按“没有提取码”处理：宁可让用户重填一次，也不凭猜测往地址里拼 pwd。
     """
     global _QUARK_PWD_CACHE
@@ -1963,9 +1978,14 @@ def _quark_passcodes() -> dict[str, dict[str, Any]]:
         code = _normalize_passcode(value.get("code"))
         if not code:
             continue
+        verified = _passcode_verified(value.get("verified"))
+        if verified is None and value.get("invalid") is True:
+            # 1.51/1.52 的旧字段：用户手点过「标记失效」，等价于校验未通过
+            verified = False
         cleaned[share_id] = {
             "code": code,
-            "invalid": bool(value.get("invalid")),
+            "verified": verified,
+            "verified_at": float(value.get("verified_at") or 0),
             "updated_at": float(value.get("updated_at") or 0),
         }
     _QUARK_PWD_CACHE = (mtime, {key: dict(value) for key, value in cleaned.items()})
@@ -1976,12 +1996,13 @@ def _save_quark_passcodes(mapping: dict[str, dict[str, Any]]) -> None:
     """原子落盘提取码。只写本机文件，不触发索引重建，也不发任何网络请求。"""
     global _QUARK_PWD_CACHE
     payload = {
-        "version": 1,
+        "version": 2,
         "updated_at": time.time(),
         "passcodes": {
             share_id: {
                 "code": code,
-                "invalid": bool(item.get("invalid")),
+                "verified": _passcode_verified(item.get("verified")),
+                "verified_at": float(item.get("verified_at") or 0),
                 "updated_at": float(item.get("updated_at") or time.time()),
             }
             for share_id, item in mapping.items()
@@ -1997,6 +2018,21 @@ def _save_quark_passcodes(mapping: dict[str, dict[str, Any]]) -> None:
     except OSError as error:
         raise web.HTTPInternalServerError(text=f"写入提取码配置失败：{error}") from error
     _QUARK_PWD_CACHE = None
+
+
+def _library_passcode(share_id: Any) -> str:
+    """给 ``share_token`` 用的提取码；没有就返回空串。
+
+    索引、直链与客户端转存都从这里取码，保证「界面说链接正常」与「真的能列出文件」
+    是同一件事。读取失败一律返回空串，绝不因为读配置出错而打断下载链路。
+    """
+    key = _parse_quark_share(str(share_id or ""))
+    if not key:
+        return ""
+    try:
+        return str((_quark_passcodes().get(key) or {}).get("code") or "")
+    except Exception:  # noqa: BLE001 - 读配置失败不能影响索引/下载
+        return ""
 
 
 def _prune_passcodes(
@@ -2023,7 +2059,8 @@ def _quark_passcode_payload(mapping: dict[str, dict[str, Any]] | None = None) ->
         "passcodes": {
             share_id: {
                 "code": item.get("code") or "",
-                "invalid": bool(item.get("invalid")),
+                "verified": _passcode_verified(item.get("verified")),
+                "verified_at": float(item.get("verified_at") or 0),
                 "updated_at": float(item.get("updated_at") or 0),
             }
             for share_id, item in kept.items()
@@ -2049,59 +2086,121 @@ def _library_probe_reason(token_data: Any) -> str:
 
 
 def _library_needs_passcode(reason: Any) -> bool:
-    """结论是不是「只缺提取码」。
+    """结论是不是「卡在提取码上」。
 
-    检测链路固定发空 passcode（这是 1.51.0 的硬边界：提取码不许进任何请求体），
-    因此「带码的分享」一定被判成不可达。调用方必须用本函数把它与真正的失效分开：
-    行状态、告警条、检测反馈三处共用这一条判据，不允许各写一份 filter。
+    可能是还没填码，也可能是填了但被夸克拒绝 —— 两者都靠本地 ``verified`` 区分，
+    调用方不要再自己猜。行状态、告警条、检测反馈三处共用这一条判据。
     """
     text = str(reason or "")
     return LIBRARY_PASSCODE_REASON in text or "passcode" in text.lower()
 
 
-async def _probe_library_links(libraries: list[dict[str, str]]) -> list[dict[str, Any]]:
-    """逐个请求分享 token，判断链接是否仍可访问；不读目录、不建索引。"""
+async def _probe_library_links(
+    libraries: list[dict[str, str]],
+    passcodes: dict[str, dict[str, Any]] | None = None,
+    timeout: aiohttp.ClientTimeout | None = None,
+) -> list[dict[str, Any]]:
+    """逐个请求分享 token，判断链接是否仍可访问；不读目录、不建索引。
+
+    本机保存过提取码的库会带码请求 —— 这就是「启动时联网校验提取码」的落点。
+    返回里三个字段各管一件事，调用方不要互相替代：
+
+    - ``reachable``：链接本身能不能进（带码通过也算）
+    - ``needs_passcode``：是不是卡在提取码（没码或被拒）
+    - ``passcode_ok``：True = 码被接受；False = 码被拒绝；None = 没带码或无法判定
+    """
+    codes = _quark_passcodes() if passcodes is None else passcodes
     results: list[dict[str, Any]] = []
-    async with aiohttp.ClientSession(timeout=SOURCE_TIMEOUT, trust_env=True) as session:
+    async with aiohttp.ClientSession(timeout=timeout or SOURCE_TIMEOUT, trust_env=True) as session:
         for position, library in enumerate(libraries):
+            share_id = library["share_id"]
+            code = str((codes.get(share_id) or {}).get("code") or "")
             token_data = await _quark_json(
                 session,
                 "POST",
                 "/share/sharepage/token?pr=ucpro&fr=pc&uc_param_str=",
-                share_id=library["share_id"],
-                data={"pwd_id": library["share_id"], "passcode": ""},
+                share_id=share_id,
+                data={"pwd_id": share_id, "passcode": code},
             )
             reason = _library_probe_reason(token_data)
+            if not reason:
+                passcode_ok: bool | None = True if code else None
+            elif code and _library_needs_passcode(reason):
+                # 带码仍被判缺码 = 夸克拒绝了这个码。网络异常不走这条，避免误标失效。
+                passcode_ok = False
+            else:
+                passcode_ok = None
             results.append({
                 "index": position,
                 "name": library["name"],
-                "share_id": library["share_id"],
+                "share_id": share_id,
                 "url": library["url"],
                 "reachable": not reason,
                 "reason": reason,
                 # 显式分开上报：前端不必再靠 reason 文本猜这一行是「缺码」还是「真失效」
                 "needs_passcode": _library_needs_passcode(reason),
+                "passcode_used": bool(code),
+                "passcode_ok": passcode_ok,
                 "checked_at": time.time(),
             })
     return results
 
 
+def _apply_passcode_verdicts(
+    passcodes: dict[str, dict[str, Any]], results: list[dict[str, Any]]
+) -> bool:
+    """把本轮探测的校验结论写回提取码表；返回是否有变化。
+
+    只有 ``passcode_ok`` 明确为 True/False 才落盘：网络异常时它是 None，此时保留
+    上一次的结论，不能因为一次超时就把用户的码标成失效。
+    """
+    by_share = {str(item.get("share_id") or ""): item for item in results if item.get("share_id")}
+    changed = False
+    now = time.time()
+    for share_id, item in passcodes.items():
+        probed = by_share.get(share_id)
+        if not probed or not probed.get("passcode_used"):
+            continue
+        verdict = _passcode_verified(probed.get("passcode_ok"))
+        if verdict is None or item.get("verified") is verdict:
+            continue
+        item["verified"] = verdict
+        item["verified_at"] = now
+        changed = True
+    return changed
+
+
+async def _verify_passcode_now(share_id: str, code: str) -> bool | None:
+    """单条提取码联网校验：True / False / None（网络异常，判定不了）。"""
+    library = {"name": "", "share_id": share_id, "url": _quark_share_url(share_id)}
+    try:
+        results = await _probe_library_links(
+            [library], {share_id: {"code": code}}, timeout=PASSCODE_VERIFY_TIMEOUT
+        )
+    except Exception as error:  # noqa: BLE001 - 校验失败不应影响保存本身
+        print(f"[ComfyUI_FindModels] 提取码校验异常：{type(error).__name__}: {error}", flush=True)
+        return None
+    return _passcode_verified(results[0].get("passcode_ok")) if results else None
+
+
 async def _run_library_check(source: str) -> dict[str, Any]:
-    """检测全部已添加的模型库链接并落盘结论（启动自动检测与「检测全部链接」共用）。"""
+    """检测全部已添加的模型库链接并落盘结论（启动自动检测与「检测全部链接」共用）。
+
+    带码探测的结论会同时回写 ``quark_passcodes.json``，所以启动即完成一次提取码校验。
+    """
     if LIBRARY_CHECK_STATE.get("running"):
         return _library_check_snapshot()
     libraries = _quark_libraries()
+    passcodes = _quark_passcodes()
     LIBRARY_CHECK_STATE.update({"running": True, "started_at": time.time(), "error": ""})
     try:
         if not libraries:
             state = {"at": time.time(), "source": source, "skipped": "empty", "results": []}
         else:
-            state = {
-                "at": time.time(),
-                "source": source,
-                "skipped": "",
-                "results": await _probe_library_links(libraries),
-            }
+            results = await _probe_library_links(libraries, passcodes)
+            if _apply_passcode_verdicts(passcodes, results):
+                await asyncio.to_thread(_save_quark_passcodes, passcodes)
+            state = {"at": time.time(), "source": source, "skipped": "", "results": results}
         await asyncio.to_thread(_save_library_check, state)
     except Exception as error:  # noqa: BLE001 - 检测失败不能影响插件启动
         LIBRARY_CHECK_STATE["error"] = f"{type(error).__name__}: {error}"
@@ -2125,8 +2224,7 @@ def _start_library_check_thread(delay: float = LIBRARY_CHECK_STARTUP_DELAY) -> N
             print(f"[ComfyUI_FindModels] 启动时模型库检测失败：{type(error).__name__}: {error}", flush=True)
             return
         if state.get("results"):
-            # 「需要提取码」不算失效：检测固定发空 passcode，带码的分享必然落在这里，
-            # 把它混进「不可访问」会让用户以为分享挂了。
+            # 「需要提取码」不算失效：可能还没填，也可能填了但被拒 —— 后者由 passcode_ok 指出。
             failed = [
                 item for item in state["results"]
                 if not item.get("reachable") and not _library_needs_passcode(item.get("reason"))
@@ -2135,6 +2233,7 @@ def _start_library_check_thread(delay: float = LIBRARY_CHECK_STARTUP_DELAY) -> N
                 item for item in state["results"]
                 if _library_needs_passcode(item.get("reason"))
             ]
+            rejected = [item for item in waiting if item.get("passcode_ok") is False]
             scope = f"{len(state['results'])} 个模型库链接，{len(failed)} 个不可访问"
             if failed:
                 scope += "：" + "、".join(str(item.get("name") or "") for item in failed)
@@ -2142,6 +2241,8 @@ def _start_library_check_thread(delay: float = LIBRARY_CHECK_STARTUP_DELAY) -> N
                 scope += f"；{len(waiting)} 个需要提取码：" + "、".join(
                     str(item.get("name") or "") for item in waiting
                 )
+            if rejected:
+                scope += f"（其中 {len(rejected)} 个提取码校验未通过）"
             print(f"[ComfyUI_FindModels] 启动检测完成：{scope}", flush=True)
 
     threading.Thread(target=runner, name="findmodels-library-check", daemon=True).start()
@@ -2193,6 +2294,8 @@ def _quark_index() -> QuarkLibraryIndex:
             _quark_libraries(),
             user_agent=QUARK_USER_AGENT,
             cookie=_load_quark_cookie,
+            # 索引与直链共用同一份提取码：否则「界面显示链接正常」却搜不到文件
+            passcode=_library_passcode,
             api_base=QUARK_API,
             extensions=tuple(MODEL_EXTENSIONS),
             stem_func=normalized_stem,
@@ -2724,7 +2827,7 @@ async def quark_libraries_update(request: web.Request) -> web.Response:
 
 @PromptServer.instance.routes.get("/findmodels/quark-passcodes")
 async def quark_passcodes_state(request: web.Request) -> web.Response:
-    """分享提取码（只存本机，只用于拼接浏览器跳转地址）。"""
+    """分享提取码（存本机；启动检测与保存时会联网校验）。"""
     return web.json_response(_quark_passcode_payload())
 
 
@@ -2732,12 +2835,12 @@ async def quark_passcodes_state(request: web.Request) -> web.Response:
 async def quark_passcodes_update(request: web.Request) -> web.Response:
     """设置 / 更换 / 删除 / 标记失效提取码。
 
-    op=set：写入或覆盖 `share_id` 的提取码（`code` 为空等价于 remove）；
-    op=remove：删除该库的提取码；op=mark_invalid：标记“上次那个码不好使了”，
+    op=set：先联网校验再写入（校验结论落在 `verified`），`code` 为空等价于 remove；
+    op=remove：删除该库的提取码；op=mark_invalid：把 `verified` 直接置 False，
     界面据此显示“提取码失效，请重新输入”；op=clear：清空全部提取码。
 
-    这里的写入**只落本机文件**：提取码不会被任何夸克接口使用、不参与链接检测、
-    也不随任何外发请求离开本机。
+    联网校验只发给夸克官方的 share_token 接口，和浏览器打开分享页等价；码本身
+    不回传前端以外的任何地方，也不写日志。
     """
     try:
         payload = await request.json()
@@ -2764,7 +2867,7 @@ async def quark_passcodes_update(request: web.Request) -> web.Response:
                 {"ok": False, "message": "这个链接还没有保存过提取码。", **_quark_passcode_payload(current)}
             )
         updated = dict(current)
-        updated[share_id] = {**current[share_id], "invalid": True}
+        updated[share_id] = {**current[share_id], "verified": False, "verified_at": time.time()}
         await asyncio.to_thread(_save_quark_passcodes, updated)
         return web.json_response(
             {"ok": True, "message": "已标记为失效：请打开分享页确认后重新输入。", **_quark_passcode_payload(updated)}
@@ -2797,15 +2900,23 @@ async def quark_passcodes_update(request: web.Request) -> web.Response:
                 **_quark_passcode_payload(current),
             }
         )
+    verdict = await _verify_passcode_now(share_id, code)
     updated = dict(current)
-    updated[share_id] = {"code": code, "invalid": False, "updated_at": time.time()}
+    updated[share_id] = {
+        "code": code,
+        "verified": verdict,
+        "verified_at": time.time() if verdict is not None else 0.0,
+        "updated_at": time.time(),
+    }
     await asyncio.to_thread(_save_quark_passcodes, updated)
+    if verdict is True:
+        message = "提取码校验通过：夸克已接受这组提取码，链接可正常访问。"
+    elif verdict is False:
+        message = "提取码校验未通过：夸克拒绝了这组提取码，请确认后重填。"
+    else:
+        message = "提取码已保存，但这次没能确认校验结果（请求失败或夸克未给出可判定的返回）；下次启动或检测时会重试。"
     return web.json_response(
-        {
-            "ok": True,
-            "message": "提取码已保存在本机；点「打开」时会自动带上，不会上传到任何地方。",
-            **_quark_passcode_payload(updated),
-        }
+        {"ok": True, "message": message, **_quark_passcode_payload(updated)}
     )
 
 
@@ -3961,7 +4072,7 @@ async def _quark_download_url(session: aiohttp.ClientSession, payload: dict[str,
         "POST",
         "/share/sharepage/token?pr=ucpro&fr=pc&uc_param_str=",
         share_id=share_id,
-        data={"pwd_id": share_id, "passcode": ""},
+        data={"pwd_id": share_id, "passcode": _library_passcode(share_id)},
     )
     stoken = ((token_data or {}).get("data") or {}).get("stoken")
     fid = str(payload.get("fid") or "").strip()
