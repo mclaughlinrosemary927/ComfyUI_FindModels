@@ -1627,90 +1627,147 @@
 /* ---------------------------------------------------------------- 官方插件市场
    版式与配色照 ComfyUI-Manager 的「官方插件市场」板块复刻：灰黑面板、表头三列居中、
    行高 30px、底部操作行 + 状态栏。类名统一 fm-mk-*，与 fm-pu-* 互不干扰。 */
+/* 全部色值取自参考截图实测像素（ClearType 抗锯齿下取众数），不要凭印象调：
+   底 #0b0d12 / 数据行 #10141c / 分隔线 #1d2330 / 表头 #1c222e / 输入框 #1a1f29 /
+   描边 #252b38 / 正文 #e7eaf0 / 次要 #8a93a6 / 强调 #7c5cff（tab 下划线 + 勾选框）/
+   青色 #4cc3f7（「数据模式」徽章的字与描边）。 */
+.fm-mk {
+  --fm-mk-cols: minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1.95fr);
+  --fm-mk-bg: #0b0d12;
+  --fm-mk-row: #10141c;
+  --fm-mk-line: #1d2330;
+  --fm-mk-head: #1c222e;
+  --fm-mk-field: #1a1f29;
+  --fm-mk-edge: #252b38;
+  --fm-mk-text: #e7eaf0;
+  --fm-mk-dim: #8a93a6;
+  --fm-mk-mute: #6f7a8c;
+  --fm-mk-accent: #7c5cff;
+  --fm-mk-cyan: #4cc3f7;
+  --fm-mk-cyan-edge: #3a87d0;
+  --fm-mk-cyan-bg: #122029;
+}
+
+/* 索引计数是元信息，不是控件：参考图右上角没有胶囊，这里退成一行淡字 */
 .fm-mk-chip {
   display: inline-flex;
-  max-width: 260px;
-  padding: 3px 9px;
+  max-width: 240px;
+  margin-left: auto;
+  padding: 0;
   align-items: center;
-  color: #b9c1cf;
-  background: #1b212a;
-  border: 1px solid #39414f;
-  border-radius: 999px;
+  color: var(--fm-mk-mute);
+  background: none;
+  border: 0;
+  border-radius: 0;
   font-size: 11px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.fm-mk-chip.is-busy { color: #bfdbfe; background: #16202e; border-color: #33507a; }
-.fm-mk-chip.is-warn { color: #fcd34d; background: #2a2114; border-color: #7a5a20; }
+.fm-mk-chip.is-busy { color: var(--fm-mk-cyan); }
+.fm-mk-chip.is-warn { color: #e0b070; }
 
-.fm-mk-shell {
-  --fm-mk-cols: minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, 1.85fr);
-  --fm-mk-line: #3a3a3a;
-  --fm-mk-surface: #202020;
-  --fm-mk-raised: #2b2b2b;
-  --fm-mk-accent: #4a9eff;
+/* 参考图里的市场是一整块近黑面板，没有外层卡片留白：这里把板块自己压成面板底色 */
+.fm-mk.fm-block {
+  padding: 0;
   overflow: hidden;
-  color: #d6d6d6;
-  background: var(--fm-mk-surface);
+  background: var(--fm-mk-bg);
   border: 1px solid var(--fm-mk-line);
-  border-radius: 4px;
+  border-radius: 8px;
+}
+.fm-mk-shell {
+  overflow: hidden;
+  color: var(--fm-mk-text);
+  background: var(--fm-mk-bg);
+  border: 0;
+  border-radius: 0;
   font: 12px/1.5 "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
 }
+
+/* 顶部 tab：参考图里选中项是白字加粗 + 3px 紫色下划线，下划线比文字两端各宽出 6px */
+.fm-mk-tabs {
+  display: flex;
+  padding: 0 33px;
+  align-items: stretch;
+  gap: 40px;
+  border-bottom: 1px solid var(--fm-mk-line);
+}
+#find-models-panel .fm-mk-tab {
+  display: inline-flex;
+  padding: 11px 6px 8px !important;
+  align-items: center;
+  color: var(--fm-mk-dim) !important;
+  background: none !important;
+  border: 0 !important;
+  border-bottom: 3px solid transparent !important;
+  border-radius: 0;
+  font: inherit !important;
+  font-size: 12px !important;
+  white-space: nowrap;
+  cursor: pointer;
+}
+#find-models-panel .fm-mk-tab:hover { color: var(--fm-mk-text) !important; }
+#find-models-panel .fm-mk-tab.is-active {
+  color: #fff !important;
+  border-bottom-color: var(--fm-mk-accent) !important;
+  font-weight: 700;
+}
+/* 未接入的两项不做「灰得像禁用」处理：参考图五个 tab 同色，差别只在能不能跳 */
+#find-models-panel .fm-mk-tab.is-todo { color: var(--fm-mk-dim) !important; }
 
 .fm-mk-toolbar {
   display: flex;
   flex-wrap: wrap;
-  padding: 8px 10px;
+  padding: 10px 12px 8px 26px;
   align-items: center;
   gap: 8px;
-  border-bottom: 1px solid var(--fm-mk-line);
 }
-.fm-mk-label { flex: 0 0 auto; color: #c8c8c8; font-size: 12px; white-space: nowrap; }
+.fm-mk-label { flex: 0 0 auto; color: var(--fm-mk-text); font-size: 12px; white-space: nowrap; }
 
 #find-models-panel .fm-mk-search {
   flex: 1 1 260px;
   min-width: 140px;
   height: 28px;
-  padding: 0 8px !important;
+  padding: 0 10px !important;
   box-sizing: border-box;
-  color: #e6e6e6;
-  background: #2a2a2a;
-  border: 1px solid #3f3f3f;
-  border-radius: 3px;
+  color: var(--fm-mk-text);
+  background: var(--fm-mk-field);
+  border: 1px solid var(--fm-mk-edge);
+  border-radius: 6px;
   font: inherit;
 }
-#find-models-panel .fm-mk-search:focus { outline: none; border-color: var(--fm-mk-accent); }
-#find-models-panel .fm-mk-search::placeholder { color: #8a8a8a; }
+#find-models-panel .fm-mk-search:focus { outline: none; border-color: var(--fm-mk-cyan-edge); }
+#find-models-panel .fm-mk-search::placeholder { color: var(--fm-mk-mute); }
 
 #find-models-panel .fm-mk-mirror {
   height: 28px;
   max-width: 150px;
-  padding: 0 6px;
+  padding: 0 8px;
   box-sizing: border-box;
-  color: #e0e0e0;
-  background: #2a2a2a;
-  border: 1px solid #3f3f3f;
-  border-radius: 3px;
+  color: var(--fm-mk-text);
+  background: var(--fm-mk-field);
+  border: 1px solid var(--fm-mk-edge);
+  border-radius: 6px;
   font: inherit;
 }
+#find-models-panel .fm-mk-mirror:focus { outline: none; border-color: var(--fm-mk-cyan-edge); }
 
-/* 「数据模式 / 屏蔽已安装插件」：图2 是带边框的方角胶囊，不是一个裸勾选框 */
+/* 「数据模式」：参考里是青色描边胶囊，里面依次是方勾选框、盾形图标、青字 */
 .fm-mk-pill {
   position: relative;
   display: inline-flex;
   height: 28px;
-  padding: 0 10px;
+  padding: 0 9px;
   align-items: center;
   gap: 6px;
-  color: #cfcfcf;
-  background: #2a2a2a;
-  border: 1px solid #4a4a4a;
-  border-radius: 3px;
+  color: var(--fm-mk-cyan);
+  background: var(--fm-mk-cyan-bg);
+  border: 1px solid var(--fm-mk-cyan-edge);
+  border-radius: 6px;
   cursor: pointer;
   white-space: nowrap;
 }
-.fm-mk-pill:hover { border-color: #6a6a6a; }
-/* 图2 的胶囊里没有勾选框方块，状态靠边框 + 圆形 i 图标表达；input 只留可点区域 */
+.fm-mk-pill:hover { border-color: var(--fm-mk-cyan); }
+/* 勾选框自己画，input 只留可点区域：原生控件在深底上是亮白方块，与参考不符 */
 .fm-mk-pill input {
   position: absolute;
   width: 1px;
@@ -1719,36 +1776,71 @@
   opacity: 0;
   pointer-events: none;
 }
-.fm-mk-pill-dot {
-  display: none;
-  width: 12px;
-  height: 12px;
-  place-items: center;
-  color: var(--fm-mk-accent);
-  border: 1px solid var(--fm-mk-accent);
-  border-radius: 50%;
-  font-size: 8px;
-  line-height: 1;
+.fm-mk-pill-box {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  background: transparent;
+  border: 1px solid var(--fm-mk-cyan-edge);
+  border-radius: 3px;
 }
-.fm-mk-pill-dot::before { content: "i"; font-style: normal; font-weight: 700; }
-/* 图2 的「数据模式」是选中态：蓝框 + 蓝字 + 圆形 i 图标 */
-.fm-mk-pill:has(input:checked) { color: #8ec5ff; border-color: var(--fm-mk-accent); background: #1d2b3d; }
-.fm-mk-pill:has(input:checked) .fm-mk-pill-dot { display: inline-grid; }
+.fm-mk-pill:has(input:checked) .fm-mk-pill-box { background: var(--fm-mk-cyan); border-color: var(--fm-mk-cyan); }
+.fm-mk-pill-icon { width: 13px; height: 13px; flex: 0 0 auto; }
+.fm-mk-pill:has(input:checked) { background: #16283a; }
+
+/* 「屏蔽已安装插件」在参考里没有外框，就是勾选框 + 白字 */
+.fm-mk-toggle {
+  display: inline-flex;
+  height: 28px;
+  align-items: center;
+  gap: 6px;
+  color: var(--fm-mk-text);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.fm-mk-toggle input {
+  position: relative;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  box-sizing: border-box;
+  appearance: none;
+  -webkit-appearance: none;
+  background: var(--fm-mk-bg);
+  border: 1px solid #3a4152;
+  border-radius: 3px;
+  cursor: pointer;
+}
+.fm-mk-toggle input:hover { border-color: #4a5468; }
+.fm-mk-toggle input:checked { background: var(--fm-mk-accent); border-color: var(--fm-mk-accent); }
+.fm-mk-toggle input:checked::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 0;
+  width: 4px;
+  height: 8px;
+  border: solid #fff;
+  border-width: 0 2px 2px 0;
+  transform: rotate(42deg);
+}
+.fm-mk-toggle input:focus-visible { outline: 2px solid var(--fm-mk-cyan-edge); outline-offset: 1px; }
 
 #find-models-panel .fm-mk-refresh {
   height: 28px;
   margin-left: auto;
-  padding: 0 12px !important;
-  color: #e2e2e2;
-  background: var(--fm-mk-raised);
-  border: 1px solid #4a4a4a;
-  border-radius: 3px;
+  padding: 0 14px !important;
+  color: var(--fm-mk-text);
+  background: var(--fm-mk-head);
+  border: 1px solid var(--fm-mk-edge);
+  border-radius: 8px;
   font: inherit;
   white-space: nowrap;
 }
-#find-models-panel .fm-mk-refresh:hover { background: #343434; border-color: #6a6a6a; }
+#find-models-panel .fm-mk-refresh:hover { background: #232a38; border-color: #2f3846; }
 
-.fm-mk-table { display: grid; min-width: 0; }
+.fm-mk-table { display: grid; margin: 0 12px 0 26px; min-width: 0; }
 
 .fm-mk-head {
   display: grid;
@@ -1758,9 +1850,9 @@
   padding: 0 20px 0 10px;
   align-items: center;
   gap: 8px;
-  color: #cfcfcf;
-  background: var(--fm-mk-raised);
-  border-bottom: 1px solid var(--fm-mk-line);
+  color: var(--fm-mk-dim);
+  background: var(--fm-mk-head);
+  border-bottom: 1px solid var(--fm-mk-edge);
 }
 .fm-mk-head > * { text-align: center; font-size: 12px; }
 .fm-mk-head-desc { text-align: center; }
@@ -1771,15 +1863,17 @@
   align-items: center;
   justify-content: center;
   gap: 4px;
-  color: #cfcfcf !important;
+  color: var(--fm-mk-dim) !important;
   background: transparent !important;
   border: 0 !important;
   border-radius: 0;
   font: inherit !important;
   cursor: pointer;
 }
-#find-models-panel .fm-mk-sort:hover { color: #fff !important; }
-.fm-mk-sort em { font-size: 9px; font-style: normal; opacity: 0.35; }
+#find-models-panel .fm-mk-sort:hover { color: var(--fm-mk-text) !important; }
+/* 排序箭头贴在列右缘：参考图里「插件名」居中、▲ 远在列尾（实测 245px vs 标签 120px） */
+#find-models-panel .fm-mk-sort:has(em) { position: relative; padding-right: 20px !important; }
+.fm-mk-sort em { position: absolute; right: 2px; font-size: 9px; font-style: normal; opacity: 0.35; }
 .fm-mk-sort.is-active em { opacity: 0.95; }
 
 .fm-mk-rows {
@@ -1789,9 +1883,14 @@
   scrollbar-gutter: stable;
 }
 .fm-mk-rows::-webkit-scrollbar { width: 10px; }
-.fm-mk-rows::-webkit-scrollbar-track { background: #232323; }
-.fm-mk-rows::-webkit-scrollbar-thumb { background: #4d4d4d; border: 2px solid #232323; border-radius: 6px; }
+.fm-mk-rows::-webkit-scrollbar-track { background: var(--fm-mk-bg); }
+.fm-mk-rows::-webkit-scrollbar-thumb {
+  background: #2b3444;
+  border: 2px solid var(--fm-mk-bg);
+  border-radius: 6px;
+}
 
+/* 参考图没有斑马纹：整片 #10141c，只靠 1px #1d2330 分隔 */
 .fm-mk-row {
   display: grid;
   grid-template-columns: var(--fm-mk-cols);
@@ -1799,29 +1898,27 @@
   padding: 2px 10px;
   align-items: center;
   gap: 8px;
-  border-bottom: 1px solid #2e2e2e;
+  background: var(--fm-mk-row);
+  border-bottom: 1px solid var(--fm-mk-line);
   cursor: pointer;
 }
-.fm-mk-row:nth-child(even) { background: #232323; }
-.fm-mk-row:hover { background: #2d2d2d; }
-.fm-mk-row.is-installed .fm-mk-name-text { color: #9a9a9a; }
-/* 选中态颜色与图2 箭头所指一致（#15181c）：1.50.1 从蓝底 #2b3a4d 改成 #3a3a3a，
-   用户指着 ComfyUI 原生界面说「就要这个灰」。它比面板底 #202020 更暗，是深色 UI 里
-   常见的「凹陷选中」；可识别性不再靠明度，靠左侧 2px #b0b0b0 强调条 + 白字。 */
-.fm-mk-row.is-selected { background: #15181c; box-shadow: inset 2px 0 0 #b0b0b0; }
-/* hover 仍要给出反馈：比选中态亮一档，但绝不能亮到和未选中行 #232323 混淆。 */
-.fm-mk-row.is-selected:hover { background: #1e2228; }
+.fm-mk-row:hover { background: #151a24; }
+.fm-mk-row.is-installed .fm-mk-name-text { color: var(--fm-mk-mute); }
+/* 选中态用参考图的分隔色做底 + 紫色强调条：行底 #10141c 上再压一个灰只会糊成一片 */
+.fm-mk-row.is-selected { background: #1d2330; box-shadow: inset 2px 0 0 var(--fm-mk-accent); }
+.fm-mk-row.is-selected:hover { background: #232a38; }
 .fm-mk-row.is-selected .fm-mk-name-text { color: #fff; }
 .fm-mk-row.is-selected .fm-mk-author,
-.fm-mk-row.is-selected .fm-mk-desc { color: #dcdcdc; }
+.fm-mk-row.is-selected .fm-mk-desc { color: var(--fm-mk-text); }
 
+/* 参考图的数据行是三列全部左对齐，只有表头居中 */
 .fm-mk-name {
   display: flex;
   min-width: 0;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
   gap: 6px;
-  color: #e6e6e6;
+  color: var(--fm-mk-text);
 }
 .fm-mk-name-text {
   overflow: hidden;
@@ -1831,8 +1928,8 @@
 .fm-mk-badge {
   flex: 0 0 auto;
   padding: 0 5px;
-  color: #7fbf7f;
-  border: 1px solid #3f5f3f;
+  color: var(--fm-mk-dim);
+  border: 1px solid #2b3444;
   border-radius: 3px;
   font-size: 10px;
   font-style: normal;
@@ -1840,14 +1937,14 @@
 }
 .fm-mk-author {
   overflow: hidden;
-  color: #cfcfcf;
-  text-align: center;
+  color: var(--fm-mk-text);
+  text-align: left;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .fm-mk-desc {
   overflow: hidden;
-  color: #b9b9b9;
+  color: var(--fm-mk-text);
   text-align: left;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1855,91 +1952,77 @@
 .fm-mk-repo {
   display: none;
   margin-left: 8px;
-  color: #6f8faf;
+  color: var(--fm-mk-mute);
   font-size: 11px;
   font-style: normal;
 }
 .fm-mk-shell.is-data-mode .fm-mk-repo { display: inline; }
 
-.fm-mk-empty { padding: 26px 12px; color: #8a8a8a; text-align: center; }
+.fm-mk-empty { padding: 26px 12px; color: var(--fm-mk-mute); text-align: center; }
 
+/* 参考图的底栏与表格之间没有第二条线：最后一行自己的 1px 边框就是分界 */
 .fm-mk-actions {
   display: flex;
   flex-wrap: wrap;
-  padding: 7px 10px;
+  padding: 9px 12px 9px 26px;
   align-items: center;
   gap: 8px;
-  border-top: 1px solid var(--fm-mk-line);
 }
-.fm-mk-check {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: #cfcfcf;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.fm-mk-check input { width: 13px; height: 13px; margin: 0; accent-color: var(--fm-mk-accent); }
-
 #find-models-panel .fm-mk-url {
   flex: 1 1 220px;
   min-width: 150px;
   height: 28px;
-  padding: 0 9px;
+  padding: 0 10px;
   box-sizing: border-box;
-  color: #e6e6e6;
-  background: #2a2a2a;
-  border: 1px solid #3f3f3f;
-  border-radius: 3px;
+  color: var(--fm-mk-text);
+  background: var(--fm-mk-field);
+  border: 1px solid var(--fm-mk-field);
+  border-radius: 6px;
   font: inherit;
 }
-#find-models-panel .fm-mk-url:focus { outline: none; border-color: var(--fm-mk-accent); }
-#find-models-panel .fm-mk-url::placeholder { color: #8a8a8a; }
+#find-models-panel .fm-mk-url:focus { outline: none; border-color: var(--fm-mk-cyan-edge); }#find-models-panel .fm-mk-url::placeholder { color: var(--fm-mk-mute); }
 
+/* 两个按钮在参考里同为 #1c222e 底 + #252b38 边，可用与不可用只差文字亮度 */
 #find-models-panel .fm-mk-link,
 #find-models-panel .fm-mk-primary {
   height: 28px;
   padding: 0 14px !important;
-  color: #e2e2e2;
-  background: var(--fm-mk-raised);
-  border: 1px solid #4a4a4a;
-  border-radius: 3px;
+  color: var(--fm-mk-text);
+  background: var(--fm-mk-head);
+  border: 1px solid var(--fm-mk-edge);
+  border-radius: 8px;
   font: inherit;
   white-space: nowrap;
 }
-#find-models-panel .fm-mk-primary {
-  margin-left: auto;
-  color: #dce9f7;
-  background: #2f3f52;
-  border-color: #47617d;
-}
+#find-models-panel .fm-mk-primary { margin-left: auto; }
 #find-models-panel .fm-mk-link:hover:not(:disabled),
-#find-models-panel .fm-mk-primary:hover:not(:disabled) { background: #3a4b5f; border-color: #587797; }
-/* 面板通用 button:disabled 只给 opacity，图2 的灰按钮是「暗字 + 暗底」，必须显式配色 */
+#find-models-panel .fm-mk-primary:hover:not(:disabled) { background: #232a38; border-color: #2f3846; }
+/* 面板通用 button:disabled 只给 opacity，参考图的灰按钮是「暗字 + 同色底」，必须显式配色 */
 #find-models-panel .fm-mk-link:disabled,
 #find-models-panel .fm-mk-primary:disabled {
-  color: #6f6f6f;
-  background: #262626;
-  border-color: #3a3a3a;
+  color: #5a6376;
+  background: #141922;
+  border-color: var(--fm-mk-line);
   opacity: 1;
 }
 
 .fm-mk-statusbar {
   display: flex;
-  min-height: 26px;
-  padding: 3px 10px;
+  min-height: 30px;
+  padding: 5px 12px 5px 16px;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  color: #b6b6b6;
-  background: #1d1d1d;
-  border-top: 1px solid var(--fm-mk-line);
+  color: var(--fm-mk-dim);
+  background: var(--fm-mk-bg);
+  border-top: 1px solid var(--fm-mk-edge);
   font-size: 11px;
 }
 .fm-mk-status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fm-mk-status.is-error { color: #e8a3a3; }
-.fm-mk-status.is-busy { color: #8ec5ff; }
-.fm-mk-git { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 6px; color: #b6b6b6; }
+.fm-mk-status.is-error { color: #e08b8b; }
+.fm-mk-status.is-busy { color: var(--fm-mk-cyan); }
+.fm-mk-status.is-warn { color: #e0b070; }
+.fm-mk-git { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 6px; color: var(--fm-mk-dim); }
 .fm-mk-git i {
   width: 7px;
   height: 7px;
@@ -1949,8 +2032,15 @@
 }
 .fm-mk-git.is-bad i { background: #d9534f; box-shadow: none; }
 
+/* tab 跳到别的板块时给一次高亮，否则「点了没反应」分不清是没跳还是跳早了 */
+.fm-block.is-flash {
+  outline: 2px solid #7c5cff;
+  outline-offset: 2px;
+}
+
 @container (max-width: 640px) {
   .fm-mk-head, .fm-mk-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.2fr); }
   .fm-mk-actions { gap: 6px; }
+  .fm-mk-tabs { gap: 18px; padding: 0 8px; }
   #find-models-panel .fm-mk-primary { margin-left: 0; }
 }

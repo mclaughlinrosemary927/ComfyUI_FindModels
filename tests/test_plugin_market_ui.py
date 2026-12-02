@@ -18,27 +18,48 @@ class MarketBlockUiTests(unittest.TestCase):
 
     def test_block_sits_between_plugin_updater_and_workflow(self):
         pu = self.js.index("<section class=\"fm-block fm-pu\" data-pu>")
-        mk = self.js.index("<section class=\"fm-block fm-mk\" data-mk>")
+        mk = self.js.index("<section class=\"fm-block fm-mk\"")
         wf = self.js.index("<section class=\"fm-wf fm-block\" data-wf>")
         self.assertLess(pu, mk, "官方插件市场必须在「插件节点更新」之后")
         self.assertLess(mk, wf, "必须在「工作流识别安装」之前")
 
-    def test_block_indexes_shift_by_one(self):
-        market = self.js[self.js.index('data-mk>') :]
-        market_head = market[: market.index("</header>")]
-        self.assertIn('fm-block-index" aria-hidden="true">3<', market_head, "市场是第 3 块")
+    def test_market_is_headless_and_opens_with_the_tab_strip(self):
+        """市场板块按参考图去掉了「3 官方插件市场」标题头，直接以 tab 条开场。
+
+        标题头留着会和大 tab 条重复：参考图里这块的顶部只有一排 tab。
+        """
+        market = self.js[self.js.index("<section class=\"fm-block fm-mk\" data-mk"):]
+        market = market[: market.index("</section>")]
+        self.assertNotIn("fm-block-head", market, "市场板块不该再有自己的标题头")
+        self.assertIn('<div class="fm-mk-tabs" role="tablist"', market)
+        self.assertLess(market.index("fm-mk-tabs"), market.index("fm-mk-toolbar"), "tab 条必须在搜索行之前")
+        # 工作流仍占第 4 块，序号不能因为市场去头而整体前移
         work = self.js[self.js.index("<section class=\"fm-wf fm-block\" data-wf>"):]
         work_head = work[: work.index("</header>")]
-        self.assertIn('fm-block-index" aria-hidden="true">4<', work_head, "工作流要让到第 4 块")
+        self.assertIn('fm-block-index" aria-hidden="true">4<', work_head, "工作流仍是第 4 块")
+
+    def test_tab_strip_reproduces_the_reference_five_tabs(self):
+        market = self.js[self.js.index("fm-mk-tabs"):]
+        market = market[: market.index("fm-mk-toolbar")]
+        order = [
+            market.index(">ComfyUI更新<"),
+            market.index(">插件节点更新<"),
+            market.index(">官方插件市场<"),
+            market.index(">TE插件市场<"),
+            market.index(">工作流识别安装<"),
+        ]
+        self.assertEqual(order, sorted(order), "五个 tab 的顺序必须与参考图一致")
+        self.assertIn('class="fm-mk-tab is-active"', market, "当前板块必须有选中态")
+        self.assertEqual(market.count("data-mk-tab="), 5, "只能有五个 tab")
 
     def test_toolbar_matches_the_official_market_row(self):
-        section = self.js[self.js.index('data-mk>') :]
+        section = self.js[self.js.index('<section class="fm-block fm-mk"') :]
         section = section[: section.index("fm-mk-statusbar")]
         for marker in (
             "<span class=\"fm-mk-label\">搜索插件:</span>",
             'placeholder="输入插件名 / 节点名"',
             "data-mk-mirror",
-            "fm-mk-pill-dot",
+            "fm-mk-pill-icon",
             "屏蔽已安装插件",
             "data-mk-refresh",
         ):
@@ -46,12 +67,25 @@ class MarketBlockUiTests(unittest.TestCase):
         # 图2 的「镜像」与板块 2 的「搜索引擎」是同一个偏好，不能各存一份
         self.assertIn("setNodeMirror(", self.js, "切换镜像必须走同一个 nodeMirrorKey")
 
+    def test_data_mode_pill_is_cyan_and_the_screen_toggle_is_plain(self):
+        """参考图里两个开关不是一套样式：数据模式是青色描边胶囊，屏蔽已安装是裸勾选框。"""
+        self.assertIn('class="fm-mk-pill"', self.js)
+        self.assertIn('class="fm-mk-toggle"', self.js)
+        pill = self.css[self.css.index(".fm-mk-pill {"):]
+        pill = pill[: pill.index("}")]
+        self.assertIn("background: var(--fm-mk-cyan-bg);", pill)
+        self.assertIn("border: 1px solid var(--fm-mk-cyan-edge);", pill)
+        self.assertIn("color: var(--fm-mk-cyan);", pill)
+        toggle = self.css[self.css.index(".fm-mk-toggle {"):]
+        toggle = toggle[: toggle.index("}")]
+        self.assertNotIn("border: 1px solid", toggle, "屏蔽已安装插件没有外框")
+
     def test_data_mode_is_off_by_default(self):
         self.assertIn('<input type="checkbox" data-mk-data-mode>', self.js, "图2 的简介列只有描述，默认不该插仓库地址")
         self.assertIn("dataMode: false,", self.js)
 
     def test_table_has_three_columns_with_a_sortable_title(self):
-        section = self.js[self.js.index('data-mk>') :]
+        section = self.js[self.js.index('<section class="fm-block fm-mk"') :]
         section = section[: section.index("fm-mk-statusbar")]
         self.assertIn('data-mk-sort="title"', section)
         self.assertIn('data-mk-sort="author"', section)
@@ -115,22 +149,50 @@ class MarketBlockUiTests(unittest.TestCase):
         refresh = poll.index("await mkLoad(panel, { reset: true });")
         self.assertGreater(poll.index("if (outcome) mkSetStatus("), refresh)
 
-    def test_selected_row_uses_the_requested_grey(self):
-        """选中行底色锁定 #15181c——用户指着 ComfyUI 原生界面指定的颜色。
+    def test_palette_is_the_one_measured_from_the_reference(self):
+        """这套值是从参考截图逐像素取的众数色，别再凭印象调。
 
-        历史上两轮都改过：先是蓝底 #2b3a4d（和灰阶表格冲突），再是 #3a3a3a
-       （比面板底还亮，Hover 一加压就和未选中行分不清）。这一版用更暗的
-        #15181c，靠左侧强调条与白字保证可识别。
+        历史教训：1.50.x 用的是中性灰 #202020/#2b2b2b/#3a3a3a，比参考亮一整档，
+        所以对着截图永远「颜色不对」。
+        """
+        shell = self.css[self.css.index(".fm-mk {"):]
+        shell = shell[: shell.index("}")]
+        for token in (
+            "--fm-mk-bg: #0b0d12;",
+            "--fm-mk-row: #10141c;",
+            "--fm-mk-line: #1d2330;",
+            "--fm-mk-head: #1c222e;",
+            "--fm-mk-field: #1a1f29;",
+            "--fm-mk-edge: #252b38;",
+            "--fm-mk-text: #e7eaf0;",
+            "--fm-mk-dim: #8a93a6;",
+            "--fm-mk-accent: #7c5cff;",
+            "--fm-mk-cyan: #4cc3f7;",
+        ):
+            self.assertIn(token, shell, f"调色板缺 {token}")
+
+    def test_rows_have_no_zebra_stripes(self):
+        """参考图整片 #10141c，只靠 1px 分隔；斑马纹会让它变成另一个界面。"""
+        self.assertNotIn(".fm-mk-row:nth-child(even)", self.css)
+        row = self.css[self.css.index(".fm-mk-row {"):]
+        row = row[: row.index("}")]
+        self.assertIn("border-bottom: 1px solid var(--fm-mk-line);", row)
+
+    def test_selected_row_uses_the_market_accent(self):
+        """选中态必须在新底色上看得见：行底 #10141c，选中用分隔色 #1d2330 + 紫条。
+
+        #15181c 是上一版的中性灰，压在 #10141c 上几乎不可分辨，已随改色一并废弃。
         """
         row = self.css[self.css.index(".fm-mk-row.is-selected {"):]
         row = row[: row.index("}")]
-        self.assertIn("background: #15181c;", row)
+        self.assertIn("background: #1d2330;", row)
+        self.assertIn("var(--fm-mk-accent)", row)
+        self.assertNotIn("15181c", row, "#15181c 在 #10141c 行底上等于没选中")
         self.assertNotIn("2b3a4d", row, "不许回到蓝底")
-        self.assertNotIn("#3a3a3a", row, "#3a3a3a 已被用户指掉的旧值")
 
     def test_market_never_reuses_the_updater_classes(self):
         """两套事件委托混用会把「更新」按钮接到市场行上。"""
-        section = self.js[self.js.index('data-mk>') :]
+        section = self.js[self.js.index('<section class="fm-block fm-mk"') :]
         section = section[: section.index("data-wf>")]
         for cls in ("fm-pu-row", "data-pu-row", "data-pu-update", "data-pu-uninstall"):
             self.assertNotIn(cls, section, f"市场板块不许出现 {cls}")

@@ -1,6 +1,6 @@
 [project]
 name = "comfyui-findmodels"
-version = "1.51.0"
+version = "1.52.0"
 description = "Find and adapt missing models in the current ComfyUI workflow"
 readme = "README.md"
 requires-python = ">=3.10"
