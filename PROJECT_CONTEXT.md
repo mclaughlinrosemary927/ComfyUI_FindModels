@@ -7,7 +7,7 @@
 - 项目名：`ComfyUI_FindModels`
 - GitHub：`https://github.com/mclaughlinrosemary927/ComfyUI_FindModels`
 - 主分支：`main`
-- 版本号：`1.50.3`（`pyproject.toml`）
+- 版本号：`1.51.0`（`pyproject.toml`）
 - 用途：扫描当前 ComfyUI 工作流，识别缺失模型与缺失节点，只显示尚未解决的依赖，并辅助加载、迁移、下载与安装。
 
 ## 模块职责
@@ -36,6 +36,9 @@
 - 夸克：加密登录态（按访问者隔离）、Cookie 抓取引导面板、模型库链接增删（数量不限，所有库处理逻辑完全一致）、持久索引、经官方客户端下载。
 
 ## 版本记录
+
+- `1.51.0`：夸克分享提取码（本地保存，绝不上传）。① **边界**：提取码只用于把 `?pwd=` 拼进交给浏览器的跳转地址，由夸克网页自己校验；它不进任何夸克接口请求体（`share_token` 的 `passcode` 恒为空串）、不参与链接检测、不随任何外发请求离开本机，落盘在 `quark_passcodes.json`（与 `quark_libraries.json` 同级、同为 `.gitignore` 排除）。② **接口**：`GET/POST /findmodels/quark-passcodes`，op = `set` / `remove` / `mark_invalid` / `clear`；码只做 `1-8` 位字母数字的格式校验，不做网络校验——真伪只能由用户在夸克页面看到的结果判断。③ **显示条件**：只有在后端检测给出「需要提取码」时才出现「＋提取码」按钮；普通分享不显示，已存过码的仍显示以便更换或删除。④ **状态机**：需要提取码（琥珀）→ 提取码已存（绿）→ 提取码失效（琥珀，附「重新输入」入口）→ 重填回绿；分享链接被替换后 `share_id` 变化，旧码由 `_prune_passcodes()` 自动剔除并在载荷的 `pruned` 里回报。⑤ **验收**：`tests/test_download_helpers.py::QuarkPasscodeTests` 5 项（含「检测链路不许读提取码」的源码护栏）+ `scratch/probe_155_quark_passcode.py` 实机 12 项（按需显示 1/8 行、保存落盘、打开地址带 `?pwd=`、失效与删除、请求体外泄检查只命中保存那一次）+ 全量 421 项单测。
+- `1.50.4`：（未发布，已撤销）曾把选中行配色改回 `#3a3a3a`，按用户要求回退，仓库停在 `1.50.3`。
 
 - `1.50.3`：覆盖安装 / 更新已存在插件失败后自动回退 Git 提交。① **根因**：`install_plugin` 先对同一仓库 `git pull --ff-only`，再装依赖 / 跑 `install.py` / `pip check` / 校验结构；任一步失败只抛错，HEAD 已经停在新提交，用户既没装成依赖，代码又变了。② **修法**：pull 前记下 `git rev-parse HEAD`，pull 成功后若 `deps` / `init` 抛 `InstallError`、超时或运行异常，统一在异常出口调 `_rollback_failed_update()`。③ **铁律**：必须用 `git reset --keep <old>`，**不许** `git reset --hard`——后者会把用户为插件打的未提交补丁一起删掉；`--keep` 遇到会覆盖本地改动时自己拒绝，失败就如实写「自动回退失败」，不谎称已恢复。④ **范围**：只对「同一仓库原地 pull 成功」生效；新克隆失败仍由 `finally` 清临时目录，同名换源备份不动。⑤ **选中行配色定稿**：`#15181c`（用户指着 ComfyUI 原生界面指定的颜色）+ 左侧 2px `#b0b0b0` 强调条 + 白字，hover 用 `#1e2228`（比选中态亮一档、又不与未选中行 `#232323` 混淆）；它比面板底 `#202020` 更暗，可识别性靠强调条与白字而非明度。⑥ **验收**：`tests/test_node_installer.py::UpdateRollbackTests` 3 项（真实 bare 仓库：init 失败后 HEAD / 文件回到旧版且未提交改动仍在、回退被拒时如实报错、`--hard` 源码护栏）+ `scratch/probe_153_selected_row.py` 7 项实机全 PASS（8898：选中行 `rgb(21,24,28)`、强调条、白字、未选中行色阶、滚进视口后真实 hover `rgb(30,34,40)`）+ 全量 416 项单测全通过。
 - `1.50.2`：「彻底删除」按钮移除，功能完整并入「卸载」（**用户明确要求**，覆盖 1.49.9 的「卸载只改名停用」约定）。① **界面**：只剩一个红色「卸载」（`fm-pu-danger`），两段确认（第一次点击切成「确认删除？」，5 秒自动收回），副标题改为「整个插件目录从磁盘删掉（含 .git / 配置 / 缓存），不可恢复，只能重装」。② **后端**：`start_job` 的 `uninstall` 分支改调 `_purge_one()`；kind 白名单去掉 `purge`；`_disable_one()` 整个删除（合并后没有调用方，留着会被误用）；`_purge_one()` 补「目录不存在」幂等。③ **结束语**换删除口径：`卸载完成：N 个插件已从磁盘删除，共 X 个文件，释放 Y`；重复卸载由 `resolve_plugin_dir` 前置拒绝（400 + 指名目录），不会报模糊的「没有目录被删除」。④ **红字从未生效的 specificity 陷阱**：`.fm-pu-buttons button`（0-1-1）压过裸 `.fm-pu-danger`（0-1-0），同为 `!important` 时前者赢，computed color 一直是 `#cfd8e6` 白灰。规则改为 `.fm-pu-buttons button.fm-pu-danger`（0-2-1）。⑤ **验收**：`scratch/probe_152_uninstall_purge.py` 14 项实机全 PASS（真删含只读 .git object、两段确认不动盘、清单重读行消失、结论带释放空间、重复卸载清晰拒绝）+ 413 项单测。

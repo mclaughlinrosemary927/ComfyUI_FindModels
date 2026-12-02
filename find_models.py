@@ -166,6 +166,10 @@ QUARK_INDEX_CONFIG = Path(__file__).with_name("quark_library_index.json")
 QUARK_LIBRARIES_CONFIG = Path(__file__).with_name("quark_libraries.json")
 # 模型库链接可达性检测结果：启动时自动检测一次，结果落盘供界面显示上次结论
 QUARK_LIBRARY_CHECK_CONFIG = Path(__file__).with_name("quark_library_check.json")
+# 分享提取码：**纯本地用途**——只用来把 ?pwd= 拼进浏览器跳转地址，交给夸克网页自己校验。
+# 铁律：它绝不进入任何夸克接口请求体（share_token 的 passcode 恒为空串），也绝不随
+# 任何外发请求上传；落盘在本机插件目录，和 quark_libraries.json 同级、同样不入库。
+QUARK_PASSCODES_CONFIG = Path(__file__).with_name("quark_passcodes.json")
 # 检测的瞬时状态（是否正在跑、最近一次异常）；持久结论落在上面的 JSON 里
 LIBRARY_CHECK_STATE: dict[str, Any] = {"running": False, "started_at": 0.0, "error": ""}
 LIBRARY_CHECK_STARTUP_DELAY = 8.0
@@ -1785,6 +1789,7 @@ async def _quark_candidates_walk(
 QUARK_SHARE_HOSTS = {"pan.quark.cn"}
 QUARK_SHARE_ID_RE = re.compile(r"^[A-Za-z0-9]{4,64}$")
 _QUARK_LIB_CACHE: tuple[float, list[dict[str, str]]] | None = None
+_QUARK_PWD_CACHE: tuple[float, dict[str, dict[str, Any]]] | None = None
 
 
 def _parse_quark_share(value: Any) -> str:
@@ -1910,6 +1915,116 @@ def _library_check_snapshot() -> dict[str, Any]:
         "results": [item for item in results if isinstance(item, dict)] if isinstance(results, list) else [],
         "running": bool(LIBRARY_CHECK_STATE.get("running")),
         "error": str(LIBRARY_CHECK_STATE.get("error") or ""),
+    }
+
+
+QUARK_PASSCODE_RE = re.compile(r"^[A-Za-z0-9]{1,8}$")
+
+
+def _normalize_passcode(value: Any) -> str:
+    """规整提取码：夸克官方是 4 位字母数字，这里放宽到 1-8 位以兼容个别变体。
+
+    只做格式校验，**不做任何网络校验**：提取码不允许离开本机，所以它的对错只能由
+    用户在夸克网页上看到的结果来判断，本模块不替用户去"验一遍"。
+    """
+    text = re.sub(r"\s+", "", str(value or "")).strip()
+    return text if QUARK_PASSCODE_RE.match(text) else ""
+
+
+def _quark_passcodes() -> dict[str, dict[str, Any]]:
+    """读取本机保存的提取码：{share_id: {code, invalid, updated_at}}。
+
+    读不出来按“没有提取码”处理：宁可让用户重填一次，也不凭猜测往地址里拼 pwd。
+    """
+    global _QUARK_PWD_CACHE
+    try:
+        mtime = QUARK_PASSCODES_CONFIG.stat().st_mtime
+    except OSError:
+        return {}
+    cached = _QUARK_PWD_CACHE
+    if cached is not None and cached[0] == mtime:
+        return {key: dict(value) for key, value in cached[1].items()}
+    try:
+        raw = json.loads(QUARK_PASSCODES_CONFIG.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    items = raw.get("passcodes") if isinstance(raw, dict) else raw
+    if not isinstance(items, dict):
+        return {}
+    cleaned: dict[str, dict[str, Any]] = {}
+    for key, value in items.items():
+        share_id = _parse_quark_share(str(key))
+        if not share_id or not isinstance(value, dict):
+            continue
+        code = _normalize_passcode(value.get("code"))
+        if not code:
+            continue
+        cleaned[share_id] = {
+            "code": code,
+            "invalid": bool(value.get("invalid")),
+            "updated_at": float(value.get("updated_at") or 0),
+        }
+    _QUARK_PWD_CACHE = (mtime, {key: dict(value) for key, value in cleaned.items()})
+    return cleaned
+
+
+def _save_quark_passcodes(mapping: dict[str, dict[str, Any]]) -> None:
+    """原子落盘提取码。只写本机文件，不触发索引重建，也不发任何网络请求。"""
+    global _QUARK_PWD_CACHE
+    payload = {
+        "version": 1,
+        "updated_at": time.time(),
+        "passcodes": {
+            share_id: {
+                "code": code,
+                "invalid": bool(item.get("invalid")),
+                "updated_at": float(item.get("updated_at") or time.time()),
+            }
+            for share_id, item in mapping.items()
+            for code in [_normalize_passcode(item.get("code"))]
+            if code
+        },
+    }
+    try:
+        QUARK_PASSCODES_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        temp = QUARK_PASSCODES_CONFIG.with_suffix(".tmp")
+        temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        temp.replace(QUARK_PASSCODES_CONFIG)
+    except OSError as error:
+        raise web.HTTPInternalServerError(text=f"写入提取码配置失败：{error}") from error
+    _QUARK_PWD_CACHE = None
+
+
+def _prune_passcodes(
+    mapping: dict[str, dict[str, Any]], libraries: list[dict[str, str]]
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """只保留仍在模型库列表里的提取码。
+
+    分享链接被替换后 share_id 会变，旧码对新链接毫无意义；留着会让界面误以为
+    “已经配好了”，所以这里顺手剔除并回报被剔除的 id，由前端给出“需要重新输入”。
+    """
+    alive = {item["share_id"] for item in libraries}
+    kept = {key: value for key, value in mapping.items() if key in alive}
+    dropped = [key for key in mapping if key not in alive]
+    return kept, dropped
+
+
+def _quark_passcode_payload(mapping: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+    """界面用的提取码载荷：只包含当前列表里仍有效的条目。"""
+    libraries = _quark_libraries()
+    current = _quark_passcodes() if mapping is None else mapping
+    kept, dropped = _prune_passcodes(current, libraries)
+    return {
+        "ok": True,
+        "passcodes": {
+            share_id: {
+                "code": item.get("code") or "",
+                "invalid": bool(item.get("invalid")),
+                "updated_at": float(item.get("updated_at") or 0),
+            }
+            for share_id, item in kept.items()
+        },
+        "pruned": dropped,
     }
 
 
@@ -2574,6 +2689,93 @@ async def quark_libraries_update(request: web.Request) -> web.Response:
         )
 
     return web.json_response({"ok": False, "message": f"不支持的操作：{op}", **_quark_library_payload(current)})
+
+
+@PromptServer.instance.routes.get("/findmodels/quark-passcodes")
+async def quark_passcodes_state(request: web.Request) -> web.Response:
+    """分享提取码（只存本机，只用于拼接浏览器跳转地址）。"""
+    return web.json_response(_quark_passcode_payload())
+
+
+@PromptServer.instance.routes.post("/findmodels/quark-passcodes")
+async def quark_passcodes_update(request: web.Request) -> web.Response:
+    """设置 / 更换 / 删除 / 标记失效提取码。
+
+    op=set：写入或覆盖 `share_id` 的提取码（`code` 为空等价于 remove）；
+    op=remove：删除该库的提取码；op=mark_invalid：标记“上次那个码不好使了”，
+    界面据此显示“提取码失效，请重新输入”；op=clear：清空全部提取码。
+
+    这里的写入**只落本机文件**：提取码不会被任何夸克接口使用、不参与链接检测、
+    也不随任何外发请求离开本机。
+    """
+    try:
+        payload = await request.json()
+    except (ValueError, TypeError):
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    op = str(payload.get("op") or "set").strip().lower()
+    current = _quark_passcodes()
+
+    if op == "clear":
+        await asyncio.to_thread(_save_quark_passcodes, {})
+        return web.json_response({"ok": True, "message": "已清空全部提取码。", **_quark_passcode_payload({})})
+
+    share_id = _parse_quark_share(payload.get("share_id") or payload.get("url") or "")
+    if not share_id:
+        return web.json_response(
+            {"ok": False, "message": "缺少有效的 share_id，无法定位到具体分享链接。", **_quark_passcode_payload(current)}
+        )
+
+    if op == "mark_invalid":
+        if share_id not in current:
+            return web.json_response(
+                {"ok": False, "message": "这个链接还没有保存过提取码。", **_quark_passcode_payload(current)}
+            )
+        updated = dict(current)
+        updated[share_id] = {**current[share_id], "invalid": True}
+        await asyncio.to_thread(_save_quark_passcodes, updated)
+        return web.json_response(
+            {"ok": True, "message": "已标记为失效：请打开分享页确认后重新输入。", **_quark_passcode_payload(updated)}
+        )
+
+    if op == "remove":
+        if share_id not in current:
+            return web.json_response({"ok": True, "message": "该链接没有保存提取码。", **_quark_passcode_payload(current)})
+        updated = {key: value for key, value in current.items() if key != share_id}
+        await asyncio.to_thread(_save_quark_passcodes, updated)
+        return web.json_response({"ok": True, "message": "已删除该链接的提取码。", **_quark_passcode_payload(updated)})
+
+    if op != "set":
+        return web.json_response(
+            {"ok": False, "message": f"不支持的操作：{op}", **_quark_passcode_payload(current)}
+        )
+
+    raw_code = str(payload.get("code") or "").strip()
+    if not raw_code:
+        updated = {key: value for key, value in current.items() if key != share_id}
+        await asyncio.to_thread(_save_quark_passcodes, updated)
+        return web.json_response({"ok": True, "message": "已清除该链接的提取码。", **_quark_passcode_payload(updated)})
+
+    code = _normalize_passcode(raw_code)
+    if not code:
+        return web.json_response(
+            {
+                "ok": False,
+                "message": "提取码只接受 1-8 位字母或数字，请检查是否粘贴了多余字符。",
+                **_quark_passcode_payload(current),
+            }
+        )
+    updated = dict(current)
+    updated[share_id] = {"code": code, "invalid": False, "updated_at": time.time()}
+    await asyncio.to_thread(_save_quark_passcodes, updated)
+    return web.json_response(
+        {
+            "ok": True,
+            "message": "提取码已保存在本机；点「打开」时会自动带上，不会上传到任何地方。",
+            **_quark_passcode_payload(updated),
+        }
+    )
 
 
 @PromptServer.instance.routes.post("/findmodels/quark-libraries/check")

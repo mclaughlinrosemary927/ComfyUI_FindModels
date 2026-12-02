@@ -1,5 +1,6 @@
 import sys
 import asyncio
+import json
 import shutil
 import tempfile
 import types
@@ -989,6 +990,87 @@ class QuarkLibraryLinkTests(unittest.TestCase):
         )
         self.assertIsNone(index._read_disk())
         self.assertIsNone(index._current())
+
+
+class QuarkPasscodeTests(unittest.TestCase):
+    """分享提取码：只落本机、只在浏览器地址里生效，绝不进入夸克接口。"""
+
+    def setUp(self):
+        home = Path(tempfile.mkdtemp(prefix="fm-pwd-"))
+        self.libs = home / "quark_libraries.json"
+        self.pwds = home / "quark_passcodes.json"
+        self._original_libs = fm_module.QUARK_LIBRARIES_CONFIG
+        self._original_pwds = fm_module.QUARK_PASSCODES_CONFIG
+        fm_module.QUARK_LIBRARIES_CONFIG = self.libs
+        fm_module.QUARK_PASSCODES_CONFIG = self.pwds
+        fm_module._QUARK_LIB_CACHE = None
+        fm_module._QUARK_PWD_CACHE = None
+        # 两个库：一个要提取码，一个普通分享
+        fm_module._save_quark_libraries(
+            [
+                {"name": "需要密码的库", "share_id": "abc12345", "url": "https://pan.quark.cn/s/abc12345"},
+                {"name": "普通库", "share_id": "def67890", "url": "https://pan.quark.cn/s/def67890"},
+            ]
+        )
+
+    def tearDown(self):
+        fm_module.QUARK_LIBRARIES_CONFIG = self._original_libs
+        fm_module.QUARK_PASSCODES_CONFIG = self._original_pwds
+        fm_module._QUARK_LIB_CACHE = None
+        fm_module._QUARK_PWD_CACHE = None
+        shutil.rmtree(self.libs.parent, ignore_errors=True)
+
+    def test_code_is_normalised_and_stored_locally(self):
+        fm_module._save_quark_passcodes({"abc12345": {"code": " a1 B2 ", "invalid": False}})
+        self.assertTrue(self.pwds.exists(), "提取码必须落到本机 json")
+        saved = json.loads(self.pwds.read_text(encoding="utf-8"))
+        self.assertEqual(saved["passcodes"]["abc12345"]["code"], "a1B2")
+        self.assertFalse(saved["passcodes"]["abc12345"]["invalid"])
+
+    def test_bad_codes_are_rejected(self):
+        for value in ("", "   ", "a1$b", "123456789"):
+            self.assertEqual(fm_module._normalize_passcode(value), "", value)
+        self.assertEqual(fm_module._normalize_passcode("9x8y"), "9x8y")
+
+    def test_invalid_flag_then_removal(self):
+        fm_module._save_quark_passcodes({"abc12345": {"code": "a1b2", "invalid": False}})
+        current = fm_module._quark_passcodes()
+        current["abc12345"]["invalid"] = True
+        fm_module._save_quark_passcodes(current)
+        self.assertTrue(fm_module._quark_passcodes()["abc12345"]["invalid"])
+        fm_module._save_quark_passcodes({})
+        self.assertEqual(fm_module._quark_passcodes(), {})
+
+    def test_passcode_of_removed_share_is_pruned(self):
+        """分享链接被替换（share_id 变了）后，旧码必须作废并如实回报。"""
+        fm_module._save_quark_passcodes(
+            {
+                "abc12345": {"code": "a1b2", "invalid": False},
+                "gone0000": {"code": "zzzz", "invalid": False},
+            }
+        )
+        payload = fm_module._quark_passcode_payload()
+        self.assertIn("abc12345", payload["passcodes"])
+        self.assertNotIn("gone0000", payload["passcodes"])
+        self.assertEqual(payload["pruned"], ["gone0000"])
+
+    def test_passcode_never_reaches_the_quark_api(self):
+        """源码护栏：检测 / 取 token 的路径里不许出现提取码。
+
+        提取码一旦进了 share_token 的 passcode 参数，就等于把它发给了服务端；
+        这条用例锁住“它只用于浏览器跳转”这个前提。
+        """
+        source = Path(fm_module.__file__).read_text(encoding="utf-8")
+        # share_token 相关调用一律传空串
+        for marker in ('data={"pwd_id": share_id, "passcode": ""}', '"passcode": ""'):
+            self.assertIn(marker, source)
+        # 检测链路上不许读提取码
+        for name in ("def _library_probe_reason(", "async def _check_one_library(", "def _run_library_check("):
+            start = source.find(name)
+            if start < 0:
+                continue
+            body = source[start : source.find("\ndef ", start + 1)]
+            self.assertNotIn("_quark_passcodes", body, f"{name} 不许读取提取码")
 
 
 class QuarkClientCookieSourceTests(unittest.TestCase):

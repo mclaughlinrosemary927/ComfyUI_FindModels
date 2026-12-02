@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.50.3`
+> 当前项目版本：`1.51.0`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -194,6 +194,7 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **夸克分享提取码（1.51.0）**：模型库行按需出现「提取码」按钮。① **边界（硬约束）**：提取码只拼进交给浏览器的 `?pwd=` 地址，由夸克网页自己校验；不进任何夸克接口请求体（`share_token` 的 `passcode` 恒空串）、不参与链接检测、不外发；落盘 `quark_passcodes.json`（与 `quark_libraries.json` 同级、`.gitignore` 已排除）。② **接口**：`GET/POST /findmodels/quark-passcodes`，op = `set` / `remove` / `mark_invalid` / `clear`；只做 1-8 位字母数字格式校验，不联网验真伪。③ **显示条件**：仅当检测报「需要提取码」才出现「＋提取码」；普通分享不显示；已存码的仍显示，否则无法更换或删除。④ **状态机**：需要提取码（琥珀）→ 提取码已存（绿）→ 提取码失效（琥珀 + 重新输入）→ 重填回绿；链接被替换后 `share_id` 变化，`_prune_passcodes()` 剔除旧码并回报 `pruned`。⑤ **验收**：`QuarkPasscodeTests` 5 项 + `scratch/probe_155_quark_passcode.py` 实机 12 项（按需显示 1/8 行、落盘、打开带 `?pwd=`、失效/删除、请求体只命中保存那一次）+ 421 单测。
 - **覆盖更新失败回退（1.50.3）**：`install_plugin` 对同一仓库 `git pull --ff-only` 前记下 HEAD，pull 成功后 deps / `install.py` / `pip check` / init 任一环节失败，统一在异常出口把 Git 退回旧提交。铁律：只许 `git reset --keep <old>`，不许 `--hard`；回退被拒要如实写「自动回退失败」，不能让用户以为盘已经恢复。新克隆失败仍由 `finally` 清临时目录，不走这条路径。同一版还把市场板块选中行底色定稿为用户指定的 `#15181c`（hover `#1e2228`），左条 `#b0b0b0` 与白字保持不变。验收：`tests/test_node_installer.py::UpdateRollbackTests`（3 项）+ `scratch/probe_153_selected_row.py`（8898 实机 7 项）。
 - **卸载即真删（1.50.2）**：「彻底删除」按钮已移除，其功能完整并入「卸载」。① **后端**：`start_job` 的 `uninstall` 分支改调 `_purge_one()`（先统计文件数与占用，再 `shutil.rmtree` 清只读位，释放空间写进结论）；kind 白名单去掉 `purge`；`_disable_one()` 整个删除 —— 它 1.49.9 起就是「卸载只改名停用」的实现，留着必然被误用。结束语改删除口径：`卸载完成：N 个插件已从磁盘删除，共 X 个文件，释放 Y`；`_purge_one()` 对不存在的目录幂等成功。② **前端**：只剩一个红色「卸载」，两段确认（第一次切成「确认删除？」，5 秒收回），`puStart(panel, "uninstall")`；副标题、`puPoll` 的 kind 判断、状态栏「正在删除目录…」全部只留 uninstall 一种。③ **红色文字的 specificity 陷阱（实测复现）**：`.fm-pu-buttons button`（0-1-1）比裸 `.fm-pu-danger`（0-1-0）更特异，同为 `!important` 时是它赢 —— computed color 一直是 `#cfd8e6` 白灰，红字从未生效。规则改为 `.fm-pu-buttons button.fm-pu-danger`（0-2-1）。④ **验收**：`scratch/probe_152_uninstall_purge.py` 14 项全 PASS（真删含只读 .git object、两段确认不动盘、清单重读后行消失、结论带释放空间、重复卸载被 `resolve_plugin_dir` 前置清晰拒绝）+ 413 单测。⑤ 8898 前端静态即时生效，`plugin_updater.py` 需重启 ComfyUI。
 - **安装无响应与配色统一（1.50.1）**：市场板块选行后点「安装选中插件」无响应——`mkPollInstalls` 终态判定词（done/error）与后端（completed/failed）不一致，装成功的任务永远算运行中，按钮被 `installs.size>0` 恒禁用。修正判定 + 「服务端查不到 id = 已结束」兜底 + 结论文案在刷新后回写；选中行配色从蓝底改灰阶（`#3a3a3a` 底 + `#b0b0b0` 左条），蓝色只留给可点控件；`_run()` 零输出失败时补退出码与 git 可用性提示。验收：`probe_151_install_flow.py` 13 项 + `probe_market_board.py` 26 项 + 413 单测。

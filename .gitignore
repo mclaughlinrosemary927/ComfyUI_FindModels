@@ -11,6 +11,8 @@ local_scan_roots.json
 quark_library_index.json
 quark_libraries.json
 quark_library_check.json
+# 分享提取码：只存本机、只用于拼接浏览器跳转地址，绝不入库
+quark_passcodes.json
 
 # 临时产物与系统垃圾
 *.log
