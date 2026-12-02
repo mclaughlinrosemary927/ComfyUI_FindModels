@@ -711,6 +711,27 @@
 .fm-quark-lib-index { display: grid; width: 16px; height: 16px; place-items: center; color: #93c5fd; font-size: 10px; font-weight: 700; background: rgba(96, 165, 250, 0.16); border-radius: 4px; }
 .fm-quark-lib-remove { color: #fca5a5; background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.45); }
 .fm-quark-lib-remove:hover { background: rgba(239, 68, 68, 0.24); }
+/* 提取码：与「打开 / 删除」同排的第三个按钮，默认低饱和，只有已保存 / 失效才抢注意力 */
+.fm-quark-pwd { color: #cbd5e1; background: rgba(148, 163, 184, 0.12); border: 1px solid rgba(148, 163, 184, 0.4); }
+.fm-quark-pwd:hover { background: rgba(148, 163, 184, 0.22); }
+.fm-quark-pwd.is-set { color: #bbf7d0; background: rgba(34, 197, 94, 0.12); border-color: rgba(34, 197, 94, 0.5); }
+.fm-quark-pwd.is-set:hover { background: rgba(34, 197, 94, 0.22); }
+.fm-quark-pwd.is-invalid { color: #fcd34d; background: rgba(250, 204, 21, 0.12); border-color: rgba(250, 204, 21, 0.5); }
+.fm-quark-pwd.is-invalid:hover { background: rgba(250, 204, 21, 0.22); }
+/* 「需要提取码」既不是失败也不是正常，是「等你补一步」，所以用琥珀色而不是红色 */
+.fm-quark-library-head span.pwd { color: #fcd34d; }
+.fm-quark-pwd-editor { display: flex; flex: 1 1 100%; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; background: #0d1218; border: 1px dashed #3b4654; border-radius: 6px; }
+.fm-quark-pwd-field { display: flex; flex: 0 0 auto; align-items: center; gap: 6px; color: #9aa5b4; font-size: 11px; }
+.fm-quark-pwd-field span { flex: 0 0 auto; }
+.fm-quark-pwd-field input { width: 120px; height: 26px; padding: 0 8px; color: #e5e7eb; font-size: 12px; font-family: inherit; letter-spacing: 1px; background: #10141a; border: 1px solid #444b58; border-radius: 6px; outline: none; }
+.fm-quark-pwd-field input:focus { border-color: #60a5fa; }
+.fm-quark-pwd-editor button { display: inline-flex; flex: 0 0 auto; height: 26px; padding: 0 10px; align-items: center; font-size: 11px; font-weight: 600; color: #cbd5e1; background: rgba(148, 163, 184, 0.14); border: 1px solid rgba(148, 163, 184, 0.42); border-radius: 6px; cursor: pointer; }
+.fm-quark-pwd-editor button:hover { background: rgba(148, 163, 184, 0.24); }
+.fm-quark-pwd-editor .fm-quark-pwd-save { color: #0b1220; background: #60a5fa; border-color: #60a5fa; }
+.fm-quark-pwd-editor .fm-quark-pwd-save:hover { background: #7db4fb; }
+.fm-quark-pwd-editor .fm-quark-pwd-clear { color: #fca5a5; background: rgba(239, 68, 68, 0.1); border-color: rgba(239, 68, 68, 0.45); }
+.fm-quark-pwd-editor .fm-quark-pwd-clear:hover { background: rgba(239, 68, 68, 0.24); }
+.fm-quark-pwd-note { flex: 1 1 180px; min-width: 0; color: #7d8794; font-size: 11px; line-height: 1.5; }
 .fm-quark-lib-empty { padding: 10px; color: #9aa5b4; font-size: 11px; line-height: 1.6; background: #0d1218; border: 1px dashed #38414e; border-radius: 6px; }
 .fm-quark-lib-feedback { display: flex; margin: 0; padding: 7px 10px; color: #dbe3ec; font-size: 11px; line-height: 1.55; background: rgba(148, 163, 184, 0.1); border: 1px solid rgba(148, 163, 184, 0.4); border-radius: 6px; }
 .fm-quark-lib-feedback[hidden] { display: none; }

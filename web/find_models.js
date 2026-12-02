@@ -3565,6 +3565,39 @@ function ensurePanel() {
     line.className = `fm-quark-lib-check ${kind}`;
     line.textContent = text;
   };
+  // 提取码只在本机流转：读出来只用于把 ?pwd= 拼进交给浏览器的跳转地址，写入走
+  // /findmodels/quark-passcodes 落到本机 json。它绝不进入任何夸克接口请求体
+  // （检测链接时 passcode 恒为空串），也不随任何外发请求离开本机。
+  const quarkPwd = { map: {}, editing: "", last: null };
+  const pwdStateOf = (shareId) => {
+    const item = shareId ? quarkPwd.map[shareId] : null;
+    if (!item || !item.code) return { kind: "none", code: "", invalid: false };
+    return { kind: item.invalid ? "invalid" : "set", code: item.code, invalid: !!item.invalid };
+  };
+  const browseUrlOf = (url, shareId) => {
+    const state = pwdStateOf(shareId);
+    if (!state.code) return url;
+    // 提取码只拼在交给浏览器的地址上，由夸克网页自己校验；本插件不拿它发请求。
+    return `${url}${url.includes("?") ? "&" : "?"}pwd=${encodeURIComponent(state.code)}`;
+  };
+  const loadQuarkPasscodes = async () => {
+    try {
+      const result = await get("/findmodels/quark-passcodes", { timeoutMs: 15000 });
+      quarkPwd.map = (result && result.passcodes) || {};
+    } catch (error) {
+      // 读不到就当没配过码：宁可让用户重填，也不凭猜测往地址里拼 pwd
+      quarkPwd.map = {};
+    }
+    return quarkPwd.map;
+  };
+  // 分享链接被替换后 share_id 会变，旧码对新链接没有意义：这里给出「需要重新输入」的理由
+  const pwdHintOf = (library) => {
+    const reason = String(library?.reason || "");
+    if (/提取码|passcode|pwd/i.test(reason)) return "need";
+    const state = pwdStateOf(library?.share_id);
+    if (state.kind === "invalid") return "invalid";
+    return "";
+  };
   const renderQuarkLibraries = (result) => {
     const box = panel.querySelector("[data-quark-libraries]");
     if (!box) return;
@@ -3576,12 +3609,70 @@ function ensurePanel() {
       box.innerHTML = `<div class="fm-quark-lib-empty">还没有模型库链接（默认不内置任何库）：粘贴一个夸克分享链接添加，只保存在本机。</div>`;
       return;
     }
+    quarkPwd.last = result;
     box.innerHTML = libraries.map((library, index) => {
       // 状态文案与「最近一次检测」结论行保持同一套说法：说“链接”，不说“连接”
-      const failed = library.reachable === false;
-      const statusClass = failed ? "failed" : library.reachable === true ? "ready" : "pending";
-      const statusText = failed ? "链接失败" : library.reachable === true ? "链接正常" : "已配置";
-      const statusTitle = failed ? (library.reason || "分享链接不可访问") : "";
+      // 「需要提取码」比「链接失败」更贴近原因：用户看到它就知道该填码，而不是以为分享挂了
+      const pwd = pwdStateOf(library.share_id);
+      const hint = pwdHintOf(library);
+      const needPwd = hint === "need";
+      const failed = library.reachable === false && !needPwd;
+      // 需要提取码时状态要能一路走到底：需要提取码 → 已存（绿）→ 失效（琥珀）→ 重填。
+      // 已设码却仍显示「需要提取码」，用户会以为自己白填了 —— 这里必须区分开。
+      const statusText = needPwd
+        ? pwd.kind === "set"
+          ? "提取码已存"
+          : pwd.kind === "invalid"
+            ? "提取码失效"
+            : "需要提取码"
+        : failed
+          ? "链接失败"
+          : library.reachable === true
+            ? "链接正常"
+            : "已配置";
+      const statusClass = needPwd
+        ? pwd.kind === "set"
+          ? "ready"
+          : "pwd"
+        : failed
+          ? "failed"
+          : library.reachable === true
+            ? "ready"
+            : "pending";
+      const statusTitle = needPwd
+        ? pwd.kind === "set"
+          ? "已保存提取码：点「打开」会自动带上，由夸克网页校验"
+          : pwd.kind === "invalid"
+            ? "上次保存的提取码被标记为失效，点「提取码失效」重新输入"
+            : "这个分享需要提取码：点「＋提取码」填一次，之后点「打开」会自动带上"
+        : failed
+          ? (library.reason || "分享链接不可访问")
+          : "";
+      const pwdLabel = pwd.kind === "set" ? "提取码 ✓" : pwd.kind === "invalid" ? "提取码失效" : "＋提取码";
+      const pwdTitle = pwd.kind === "set"
+        ? "已保存提取码（只在本机）：点击可更换或删除"
+        : pwd.kind === "invalid"
+          ? "上次保存的提取码可能已失效：点击重新输入"
+          : "为这个分享链接保存提取码（只存在本机，不上传）";
+      const pwdClass = pwd.kind === "set" ? " is-set" : pwd.kind === "invalid" ? " is-invalid" : "";
+      // 只有确实需要提取码的分享才出现这个按钮：普通分享多一个入口纯属噪音。
+      // 已经存过码的照旧显示，否则用户没有地方更换或删除它。
+      const showPwd = needPwd || pwd.kind !== "none";
+      const editor = quarkPwd.editing === library.share_id
+        ? `
+        <div class="fm-quark-pwd-editor" data-quark-pwd-editor="${escapeHtml(library.share_id || "")}">
+          <label class="fm-quark-pwd-field">
+            <span>提取码</span>
+            <input type="text" maxlength="8" autocomplete="off" spellcheck="false" inputmode="latin"
+                   placeholder="4 位字母数字" value="${escapeHtml(pwd.code || "")}" data-quark-pwd-input>
+          </label>
+          <button class="fm-quark-pwd-save" data-quark-pwd-save>保存</button>
+          ${pwd.kind === "none" ? "" : '<button data-quark-pwd-invalid title="打开分享页发现码不对时点这里，界面会提示重新输入">标记失效</button>'}
+          ${pwd.kind === "none" ? "" : '<button class="fm-quark-pwd-clear" data-quark-pwd-clear title="删除这个链接的提取码">删除</button>'}
+          <button data-quark-pwd-cancel>取消</button>
+          <span class="fm-quark-pwd-note">只存本机，点「打开」时自动带入，不上传。</span>
+        </div>`
+        : "";
       return `
       <div class="fm-quark-library">
         <div class="fm-quark-library-info">
@@ -3591,13 +3682,15 @@ function ensurePanel() {
             <div class="fm-quark-lib-state">
               <span class="${statusClass}" data-quark-lib-status title="${escapeHtml(statusTitle)}">${statusText}</span>
               <div class="fm-quark-lib-ops">
-                <button class="fm-quark-open" data-quark-browse="${escapeHtml(library.url)}" title="在新窗口打开${escapeHtml(library.name)}">打开 ↗</button>
+                <button class="fm-quark-open" data-quark-browse="${escapeHtml(library.url)}" data-quark-share="${escapeHtml(library.share_id || "")}" title="在新窗口打开${escapeHtml(library.name)}（已保存提取码时会自动带上）">打开 ↗</button>
+                ${showPwd ? `<button class="fm-quark-pwd${pwdClass}" data-quark-pwd="${escapeHtml(library.share_id || "")}" title="${escapeHtml(pwdTitle)}">${pwdLabel}</button>` : ""}
                 <button class="fm-quark-lib-remove" data-quark-lib-remove="${escapeHtml(library.share_id || "")}" title="从列表移除（不会删除网盘里的文件）">删除</button>
               </div>
             </div>
           </div>
           <a href="${escapeHtml(library.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(library.url)}</a>
         </div>
+        ${editor}
       </div>`;
     }).join("");
     // 删除要二次确认：第一次点变“确认删除”，3 秒内再点才真正删除，避免误触
@@ -3624,6 +3717,70 @@ function ensurePanel() {
         await updateQuarkLibrary({ op: "remove", share_id: button.dataset.quarkLibRemove || "" });
       };
     });
+    const submitPasscode = async (payload) => {
+      try {
+        const result = await post("/findmodels/quark-passcodes", payload);
+        if (result && result.passcodes) quarkPwd.map = result.passcodes;
+        quarkPwd.editing = "";
+        renderQuarkLibraries(quarkPwd.last);
+        setLibFeedback(result?.ok === false ? "err" : "ok", result?.message || "已完成");
+      } catch (error) {
+        setLibFeedback("err", `保存提取码失败：${requestErrorText(error)}`);
+      }
+    };
+    // 提取码按钮只切换「展开/收起」，真正的写入都在下面编辑器的三个动作里
+    box.querySelectorAll("[data-quark-pwd]").forEach((button) => {
+      button.onclick = () => {
+        const shareId = button.dataset.quarkPwd || "";
+        quarkPwd.editing = quarkPwd.editing === shareId ? "" : shareId;
+        renderQuarkLibraries(quarkPwd.last);
+        const input = box.querySelector("[data-quark-pwd-editor] [data-quark-pwd-input]");
+        if (input) {
+          input.focus();
+          input.select();
+        }
+      };
+    });
+    const pwdEditor = box.querySelector("[data-quark-pwd-editor]");
+    if (pwdEditor) {
+      const shareId = pwdEditor.dataset.quarkPwdEditor || "";
+      const input = pwdEditor.querySelector("[data-quark-pwd-input]");
+      const save = pwdEditor.querySelector("[data-quark-pwd-save]");
+      const commit = () => {
+        const code = (input?.value || "").trim();
+        if (!code) {
+          setLibFeedback("err", "请输入提取码，或者点「删除」清掉这条记录。");
+          input?.focus();
+          return;
+        }
+        void submitPasscode({ op: "set", share_id: shareId, code });
+      };
+      if (save) save.onclick = commit;
+      if (input) {
+        // 回车即保存：填码是高频动作，不该强迫用户去点按钮
+        input.onkeydown = (event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            commit();
+          } else if (event.key === "Escape") {
+            event.preventDefault();
+            quarkPwd.editing = "";
+            renderQuarkLibraries(quarkPwd.last);
+          }
+        };
+      }
+      const clear = pwdEditor.querySelector("[data-quark-pwd-clear]");
+      if (clear) clear.onclick = () => void submitPasscode({ op: "remove", share_id: shareId });
+      const invalid = pwdEditor.querySelector("[data-quark-pwd-invalid]");
+      if (invalid) invalid.onclick = () => void submitPasscode({ op: "mark_invalid", share_id: shareId });
+      const cancel = pwdEditor.querySelector("[data-quark-pwd-cancel]");
+      if (cancel) {
+        cancel.onclick = () => {
+          quarkPwd.editing = "";
+          renderQuarkLibraries(quarkPwd.last);
+        };
+      }
+    }
   };
   const updateQuarkLibrary = async (payload) => {
     setLibFeedback(null);
@@ -3686,6 +3843,8 @@ function ensurePanel() {
   };
   const loadQuarkAuth = async () => {
     try {
+      // 提取码先取：renderQuarkLibraries 要在首次绘制时就带上「已设码 / 需要提取码」状态
+      await loadQuarkPasscodes();
       const result = await get("/findmodels/quark-auth", { timeoutMs: 20000 });
       renderQuarkLibraries(result);
       renderQuarkAuth(result);
@@ -4308,11 +4467,16 @@ function ensurePanel() {
         panel.querySelector(".fm-summary").textContent = "该来源没有可打开的网盘链接。";
         return;
       }
+      // 模型库行会带 share_id：本机存了提取码就拼 ?pwd=，由夸克网页自己校验。
+      // 这一步只在浏览器地址里发生，插件不会拿提取码去发任何请求。
+      const shareId = browseButton.dataset.quarkShare || "";
+      const openUrl = shareId ? browseUrlOf(url, shareId) : url;
+      const pwdState = shareId ? pwdStateOf(shareId) : { kind: "none" };
       let opened = null;
       try {
         // 注意：不能把 noopener 写进第三个参数——按规范带 noopener 时 window.open 一定返回 null，
         // 会把每次成功打开都误判成“被拦截”，还多复制一次链接。改为打开后手动切断 opener。
-        opened = window.open(url, "_blank");
+        opened = window.open(openUrl, "_blank");
         if (opened) {
           try {
             opened.opener = null;
@@ -4325,13 +4489,19 @@ function ensurePanel() {
       }
       const isQuark = /(^|\.)quark\.cn\//i.test(url);
       if (!opened) {
-        copyText(url)
+        copyText(openUrl)
           .then(() => {
             panel.querySelector(".fm-summary").textContent = `浏览器拦截了新窗口：${isQuark ? "夸克" : "来源"}链接已复制，粘贴到地址栏即可打开。`;
           })
           .catch(() => {
-            panel.querySelector(".fm-summary").textContent = `无法自动打开，请手动访问：${url}`;
+            panel.querySelector(".fm-summary").textContent = `无法自动打开，请手动访问：${openUrl}`;
           });
+      } else if (pwdState.kind === "set") {
+        panel.querySelector(".fm-summary").textContent =
+          "已带着本机保存的提取码在夸克新窗口打开；如果页面提示提取码错误，点该行的「提取码」换一个新的。";
+      } else if (pwdState.kind === "invalid") {
+        panel.querySelector(".fm-summary").textContent =
+          "已用「提取码失效」的旧码打开：如果进不去，点该行的「提取码失效」重新输入。";
       } else {
         panel.querySelector(".fm-summary").textContent = isQuark
           ? "已在夸克网盘新窗口打开对应位置；大文件仍需点“用夸克客户端下载”。"
