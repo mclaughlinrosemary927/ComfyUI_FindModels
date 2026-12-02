@@ -3304,8 +3304,8 @@ function ensurePanel() {
         <div class="fm-quark-libraries" data-quark-libraries><span>正在读取分享库…</span></div>
         <p class="fm-quark-lib-check" data-quark-lib-check hidden></p>
         <div class="fm-quark-lib-add">
-          <input data-quark-lib-url type="url" spellcheck="false" placeholder="https://pan.quark.cn/s/xxxxxxxx">
-          <input data-quark-lib-name type="text" placeholder="备注名（可选）">
+          <input data-quark-lib-url type="url" spellcheck="false" autocomplete="off" placeholder="https://pan.quark.cn/s/xxxxxxxx">
+          <input data-quark-lib-name type="text" autocomplete="off" placeholder="备注名（可选）">
         </div>
         <div class="fm-quark-input-actions">
           <button class="fm-primary" data-action="add-quark-library">添加链接</button>
@@ -3562,6 +3562,13 @@ function ensurePanel() {
     box.className = `fm-quark-lib-feedback ${kind}`;
     box.textContent = text;
   };
+  // 单一判定，禁止各处再写自己的 filter：
+  // 检测链路固定发空 passcode（提取码不出本机），所以「带码的分享」一定 reachable=false，
+  // 但它不是失效 —— 行状态、告警条、检测反馈三处必须用同一套判定，否则就会出现
+  // 「行上绿字『提取码已存』、下面红色『1 个链接不可访问』」这种自相矛盾的界面。
+  const libNeedsPwdOf = (library) =>
+    library?.needs_passcode === true || /提取码|passcode|pwd/i.test(String(library?.reason || ""));
+  const libFailedOf = (library) => library?.reachable === false && !libNeedsPwdOf(library);
   // 自动检测结论：每个运行期启动后由后端检测一次，这里只负责把结论讲清楚
   const renderLibraryCheckLine = (result, libraries) => {
     const line = panel.querySelector("[data-quark-lib-check]");
@@ -3572,7 +3579,11 @@ function ensurePanel() {
       line.textContent = "";
       return;
     }
-    const failed = libraries.filter((library) => library.reachable === false);
+    const failed = libraries.filter(libFailedOf);
+    // 需要提取码：没填码的等用户操作，已填码的已经把链接“建立”起来了，不该再报错
+    const waitingPwd = libraries.filter(libNeedsPwdOf);
+    const pwdSaved = waitingPwd.filter((library) => pwdStateOf(library.share_id).kind === "set");
+    const pwdMissing = waitingPwd.length - pwdSaved.length;
     const pending = libraries.filter((library) => typeof library.reachable !== "boolean");
     const when = checkAgeText(check.at);
     // 不管是启动时自动检测还是手动点「检测全部链接」，结论行统一说“最近一次检测”，
@@ -3590,9 +3601,15 @@ function ensurePanel() {
     } else if (failed.length) {
       kind = "err";
       text = `${sourceText}：${libraries.length} 个链接中 ${failed.length} 个不可访问（${failed.map((item) => item.name).join("、")}）${when ? ` · ${when}` : ""}`;
+    } else if (pwdMissing) {
+      kind = "warn";
+      text = `${sourceText}：${libraries.length} 个链接中 ${pwdMissing} 个需要提取码（${waitingPwd.filter((library) => pwdStateOf(library.share_id).kind !== "set").map((item) => item.name).join("、")}），填一次即可${when ? ` · ${when}` : ""}`;
     } else if (pending.length) {
       kind = "warn";
       text = `${sourceText}：${libraries.length - pending.length} 个链接可访问，${pending.length} 个尚未检测${when ? ` · ${when}` : ""}`;
+    } else if (pwdSaved.length) {
+      // 有码的行无法联网验真（验真就得把码发出去），这里如实说“已保存、未联网校验”
+      text = `${sourceText}：${libraries.length} 个链接全部可访问，其中 ${pwdSaved.length} 个使用本机保存的提取码（未联网校验）${when ? ` · ${when}` : ""}`;
     } else {
       text = `${sourceText}：${libraries.length} 个链接全部可访问${when ? ` · ${when}` : ""}`;
     }
@@ -3631,8 +3648,7 @@ function ensurePanel() {
   };
   // 分享链接被替换后 share_id 会变，旧码对新链接没有意义：这里给出「需要重新输入」的理由
   const pwdHintOf = (library) => {
-    const reason = String(library?.reason || "");
-    if (/提取码|passcode|pwd/i.test(reason)) return "need";
+    if (libNeedsPwdOf(library)) return "need";
     const state = pwdStateOf(library?.share_id);
     if (state.kind === "invalid") return "invalid";
     return "";
@@ -3882,6 +3898,13 @@ function ensurePanel() {
   };
   const loadQuarkAuth = async () => {
     try {
+      // 浏览器会把历史输入自动填进「添加链接 / 备注名」两个框（Chrome 对
+      // autocomplete="off" 并不总遵守，实测把自己的下载目录路径填进了备注名框）。
+      // 每次初始化先把这两个框清空：用户看到的值必须要么是自己刚敲的，要么为空。
+      for (const selector of ["[data-quark-lib-url]", "[data-quark-lib-name]"]) {
+        const field = panel.querySelector(selector);
+        if (field && field.value) field.value = "";
+      }
       // 提取码先取：renderQuarkLibraries 要在首次绘制时就带上「已设码 / 需要提取码」状态
       await loadQuarkPasscodes();
       const result = await get("/findmodels/quark-auth", { timeoutMs: 20000 });
@@ -4245,9 +4268,16 @@ function ensurePanel() {
       const result = await refreshLibraryCheck();
       if (!result) return;
       const libraries = result.libraries || [];
-      const failed = libraries.filter((library) => library.reachable === false);
+      // 与行状态、告警条共用 libFailedOf：需要提取码 ≠ 链接失效
+      const failed = libraries.filter(libFailedOf);
+      const waiting = libraries.filter(libNeedsPwdOf);
+      const missing = waiting.filter((library) => pwdStateOf(library.share_id).kind !== "set");
       if (failed.length) {
         setLibFeedback("err", `有 ${failed.length} 个链接无法访问：${failed.map((library) => library.name).join("、")}`);
+      } else if (missing.length) {
+        setLibFeedback("warn", `${missing.length} 个链接需要提取码（${missing.map((library) => library.name).join("、")}）：填一次就能打开，检测程序不会替你发送提取码。`);
+      } else if (waiting.length) {
+        setLibFeedback("ok", `${libraries.length} 个模型库链接全部可访问，其中 ${waiting.length} 个使用本机保存的提取码。`);
       } else if (libraries.length) {
         setLibFeedback("ok", `${libraries.length} 个模型库链接全部可访问。`);
       } else {

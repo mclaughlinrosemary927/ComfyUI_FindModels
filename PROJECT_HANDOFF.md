@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.52.0`
+> 当前项目版本：`1.52.1`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -194,6 +194,7 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **「需要提取码」不算失效（1.52.1）**：检测链路固定发空 `passcode`（提取码不出本机），所以带码的分享必然 `reachable=False`；行状态早就用 `needPwd` 排除了它，但告警条与「检测全部链接」反馈各写了一份 `library.reachable === false` 的 filter，造成「绿字『提取码已存』+ 红色『1 个链接不可访问』」自相矛盾。现在后端在结论与 payload 里显式上报 `needs_passcode`（`_library_needs_passcode()` 单一判据，启动日志分开统计），前端抽 `libNeedsPwdOf()` / `libFailedOf()` 供三处共用，源码护栏禁止裸 filter 再出现。已存码时结论写作「全部可访问，其中 M 个使用本机保存的提取码（未联网校验）」——验真必须把码发出去，所以只说保存、不说验证过。同版给 `[data-quark-lib-url]` / `[data-quark-lib-name]` 补 `autocomplete="off"` 并在初始化时清空：Chrome 会把历史输入（实测是用户的下载目录）填进备注名框，看起来像配置残留。验收：`QuarkLibraryVerdictUiTests` 6 项 + 2 项后端用例、433 单测、`probe_157_lib_verdict.py` 实机 11 项。
 - **市场板块配色与 tab 条（1.52.0）**：按参考截图重做。① **取色**：对 PNG 逐像素取众数（避开 ClearType 子像素），得 `#0b0d12` / `#10141c` / `#1d2330` / `#1c222e` / `#1a1f29` / `#252b38` / `#e7eaf0` / `#8a93a6` / `#7c5cff` / `#4cc3f7`，写成 `.fm-mk` 上的变量；旧的中性灰 `#202020/#2b2b2b/#3a3a3a` 全部废弃——它们比参考亮一整档，这才是「颜色一直不对」的根因。② **结构**：删掉板块自己的标题头，顶部换五 tab 条，选中项 3px `#7c5cff` 下划线；表格让出 26px 左槽、表头 `#1c222e`、行去斑马纹改 1px 分隔，排序箭头贴列右缘。③ **状态**：hover `#151a24`、选中 `#1d2330` + 2px 紫条、禁用 `#5a6376` 字 + `#141922` 底 + `opacity:1`。④ **未接入**：`ComfyUI更新` / `TE插件市场` 无数据源，点击只如实说明缺口，不造数据；另三个 tab 滚到对应板块并闪紫框。⑤ **验收**：`probe_156_market_palette.py` 40 项配色、`probe_market_board.py` 26 项行为、425 单测。
 - **夸克分享提取码（1.51.0）**：模型库行按需出现「提取码」按钮。① **边界（硬约束）**：提取码只拼进交给浏览器的 `?pwd=` 地址，由夸克网页自己校验；不进任何夸克接口请求体（`share_token` 的 `passcode` 恒空串）、不参与链接检测、不外发；落盘 `quark_passcodes.json`（与 `quark_libraries.json` 同级、`.gitignore` 已排除）。② **接口**：`GET/POST /findmodels/quark-passcodes`，op = `set` / `remove` / `mark_invalid` / `clear`；只做 1-8 位字母数字格式校验，不联网验真伪。③ **显示条件**：仅当检测报「需要提取码」才出现「＋提取码」；普通分享不显示；已存码的仍显示，否则无法更换或删除。④ **状态机**：需要提取码（琥珀）→ 提取码已存（绿）→ 提取码失效（琥珀 + 重新输入）→ 重填回绿；链接被替换后 `share_id` 变化，`_prune_passcodes()` 剔除旧码并回报 `pruned`。⑤ **验收**：`QuarkPasscodeTests` 5 项 + `scratch/probe_155_quark_passcode.py` 实机 12 项（按需显示 1/8 行、落盘、打开带 `?pwd=`、失效/删除、请求体只命中保存那一次）+ 421 单测。
 - **覆盖更新失败回退（1.50.3）**：`install_plugin` 对同一仓库 `git pull --ff-only` 前记下 HEAD，pull 成功后 deps / `install.py` / `pip check` / init 任一环节失败，统一在异常出口把 Git 退回旧提交。铁律：只许 `git reset --keep <old>`，不许 `--hard`；回退被拒要如实写「自动回退失败」，不能让用户以为盘已经恢复。新克隆失败仍由 `finally` 清临时目录，不走这条路径。同一版还把市场板块选中行底色定稿为用户指定的 `#15181c`（hover `#1e2228`），左条 `#b0b0b0` 与白字保持不变。验收：`tests/test_node_installer.py::UpdateRollbackTests`（3 项）+ `scratch/probe_153_selected_row.py`（8898 实机 7 项）。

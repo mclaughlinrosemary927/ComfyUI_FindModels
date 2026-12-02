@@ -198,5 +198,64 @@ class MarketBlockUiTests(unittest.TestCase):
             self.assertNotIn(cls, section, f"市场板块不许出现 {cls}")
 
 
+class QuarkLibraryVerdictUiTests(unittest.TestCase):
+    """模型库「需要提取码」与「链接失效」的分流护栏。
+
+    背景：检测链路固定发空 passcode（提取码不出本机），所以带码的分享必然
+    reachable=False。行状态早就用 needPwd 排除了它，但告警条与检测反馈各写了
+    一份 `library.reachable === false` 的 filter，于是出现「行上绿字『提取码已存』、
+    下面红色『1 个链接不可访问』」的自相矛盾界面。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.js = (ROOT / "web" / "find_models.js").read_text(encoding="utf-8")
+        cls.css = (ROOT / "web" / "find_models.css").read_text(encoding="utf-8")
+
+    def test_single_verdict_helpers_exist(self):
+        self.assertIn("const libNeedsPwdOf = (library) =>", self.js)
+        self.assertIn("const libFailedOf = (library) =>", self.js)
+
+    def test_all_three_places_share_the_helper(self):
+        """行状态、告警条、检测反馈必须共用 libFailedOf。"""
+        check_line = self.js[self.js.index("const renderLibraryCheckLine =") :]
+        check_line = check_line[: check_line.index("const quarkPwd =")]
+        self.assertIn("libraries.filter(libFailedOf)", check_line)
+
+        feedback = self.js[self.js.index('[data-action="check-quark-libraries"]') :]
+        feedback = feedback[: feedback.index("[data-action=\"reset-quark-libraries\"]")]
+        self.assertIn("libraries.filter(libFailedOf)", feedback)
+
+        self.assertIn("const failed = library.reachable === false && !needPwd;", self.js)
+        self.assertIn("libNeedsPwdOf", self.js[self.js.index("const pwdHintOf =") :][:400])
+
+    def test_no_bare_reachable_filter_left(self):
+        """裸 filter 是这次 bug 的成因，不许再出现。"""
+        self.assertNotIn(
+            "filter((library) => library.reachable === false)",
+            self.js,
+            "需要提取码 ≠ 失效：请改用 libFailedOf",
+        )
+
+    def test_saved_passcode_is_not_reported_as_dead_link(self):
+        """已存码的行必须走「已保存、未联网校验」这条文案。"""
+        check_line = self.js[self.js.index("const renderLibraryCheckLine =") :]
+        check_line = check_line[: check_line.index("const quarkPwd =")]
+        self.assertIn("pwdSaved", check_line)
+        self.assertIn("未联网校验", check_line)
+        self.assertIn("填一次即可", check_line)
+
+    def test_add_link_fields_ignore_browser_autofill(self):
+        """备注名框缺 autocomplete 时 Chrome 会把历史输入（实测是下载目录路径）填回来。"""
+        add_block = self.js[self.js.index('class="fm-quark-lib-add"') :]
+        add_block = add_block[: add_block.index("</div>", add_block.index("data-quark-lib-name"))]
+        self.assertIn('data-quark-lib-url', add_block)
+        self.assertEqual(add_block.count('autocomplete="off"'), 2, "两个输入框都要关掉自动填充")
+
+    def test_feedback_has_warn_style(self):
+        """setLibFeedback("warn") 用到的新色调必须有样式，否则话题落到灰底默认值。"""
+        self.assertIn(".fm-quark-lib-feedback.warn", self.css)
+
+
 if __name__ == "__main__":
     unittest.main()

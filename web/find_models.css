@@ -736,6 +736,7 @@
 .fm-quark-lib-feedback { display: flex; margin: 0; padding: 7px 10px; color: #dbe3ec; font-size: 11px; line-height: 1.55; background: rgba(148, 163, 184, 0.1); border: 1px solid rgba(148, 163, 184, 0.4); border-radius: 6px; }
 .fm-quark-lib-feedback[hidden] { display: none; }
 .fm-quark-lib-feedback.ok { color: #bbf7d0; background: rgba(34, 197, 94, 0.12); border-color: rgba(34, 197, 94, 0.55); }
+.fm-quark-lib-feedback.warn { color: #fcd34d; background: rgba(234, 179, 8, 0.12); border-color: rgba(234, 179, 8, 0.5); }
 .fm-quark-lib-feedback.err { color: #fecaca; background: rgba(239, 68, 68, 0.12); border-color: rgba(239, 68, 68, 0.55); }
 .fm-quark-auth-card { display: grid; padding: 10px 11px; gap: 6px; background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.55); border-radius: 7px; }
 .fm-quark-auth-card.ok { color: #bbf7d0; background: rgba(34, 197, 94, 0.12); border-color: rgba(34, 197, 94, 0.6); }
