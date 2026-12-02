@@ -23,34 +23,41 @@ class MarketBlockUiTests(unittest.TestCase):
         self.assertLess(pu, mk, "官方插件市场必须在「插件节点更新」之后")
         self.assertLess(mk, wf, "必须在「工作流识别安装」之前")
 
-    def test_market_is_headless_and_opens_with_the_tab_strip(self):
-        """市场板块按参考图去掉了「3 官方插件市场」标题头，直接以 tab 条开场。
+    def test_market_block_keeps_its_numbered_header(self):
+        """板块 3 必须与 1 / 2 / 4 同构：序号 3 + 标题「官方插件市场」+ 说明 + 右侧计数。
 
-        标题头留着会和大 tab 条重复：参考图里这块的顶部只有一排 tab。
+        1.52.0 把这块的标题头换成了五 tab 条，页面序号就跳成 1、2、4，
+        第 3 项等于没有自己的标题；这里锁住「标题头在、tab 条不在」。
         """
-        market = self.js[self.js.index("<section class=\"fm-block fm-mk\" data-mk"):]
+        market = self.js[self.js.index('<section class="fm-block fm-mk" data-mk'):]
         market = market[: market.index("</section>")]
-        self.assertNotIn("fm-block-head", market, "市场板块不该再有自己的标题头")
-        self.assertIn('<div class="fm-mk-tabs" role="tablist"', market)
-        self.assertLess(market.index("fm-mk-tabs"), market.index("fm-mk-toolbar"), "tab 条必须在搜索行之前")
-        # 工作流仍占第 4 块，序号不能因为市场去头而整体前移
-        work = self.js[self.js.index("<section class=\"fm-wf fm-block\" data-wf>"):]
+        head = market[: market.index("</header>")]
+        self.assertIn('class="fm-block-head"', head, "板块 3 必须有与 1/2/4 相同的标题行")
+        self.assertIn('fm-block-index" aria-hidden="true">3<', head, "序号必须是 3")
+        self.assertIn("<strong>官方插件市场</strong>", head)
+        self.assertIn("ComfyUI-Manager 官方索引里的全部插件", head, "说明行不能丢")
+        self.assertIn('class="fm-mk-chip" data-mk-chip', head, "计数 chip 在标题行右侧")
+        self.assertLess(market.index("fm-block-head"), market.index("fm-mk-shell"), "标题行在面板之前")
+        # 工作流仍占第 4 块，序号不能因为板块 3 换结构而整体前移
+        work = self.js[self.js.index('<section class="fm-wf fm-block" data-wf>'):]
         work_head = work[: work.index("</header>")]
         self.assertIn('fm-block-index" aria-hidden="true">4<', work_head, "工作流仍是第 4 块")
 
-    def test_tab_strip_reproduces_the_reference_five_tabs(self):
-        market = self.js[self.js.index("fm-mk-tabs"):]
-        market = market[: market.index("fm-mk-toolbar")]
-        order = [
-            market.index(">ComfyUI更新<"),
-            market.index(">插件节点更新<"),
-            market.index(">官方插件市场<"),
-            market.index(">TE插件市场<"),
-            market.index(">工作流识别安装<"),
-        ]
-        self.assertEqual(order, sorted(order), "五个 tab 的顺序必须与参考图一致")
-        self.assertIn('class="fm-mk-tab is-active"', market, "当前板块必须有选中态")
-        self.assertEqual(market.count("data-mk-tab="), 5, "只能有五个 tab")
+    def test_market_header_indent_matches_the_other_numbered_blocks(self):
+        """面板把 .fm-block 的 padding 归零了，标题行必须自带内边距，否则会贴到描边上。"""
+        head = self.css[self.css.index(".fm-mk > .fm-block-head {"):]
+        head = head[: head.index("}")]
+        self.assertIn("padding: 12px 14px 0 12px;", head)
+        self.assertIn(".fm-block-head > .fm-mk-chip", self.css, "chip 要跟 1/2/4 一样右对齐 + 窄栏换行")
+
+    def test_tab_strip_is_gone(self):
+        """tab 条与它的跳转逻辑一并删掉：留着既有死代码，又会和标题行重复。"""
+        for dead in ("fm-mk-tabs", "data-mk-tab=", "fm-mk-tab is-active"):
+            self.assertNotIn(dead, self.js, f"web/find_models.js 里还有 {dead}")
+        # 注意 .fm-mk-table 含 "fm-mk-tab" 子串，这里按选择器形态精确匹配
+        self.assertNotIn(".fm-mk-tabs", self.css)
+        self.assertNotIn("#find-models-panel .fm-mk-tab", self.css)
+        self.assertNotIn(".fm-block.is-flash", self.css, "tab 跳转的高亮样式已无使用者")
 
     def test_toolbar_matches_the_official_market_row(self):
         section = self.js[self.js.index('<section class="fm-block fm-mk"') :]
@@ -199,12 +206,11 @@ class MarketBlockUiTests(unittest.TestCase):
 
 
 class QuarkLibraryVerdictUiTests(unittest.TestCase):
-    """模型库「需要提取码」与「链接失效」的分流护栏。
+    """模型库「需要提取码 / 提取码失效 / 链接失效」的分流护栏。
 
-    背景：检测链路固定发空 passcode（提取码不出本机），所以带码的分享必然
-    reachable=False。行状态早就用 needPwd 排除了它，但告警条与检测反馈各写了
-    一份 `library.reachable === false` 的 filter，于是出现「行上绿字『提取码已存』、
-    下面红色『1 个链接不可访问』」的自相矛盾界面。
+    背景：检测链路会带本机保存的提取码去联网校验（1.53.0 起）。带码被拒时后端
+    同样标 needs_passcode=True，因此界面必须靠 verified=False 先分辨“码错了”，
+    否则会把「码被拒」说成「还没填」。行状态、告警条、检测反馈仍共用同一套判定。
     """
 
     @classmethod
@@ -226,7 +232,6 @@ class QuarkLibraryVerdictUiTests(unittest.TestCase):
         feedback = feedback[: feedback.index("[data-action=\"reset-quark-libraries\"]")]
         self.assertIn("libraries.filter(libFailedOf)", feedback)
 
-        self.assertIn("const failed = library.reachable === false && !needPwd;", self.js)
         self.assertIn("libNeedsPwdOf", self.js[self.js.index("const pwdHintOf =") :][:400])
 
     def test_no_bare_reachable_filter_left(self):
@@ -237,13 +242,33 @@ class QuarkLibraryVerdictUiTests(unittest.TestCase):
             "需要提取码 ≠ 失效：请改用 libFailedOf",
         )
 
-    def test_saved_passcode_is_not_reported_as_dead_link(self):
-        """已存码的行必须走「已保存、未联网校验」这条文案。"""
+    def test_passcode_state_has_one_source_of_truth(self):
+        """前端只认 verified：码被拒 → invalid，其余 → set，不允许再看 invalid 字段。"""
+        state = self.js[self.js.index("const pwdStateOf =") :][:900]
+        self.assertIn('typeof item.verified === "boolean"', state)
+        self.assertIn('verified === false ? "invalid" : "set"', state)
+        self.assertNotIn("item.invalid", self.js)
+
+    def test_rejected_passcode_wins_over_missing(self):
+        """pwdHintOf 必须先判 invalid：码被拒时后端同样标 needs_passcode。"""
+        hint = self.js[self.js.index("const pwdHintOf =") :]
+        hint = hint[: hint.index("const renderQuarkLibraries =")]
+        self.assertLess(hint.index('state.kind === "invalid"'), hint.index("libNeedsPwdOf"))
+
+    def test_check_line_reports_verified_and_rejected(self):
+        """结论行要能说清“校验通过 / 被拒 / 这次没校验成功”三种结果。"""
         check_line = self.js[self.js.index("const renderLibraryCheckLine =") :]
         check_line = check_line[: check_line.index("const quarkPwd =")]
-        self.assertIn("pwdSaved", check_line)
-        self.assertIn("未联网校验", check_line)
-        self.assertIn("填一次即可", check_line)
+        self.assertIn("pwdRejected", check_line)
+        self.assertIn("pwdUnverified", check_line)
+        self.assertIn("pwdVerified", check_line)
+        self.assertIn("已联网校验通过", check_line)
+        self.assertIn("没能确认校验结果", check_line)
+        self.assertNotIn("未联网校验", check_line, "校验已经联网，不能再写“未联网”")
+
+    def test_row_shows_verified_state(self):
+        self.assertIn('"提取码已验证"', self.js)
+        self.assertIn("启动检测时已联网校验", self.js)
 
     def test_add_link_fields_ignore_browser_autofill(self):
         """备注名框缺 autocomplete 时 Chrome 会把历史输入（实测是下载目录路径）填回来。"""

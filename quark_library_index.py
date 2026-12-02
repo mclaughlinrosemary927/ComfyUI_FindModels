@@ -76,6 +76,7 @@ class QuarkLibraryIndex:
         *,
         user_agent: str,
         cookie: Callable[[], str],
+        passcode: Callable[[str], str] | None = None,
         api_base: str = DEFAULT_API_BASE,
         extensions: tuple[str, ...] = DEFAULT_EXTENSIONS,
         stem_func: Callable[[str], str] | None = None,
@@ -85,6 +86,8 @@ class QuarkLibraryIndex:
         self._library_by_id = {str(library["share_id"]): library for library in self._libraries}
         self._user_agent = user_agent
         self._cookie = cookie
+        # 提取码：带码分享必须带码取 token，否则整库读不出目录
+        self._passcode = passcode or (lambda _share_id: "")
         self._api_base = api_base.rstrip("/")
         self._extensions = tuple(extension.lower() for extension in extensions)
         self._stem = stem_func or default_stem
@@ -92,7 +95,7 @@ class QuarkLibraryIndex:
         self._loaded = False
         self._building: asyncio.Task[Any] | None = None
         self._last_failure: tuple[float, str, str] | None = None
-        self._tokens: dict[str, tuple[str, float]] = {}
+        self._tokens: dict[tuple[str, str], tuple[str, float]] = {}
 
     # ── 对外接口 ────────────────────────────────────────────────────────────
 
@@ -344,13 +347,20 @@ class QuarkLibraryIndex:
         return payload or {}
 
     async def _share_token(self, session: aiohttp.ClientSession, share_id: str) -> str:
-        cached = self._tokens.get(share_id)
+        # 缓存键带上提取码：换了码之后必须重新取 token，否则会拿着旧 stoken 一直失败
+        passcode = str(self._passcode(share_id) or "")
+        cache_key = (share_id, passcode)
+        cached = self._tokens.get(cache_key)
         if cached and time.time() - cached[1] < TOKEN_TTL_SECONDS:
             return cached[0]
         if not share_id:
             raise LibraryIndexError("share_missing", "未配置分享 ID")
         payload = await self._request(
-            session, "POST", "/share/sharepage/token", share_id, data={"pwd_id": share_id, "passcode": ""}
+            session,
+            "POST",
+            "/share/sharepage/token",
+            share_id,
+            data={"pwd_id": share_id, "passcode": passcode},
         )
         stoken = str((payload.get("data") or {}).get("stoken") or "")
         if not stoken:
@@ -358,7 +368,7 @@ class QuarkLibraryIndex:
                 "share_token_failed",
                 f"分享令牌获取失败 code={payload.get('code')} {payload.get('message', '')}".strip(),
             )
-        self._tokens[share_id] = (stoken, time.time())
+        self._tokens[cache_key] = (stoken, time.time())
         return stoken
 
     async def _list_directory(self, session: aiohttp.ClientSession, share_id: str, stoken: str, dir_fid: str) -> list[dict[str, Any]]:

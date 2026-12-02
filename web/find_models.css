@@ -1189,7 +1189,8 @@
   .fm-block-head { grid-template-columns: auto minmax(0, 1fr); }
   .fm-block-head > .fm-primary,
   .fm-block-head > .fm-wf-chip,
-  .fm-block-head > .fm-pu-chip { grid-column: 1 / -1; justify-self: start; }
+  .fm-block-head > .fm-pu-chip,
+  .fm-block-head > .fm-mk-chip { grid-column: 1 / -1; justify-self: start; }
 }
 
 /* ---------------------------------------------------------------------------
@@ -1630,7 +1631,7 @@
    行高 30px、底部操作行 + 状态栏。类名统一 fm-mk-*，与 fm-pu-* 互不干扰。 */
 /* 全部色值取自参考截图实测像素（ClearType 抗锯齿下取众数），不要凭印象调：
    底 #0b0d12 / 数据行 #10141c / 分隔线 #1d2330 / 表头 #1c222e / 输入框 #1a1f29 /
-   描边 #252b38 / 正文 #e7eaf0 / 次要 #8a93a6 / 强调 #7c5cff（tab 下划线 + 勾选框）/
+   描边 #252b38 / 正文 #e7eaf0 / 次要 #8a93a6 / 强调 #7c5cff（选中条 + 勾选框）/
    青色 #4cc3f7（「数据模式」徽章的字与描边）。 */
 .fm-mk {
   --fm-mk-cols: minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1.95fr);
@@ -1649,17 +1650,17 @@
   --fm-mk-cyan-bg: #122029;
 }
 
-/* 索引计数是元信息，不是控件：参考图右上角没有胶囊，这里退成一行淡字 */
+/* 索引计数：与 1 / 2 / 4 的 chip 同一套外观（同底色、同描边、同圆角、同字号），
+   三块标题行右侧读起来是一个系统。 */
 .fm-mk-chip {
-  display: inline-flex;
-  max-width: 240px;
-  margin-left: auto;
-  padding: 0;
-  align-items: center;
-  color: var(--fm-mk-mute);
-  background: none;
-  border: 0;
-  border-radius: 0;
+  flex: 0 1 auto;
+  max-width: min(100%, 260px);
+  padding: 3px 8px;
+  overflow: hidden;
+  color: #b9c1cf;
+  background: #1b212a;
+  border: 1px solid #39414f;
+  border-radius: 999px;
   font-size: 11px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1684,36 +1685,11 @@
   font: 12px/1.5 "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
 }
 
-/* 顶部 tab：参考图里选中项是白字加粗 + 3px 紫色下划线，下划线比文字两端各宽出 6px */
-.fm-mk-tabs {
-  display: flex;
-  padding: 0 33px;
-  align-items: stretch;
-  gap: 40px;
-  border-bottom: 1px solid var(--fm-mk-line);
-}
-#find-models-panel .fm-mk-tab {
-  display: inline-flex;
-  padding: 11px 6px 8px !important;
-  align-items: center;
-  color: var(--fm-mk-dim) !important;
-  background: none !important;
-  border: 0 !important;
-  border-bottom: 3px solid transparent !important;
-  border-radius: 0;
-  font: inherit !important;
-  font-size: 12px !important;
-  white-space: nowrap;
-  cursor: pointer;
-}
-#find-models-panel .fm-mk-tab:hover { color: var(--fm-mk-text) !important; }
-#find-models-panel .fm-mk-tab.is-active {
-  color: #fff !important;
-  border-bottom-color: var(--fm-mk-accent) !important;
-  font-weight: 700;
-}
-/* 未接入的两项不做「灰得像禁用」处理：参考图五个 tab 同色，差别只在能不能跳 */
-#find-models-panel .fm-mk-tab.is-todo { color: var(--fm-mk-dim) !important; }
+/* 板块顶部沿用 1 / 2 / 4 的 .fm-block-head（序号 + 标题 + 说明 + 右侧计数）。
+   这块面板把 .fm-block 的 padding 归零做成了近黑整块，所以标题行自带内边距：
+   序号仍落在 12px 处，与另两块的序号左缘对齐；与搜索行的间距交给工具条自己的 padding-top。 */
+.fm-mk > .fm-block-head { margin: 0; padding: 12px 14px 0 12px; }
+.fm-mk > .fm-block-head > .fm-mk-chip { justify-self: end; }
 
 .fm-mk-toolbar {
   display: flex;
@@ -2033,15 +2009,8 @@
 }
 .fm-mk-git.is-bad i { background: #d9534f; box-shadow: none; }
 
-/* tab 跳到别的板块时给一次高亮，否则「点了没反应」分不清是没跳还是跳早了 */
-.fm-block.is-flash {
-  outline: 2px solid #7c5cff;
-  outline-offset: 2px;
-}
-
 @container (max-width: 640px) {
   .fm-mk-head, .fm-mk-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.2fr); }
   .fm-mk-actions { gap: 6px; }
-  .fm-mk-tabs { gap: 18px; padding: 0 8px; }
   #find-models-panel .fm-mk-primary { margin-left: 0; }
 }

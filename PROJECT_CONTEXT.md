@@ -7,7 +7,7 @@
 - 项目名：`ComfyUI_FindModels`
 - GitHub：`https://github.com/mclaughlinrosemary927/ComfyUI_FindModels`
 - 主分支：`main`
-- 版本号：`1.52.1`（`pyproject.toml`）
+- 版本号：`1.53.1`（`pyproject.toml`）
 - 用途：扫描当前 ComfyUI 工作流，识别缺失模型与缺失节点，只显示尚未解决的依赖，并辅助加载、迁移、下载与安装。
 
 ## 模块职责
@@ -36,6 +36,10 @@
 - 夸克：加密登录态（按访问者隔离）、Cookie 抓取引导面板、模型库链接增删（数量不限，所有库处理逻辑完全一致）、持久索引、经官方客户端下载。
 
 ## 版本记录
+
+- `1.53.1`：板块 3 还原成带序号的「官方插件市场」标题行，删掉 1.52.0 加的五 tab 条。① **问题**：1.52.0 把这块的 `.fm-block-head`（序号 3 + 标题 + 说明 + 计数）换成了 tab 条，页面板块序号于是跳成 1、2、4，第 3 项失去了自己的标题；而 tab 条里四个入口有三个不落地（`ComfyUI更新` / `TE插件市场` 无数据源，`插件节点更新` / `工作流识别安装` 只是跳到同名板块）。② **改法**：恢复 `<header class="fm-block-head">`——序号 3 + 「官方插件市场」+ 原说明 + `data-mk-chip` 计数，结构与字号 / 字重 / 颜色全部复用 1 / 2 / 4 的共享类，不另写一套；`.fm-mk` 把 `.fm-block` 的 padding 归零了，所以标题行自带 `12px 14px 0 12px`，序号仍落在 12px 处与另两块左缘对齐。③ **清理**：删掉 `.fm-mk-tabs` / `.fm-mk-tab*` 样式、tab 点击跳转处理器、只被它使用的 `.fm-block.is-flash`，以及 640px 断点里的 tab 覆盖；`--fm-mk-accent` 仍在（选中行左紫条 + 勾选框）。④ **chip**：从右上角淡字改回与板块 2 同款的胶囊（`#1b212a` 底 / `#39414f` 描边 / 999px 圆角 / 11px），三块标题行右侧读起来是一个系统。⑤ **不动别的**：板块 1 / 2 / 4 的 DOM、市场面板的近黑配色与表格版式（1.52.0 实测色值）保持原样。⑥ **验收**：`MarketBlockUiTests` 改写 3 项（标题头在、tab 条不在、内边距与对齐锁死）+ 全量 445 项单测；`scratch/probe_159_market_header.py` 实机 22 项全 PASS（序号左缘 13/13/13、标题左缘 43/43、字号 14px/700、标题与说明颜色三块一致、chip 底色描边圆角同款）；`scratch/preview_block3_header.py` 把 2 / 3 / 4 三块真实 DOM 套真实 CSS 离线渲染，供人工比对。
+
+- `1.53.0`：提取码改为**每次启动联网校验**（用户明确要求，覆盖 1.51.0「提取码不出本机」的边界）。① **边界变更**：`share_token` 现在带本机保存的 `passcode`；校验只请求夸克官方分享令牌接口，与浏览器打开分享页等价，码仍只存本机、不写日志、不回传前端以外的地方。② **校验时机（三处入口，同一实现）**：插件启动的后台检测（`_start_library_check_thread` → `_run_library_check`）、手动「检测全部链接」、保存/更换提取码（`_verify_passcode_now`，25s 专项超时，不等整批 120s）。③ **状态单一化**：`quark_passcodes.json` 升到 `version: 2`，只写 `verified`（True/False/None）+ `verified_at`；旧 `invalid=True` 只在读取时迁移成 `verified=False`，新写入不再产生该字段。④ **不回退已有结论**：只有 `passcode_ok` 明确为 True/False 才落盘，网络异常（None）保留上次结论，避免一次超时把用户的码标成失效。⑤ **其他入口同步**：索引 `quark_library_index._share_token`、直链 `_quark_download_url`、兜底遍历 `_quark_candidates_walk`、命令行转存 `quark_client_fetch.find_share_hit` 全部改从 `_library_passcode()` 取码；索引的 stoken 缓存键改为 `(share_id, passcode)`，换码立即生效。⑥ **界面**：行状态改为「需要提取码 / 提取码已验证 / 提取码失效」；结论行新增「N 个提取码未通过夸克校验」「N 个提取码这次没能联网校验」两支，文案不再出现「未联网校验」。⑦ **验收**：`QuarkPasscodeTests` 10 项 + `QuarkLibraryVerdictUiTests` 8 项 + 全量 443 项单测；`scratch/probe_158_passcode_verify.py` 实机校验（启动检测后 `verified` 落盘、行状态与结论行一致、保存接口拒绝明显错误的码）。
 
 - `1.52.1`：「需要提取码」不再被当成链接失效，并清掉添加链接框的浏览器自动填充残留。① **根因**：检测链路固定发空 `passcode`（提取码不出本机），带码的分享必然 `reachable=False`；行状态早用 `needPwd` 排除了它，但告警条与「检测全部链接」反馈各写了一份 `library.reachable === false` 的 filter，于是同一行上出现「绿字『提取码已存』+ 红色『1 个链接不可访问』」。② **修法**：后端在检测结论与 payload 里显式上报 `needs_passcode`（`_library_needs_passcode()` 单一判据，启动日志也分开统计）；前端抽 `libNeedsPwdOf()` / `libFailedOf()`，行状态、告警条、检测反馈三处共用，源码护栏禁止再出现裸 `filter((library) => library.reachable === false)`。③ **文案**：已存码时结论为「N 个链接全部可访问，其中 M 个使用本机保存的提取码（未联网校验）」——验真就得把码发出去，所以只说保存、不说验证过。④ **输入框残留**：`[data-quark-lib-url]` / `[data-quark-lib-name]` 补 `autocomplete="off"`，并在面板初始化时清空一次；实测 Chrome 会把历史输入（用户的下载目录路径）填进备注名框，看起来像配置里的残留条目。⑤ **验收**：`QuarkLibraryVerdictUiTests` 6 项 + `test_passcode_reason_is_not_a_dead_link` / `test_payload_marks_passcode_rows_explicitly` 2 项，全量 433 项单测；`scratch/probe_157_lib_verdict.py` 实机 11 项全 PASS（8 行中 1 行「提取码已存」、告警条转绿、两个输入框为空）。
 

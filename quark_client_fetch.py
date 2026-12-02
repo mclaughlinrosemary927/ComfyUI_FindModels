@@ -339,6 +339,28 @@ def load_cookie() -> str:
         return ""
 
 
+def load_passcode(share_id: str) -> str:
+    """读取本机为该分享保存的提取码；没有就返回空串。
+
+    与插件主流程共用 ``quark_passcodes.json``，保证「界面显示链接正常」与
+    「命令行转存能列出目录」用的是同一组码。读不到不影响无码分享。
+    """
+    key = str(share_id or "").strip()
+    if not key:
+        return ""
+    try:
+        data = json.loads((PLUGIN_DIR / "quark_passcodes.json").read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    items = data.get("passcodes") if isinstance(data, dict) else None
+    if not isinstance(items, dict):
+        return ""
+    entry = items.get(key)
+    if not isinstance(entry, dict):
+        return ""
+    return str(entry.get("code") or "").strip()
+
+
 def plugin_user_agent() -> str:
     """优先复用插件已验证的客户端 UA；独立命令行运行时用内置 UA。"""
     return QUARK_USER_AGENT_OVERRIDE or UA
@@ -621,7 +643,7 @@ def find_share_hit(cookie: str, libraries: list[dict], filename: str, max_depth:
         if not share_id:
             continue
         try:
-            token = share_token(cookie, share_id)
+            token = share_token(cookie, share_id, load_passcode(share_id))
             stoken = token.get("stoken") or ""
             queue: list[tuple[str, int]] = [("0", 0)]
             while queue:
