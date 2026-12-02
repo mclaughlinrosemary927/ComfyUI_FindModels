@@ -2483,6 +2483,7 @@ function mkSetStatus(panel, text, tone = "") {
   node.textContent = text;
   node.classList.toggle("is-error", tone === "error");
   node.classList.toggle("is-busy", tone === "busy");
+  node.classList.toggle("is-warn", tone === "warn");
 }
 
 function mkSetChip(panel, text, tone = "") {
@@ -2732,6 +2733,33 @@ function mkBind(panel) {
     mkState.dataMode = event.target.checked;
     mkSyncChrome(panel);
   });
+
+  // tab 条：三个已有板块就地滚动过去并闪一下；两个没接入的给出明确说法，不做静默空操作
+  panel.querySelectorAll("[data-mk-tab]").forEach((tab) =>
+    tab.addEventListener("click", () => {
+      const key = tab.dataset.mkTab;
+      if (key === "market") return;
+      if (key === "comfyui" || key === "te") {
+        mkSetStatus(
+          panel,
+          key === "comfyui"
+            ? "ComfyUI 更新板块尚未接入：要先确定是直接对 ComfyUI 仓库做 git merge --ff-only，还是走官方更新脚本"
+            : "TE 插件市场尚未接入：还缺一个可用的索引地址（不能凭空造数据）",
+          "warn"
+        );
+        return;
+      }
+      const block = panel.querySelector(key === "plugins" ? "[data-pu]" : "[data-wf]");
+      if (!block) {
+        mkSetStatus(panel, "没找到对应板块，请改用页面上的板块标题定位", "error");
+        return;
+      }
+      block.scrollIntoView({ block: "start", behavior: "smooth" });
+      block.classList.add("is-flash");
+      window.setTimeout(() => block.classList.remove("is-flash"), 1400);
+      mkSetStatus(panel, key === "plugins" ? "已跳到「插件节点更新」板块" : "已跳到「工作流识别安装」板块");
+    })
+  );
 
   panel.querySelector("[data-mk-hide-installed]")?.addEventListener("change", (event) => {
     mkState.hideInstalled = event.target.checked;
@@ -3059,16 +3087,21 @@ function ensurePanel() {
           <span class="fm-pu-git" data-pu-git></span>
         </div>
       </section>
-      <section class="fm-block fm-mk" data-mk>
-        <header class="fm-block-head">
-          <span class="fm-block-index" aria-hidden="true">3</span>
-          <div class="fm-block-copy">
-            <strong>官方插件市场</strong>
-            <span>ComfyUI-Manager 官方索引里的全部插件：按插件名 / 作者 / 简介检索，勾选后直接装进 custom_nodes</span>
-          </div>
-          <span class="fm-mk-chip" data-mk-chip>尚未读取索引</span>
-        </header>
+      <section class="fm-block fm-mk" data-mk aria-label="官方插件市场">
         <div class="fm-mk-shell" data-mk-shell>
+          <div class="fm-mk-tabs" role="tablist" aria-label="插件相关板块">
+            <button type="button" class="fm-mk-tab is-todo" role="tab" aria-selected="false" data-mk-tab="comfyui"
+                    title="ComfyUI 本体更新：本版本还没有接入（需要先确定是否直接对 ComfyUI 仓库做 merge --ff-only）">ComfyUI更新</button>
+            <button type="button" class="fm-mk-tab" role="tab" aria-selected="false" data-mk-tab="plugins"
+                    title="跳到「插件节点更新」板块">插件节点更新</button>
+            <button type="button" class="fm-mk-tab is-active" role="tab" aria-selected="true" data-mk-tab="market"
+                    title="当前板块">官方插件市场</button>
+            <button type="button" class="fm-mk-tab is-todo" role="tab" aria-selected="false" data-mk-tab="te"
+                    title="TE 插件市场：本版本还没有接入（缺索引地址）">TE插件市场</button>
+            <button type="button" class="fm-mk-tab" role="tab" aria-selected="false" data-mk-tab="workflow"
+                    title="跳到「工作流识别安装」板块">工作流识别安装</button>
+            <span class="fm-mk-chip" data-mk-chip>尚未读取索引</span>
+          </div>
           <div class="fm-mk-toolbar">
             <span class="fm-mk-label">搜索插件:</span>
             <input class="fm-mk-search" type="search" data-mk-search placeholder="输入插件名 / 节点名" autocomplete="off"
@@ -3078,9 +3111,15 @@ function ensurePanel() {
                 ${NODE_REPO_MIRRORS.map((mirror) => `<option value="${escapeHtml(mirror.key)}" title="${escapeHtml(mirror.note || mirror.label)}">${escapeHtml(mirror.label)}</option>`).join("")}
             </select>
             <label class="fm-mk-pill" title="在简介后面补上 owner/repo，方便核对装的是哪一个仓库">
-              <input type="checkbox" data-mk-data-mode><i class="fm-mk-pill-dot" aria-hidden="true"></i><span>数据模式</span>
+              <input type="checkbox" data-mk-data-mode>
+              <em class="fm-mk-pill-box" aria-hidden="true"></em>
+              <svg class="fm-mk-pill-icon" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 1.8 13.1 3.7v4.1c0 2.9-2 5.5-5.1 6.4-3.1-.9-5.1-3.5-5.1-6.4V3.7L8 1.8Z"></path>
+                <path d="m5.8 7.9 1.6 1.6 3-3.2"></path>
+              </svg>
+              <span>数据模式</span>
             </label>
-            <label class="fm-mk-pill" title="已经装到 custom_nodes 的插件不再列出来">
+            <label class="fm-mk-toggle" title="已经装到 custom_nodes 的插件不再列出来">
               <input type="checkbox" data-mk-hide-installed><span>屏蔽已安装插件</span>
             </label>
             <button type="button" class="fm-mk-refresh" data-mk-refresh>刷新插件列表</button>
@@ -3094,8 +3133,8 @@ function ensurePanel() {
             <div class="fm-mk-rows" data-mk-rows role="rowgroup"></div>
           </div>
           <div class="fm-mk-actions">
-            <label class="fm-mk-check"><input type="checkbox" data-mk-deps checked><span>自动安装插件依赖requirements.txt</span></label>
-            <label class="fm-mk-check"><input type="checkbox" data-mk-node-search checked><span>增加节点名称搜索</span></label>
+            <label class="fm-mk-toggle"><input type="checkbox" data-mk-deps checked><span>自动安装插件依赖requirements.txt</span></label>
+            <label class="fm-mk-toggle"><input type="checkbox" data-mk-node-search checked><span>增加节点名称搜索</span></label>
             <input class="fm-mk-url" type="text" data-mk-url placeholder="输入自定义GitHub链接安装插件" spellcheck="false" autocomplete="off">
             <button type="button" class="fm-mk-link" data-mk-install-url disabled>链接安装插件</button>
             <button type="button" class="fm-mk-primary" data-mk-install disabled>安装选中插件</button>
