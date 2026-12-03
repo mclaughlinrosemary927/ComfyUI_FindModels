@@ -7,7 +7,7 @@
 - 项目名：`ComfyUI_FindModels`
 - GitHub：`https://github.com/mclaughlinrosemary927/ComfyUI_FindModels`
 - 主分支：`main`
-- 版本号：`1.58.1`（`pyproject.toml`）
+- 版本号：`1.58.2`（`pyproject.toml`）
 - 用途：扫描当前 ComfyUI 工作流，识别缺失模型与缺失节点，只显示尚未解决的依赖，并辅助加载、迁移、下载与安装。
 
 ## 模块职责
@@ -24,7 +24,7 @@
 | `web/find_models.js` / `.css` | 前端面板、工作流快照、扫描、下载与安装交互、夸克设置区 |
 | `tests/` | 回归测试（扫描、下载、加密隔离、库链接、索引） |
 | `scripts/` | `setup-dev` / `pull` / `push` 三个一键脚本（`.bat` 包 `.ps1`） |
-| `assets/` | LOGO：`logo.svg`（矢量，README 使用）、`logo.png` 512、`logo-256.png`、`logo-128.png`（注册表图标） |
+| `assets/` | LOGO：`logo.svg`（矢量，README 使用）、`logo.png` 512（`pyproject.toml` 的 `[tool.comfy] Icon` 指向它） |
 
 ## 已完成的主要能力
 
@@ -36,6 +36,8 @@
 - 夸克：加密登录态（按访问者隔离）、Cookie 抓取引导面板、模型库链接增删（数量不限，所有库处理逻辑完全一致）、持久索引、经官方客户端下载。
 
 ## 版本记录
+
+- `1.58.2`：**全仓死代码清理，功能与交互零变化**。① **判定方法**：用 `ast` 扫模块顶层函数 / 类 / 常量（跳过带装饰器的路由处理器与 `tests/`），在全仓 `.py / .js / .css / .md / .toml` 里按词边界计数，只把「仅剩定义处那一处」的挑出来；CSS 类名与自定义属性用同样的口径比对 JS/PY/MD（动态拼接的 `fm-${status}`、`fm-download-${status}` 一律保留）。② **删掉的死代码**：`find_models.py` 的 `_quark_library_scope_text()`（文案最终没用它）与 `_direct_web_fallback()`（同逻辑已在 `find_sources()` 内联，且无人调用）；`node_installer.py` 的 `GITHUB_SEARCH_CACHE_TTL` / `GITHUB_SEARCH_FAILURE_TTL`（从未接入缓存）；`web/find_models.css` 的 `.fm-repo-match`、`.fm-quark-links a` 与 `--fm-surface-raised`；`plugin_updater.py` 里算了不用的 `custom_nodes` 局部变量。③ **修掉的坏味道**：`__init__.py` 的 `from .find_models import find_sources, scan_models` 属「只为副作用的死导入」（真正作用是注册路由 + 启自检线程），改成 `importlib.import_module(".find_models", __name__)` 明说意图；`web/find_models.js` 里 `slice(0, 8)` / `nodeCount > 8` 改用早就定义却没用的 `MARKET_NODE_LIMIT`；两处未使用导入（`tests/test_plugin_updater.py` 的 `re`、测试里 `_direct_web_fallback` 的导入）。④ **资源**：`assets/logo-128.png`、`logo-256.png` 全仓零引用（`[tool.comfy] Icon` 只指向 `logo.png`），已删除并同步 `PROJECT_CONTEXT` 的资源行。⑤ **没动的**：`scripts/pull|push|setup-dev.*` 属人工开发脚本（无代码引用但在用）、CSS 里动态拼接的类名、跨模块同名但语义不同的 `_installed_lookup`。⑥ **护栏**：`pyflakes` 全仓 **0 告警**，同一份扫描脚本复跑「零引用」为 **0**；全量单测 **524** 项 OK。
 
 - `1.58.1`：**「缺失节点安装」页第 2 / 3 / 4 块改为初次加载默认收起**（用户明确要求）。① **默认态**：`setBlockCollapsed(block, true)`——面板一打开，插件节点更新、官方插件市场、工作流识别安装三块只留「序号 + 标题 + 说明 + 状态胶囊 + 箭头」一行，缺失节点（第 1 块）照原样摊开，用户先看到「缺什么」再决定展开哪块。② **不动的部分**：第 1 块不在 `[data-block-collapse]` 里，标题行没有 `role` / `tabindex`、点了不会有任何反应；第 2/3/4 块的点击、键盘 `Enter` / `Space`、`aria-expanded`、箭头 ∨ → ›、收起时 `.fm-mk` 补 `padding-bottom: 12px` 全部沿用 1.55.0 的实现。③ **不持久化**：仍不写 `localStorage`，刷新即回到「收起」，与默认态一致；块内控件的状态（搜索词、勾选、表格数据）只在被隐藏，DOM 不重建，展开后原样还在。④ **验收**：`NodesTabBlockCollapseUiTests` 6 项（默认收起 + 单一判据 + 交互等价）+ 全量 **519** 项单测；`scratch/probe_170_default_collapse.py` 实机核对初次渲染即收起、连点两次回到收起、第 1 块无反应。
 

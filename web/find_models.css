@@ -19,7 +19,6 @@
 #find-models-panel {
   --fm-bg: #0d1116;
   --fm-surface: #141920;
-  --fm-surface-raised: #191f28;
   --fm-line: #303742;
   --fm-muted: #929baa;
   --fm-text: #edf1f7;
@@ -275,8 +274,7 @@
 .fm-source a,
 .fm-source span { overflow-wrap: anywhere; font-size: 11px; }
 .fm-source a,
-.fm-node-actions a,
-.fm-quark-links a { color: #93c5fd; }
+.fm-node-actions a { color: #93c5fd; }
 /* 外部模型库这一行：路径占满剩余宽度，右侧是「剪切 / 复制 / 定位」三个动作，
    窄栏时动作整组折到下一行，不挤压路径文字。 */
 .fm-external-source { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 8px; background: #16231b; border-color: #315540; }
@@ -320,7 +318,6 @@
 .fm-node-repo-label { color: var(--fm-muted); font-size: 11px; white-space: nowrap; }
 .fm-node-repo-name { min-width: 0; color: #dbeafe; font-family: ui-monospace, Consolas, monospace; font-size: 12px; overflow-wrap: anywhere; }
 .fm-repo-stars { color: #f0c674; font-size: 11px; }
-.fm-repo-match { color: var(--fm-muted); font-size: 11px; }
 .fm-copy-name.is-copied { color: #6ee7a8 !important; border-color: #2f7546 !important; }
 .fm-copy-name.is-copied::before { content: "✓"; }
 .fm-node-hint { padding: 6px 8px; color: #fbbf24; background: #241d10; border: 1px solid #4a3a18; border-radius: 6px; font-size: 11px; line-height: 1.5; }

@@ -41,7 +41,6 @@ from ComfyUI_FindModels.find_models import (
     _clear_filename_cache,
     _choose_external_folder,
     _content_range_total,
-    _direct_web_fallback,
     _exact_model_name,
     _exact_source_sort_key,
     _external_model_index,
@@ -442,23 +441,6 @@ class DownloadHelperTests(unittest.TestCase):
                 _save_quark_cookie("")
                 self.assertEqual(_load_quark_cookie(), "")
                 self.assertFalse(config.exists())
-
-    def test_direct_fallback_accepts_only_verified_exact_filename(self):
-        async def fake_huggingface(session, name):
-            return [
-                {"provider": "Hugging Face", "name": name, "url": "https://huggingface.co/repo/resolve/main/model.safetensors"},
-                {"provider": "Hugging Face", "name": "wrong.safetensors", "url": "https://huggingface.co/repo/resolve/main/wrong.safetensors"},
-            ]
-
-        async def fake_validate(session, candidate):
-            return candidate
-
-        with patch("ComfyUI_FindModels.find_models._huggingface_candidates", side_effect=fake_huggingface), patch(
-            "ComfyUI_FindModels.find_models._civitai_candidates", return_value=[]
-        ), patch("ComfyUI_FindModels.find_models._validate_web_candidate", side_effect=fake_validate):
-            result = asyncio.run(_direct_web_fallback(None, "model.safetensors"))
-
-        self.assertEqual(result["name"], "model.safetensors")
 
     def test_contains_verified_fantasytalking_source(self):
         source = KNOWN_MODEL_SOURCES["fantasytalking_fp16.safetensors"]
@@ -1052,16 +1034,6 @@ class QuarkLibraryLinkTests(unittest.TestCase):
         state = asyncio.run(fm_module._run_library_check("startup"))
         self.assertEqual(state["skipped"], "empty")
         self.assertEqual(state["results"], [])
-
-    def test_quark_library_scope_text_follows_configuration(self):
-        fm_module._save_quark_libraries([
-            {"name": "A", "share_id": "aaa111", "url": "https://pan.quark.cn/s/aaa111"},
-            {"name": "B", "share_id": "bbb222", "url": "https://pan.quark.cn/s/bbb222"},
-            {"name": "C", "share_id": "ccc333", "url": "https://pan.quark.cn/s/ccc333"},
-        ])
-        self.assertEqual(fm_module._quark_library_scope_text(), "3 个夸克模型库")
-        fm_module._save_quark_libraries([])
-        self.assertEqual(fm_module._quark_library_scope_text(), "当前配置的夸克模型库")
 
     def test_quark_rank_does_not_depend_on_library_name(self):
         # 第 4 个库的名字不在任何硬编码表里，也必须按夸克来源优先

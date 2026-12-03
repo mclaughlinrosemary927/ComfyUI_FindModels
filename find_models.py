@@ -2392,12 +2392,6 @@ def _quark_library_payload(libraries: list[dict[str, str]] | None = None) -> dic
     }
 
 
-def _quark_library_scope_text(count: int | None = None) -> str:
-    """查库范围的统一文案：数量取自当前配置，不再写死“库 1/2”。"""
-    total = len(_quark_libraries()) if count is None else int(count)
-    return f"{total} 个夸克模型库" if total else "当前配置的夸克模型库"
-
-
 def _quark_index() -> QuarkLibraryIndex:
     """夸克模型库文件索引（进程内单例，落盘在 quark_library_index.json）。"""
     global _QUARK_INDEX
@@ -4338,29 +4332,6 @@ async def _quark_download_url(session: aiohttp.ClientSession, payload: dict[str,
     elif detail.startswith("23018") or "download file size limit" in detail.lower():
         detail = "夸克限制该大文件通过公开分享直链下载；请在设置中保存有效登录 Cookie 后重试，或使用已验证的同名备用来源"
     raise web.HTTPBadGateway(text=f"夸克拒绝直链下载：{detail}")
-
-
-async def _direct_web_fallback(session: aiohttp.ClientSession, filename: str) -> dict[str, Any] | None:
-    """Find a verified, exact-name direct URL when a cloud-share download fails."""
-    known = KNOWN_MODEL_SOURCES.get(basename(filename).lower())
-    if known:
-        checked = await _validate_web_candidate(session, dict(known))
-        if checked:
-            return checked
-    civitai, huggingface = await asyncio.gather(
-        _civitai_candidates(session, filename),
-        _huggingface_candidates(session, filename),
-    )
-    exact = [
-        candidate
-        for candidate in [*huggingface, *civitai]
-        if _exact_model_name(filename, candidate.get("name", ""))
-    ]
-    checked = await asyncio.gather(
-        *(_validate_web_candidate(session, candidate) for candidate in exact),
-        return_exceptions=True,
-    )
-    return next((candidate for candidate in checked if isinstance(candidate, dict)), None)
 
 
 async def _quark_verified_hit(quark: dict[str, Any]) -> dict[str, Any] | None:

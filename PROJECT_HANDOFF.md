@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.58.1`
+> 当前项目版本：`1.58.2`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -194,6 +194,12 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **死代码清理（1.58.2）**：扫描脚本在 `scratch/scan_dead_code.py`（AST + 词边界计数）、`scratch/scan_css_dead.py`、`scratch/scan_dup_logic.py`。
+  判据只有一条：**全仓（含测试、含文档）只剩定义处那一处引用**才算死；带 `@routes.*` 装饰器的处理器不算（注册即引用）。
+  **删之前先看有没有测试在测它**——`_direct_web_fallback` / `_quark_library_scope_text` 都有专属测试，函数与测试必须一起删，否则测试变成为死代码背书。
+  动态拼接的类名（`fm-${status}`、`fm-download-${job.status}`）永远不算死，`fm-adaptable` 就是靠这条留下来的。
+  `__init__.py` 的 `from .find_models import ...` **不能直接删掉**：路由注册与自检线程全靠导入副作用，改 `importlib.import_module` 保留副作用并消除「导入未使用」告警。
+  验收：`pyflakes` 0 告警 + 扫描脚本零引用 0 项 + 全量 524 项单测 OK。
 - **板块折叠默认收起（1.58.1）**：第 2/3/4 块的初始态是**收起**（`setBlockCollapsed(block, true)`），第 1 块不参与（不带 `data-block-collapse`，标题行没有 `role`/`tabindex`）。
   判据仍只有 section 上的 `.is-collapsed`、写入口仍只有 `setBlockCollapsed()`；**不要加 `localStorage`**（每次打开都回到收起，与默认一致）。
   收起只 `display:none` 标题行的同级兄弟，块内控件与监听不重建，展开后状态原样。

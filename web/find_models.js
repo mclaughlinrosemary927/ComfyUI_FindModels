@@ -7057,7 +7057,8 @@ function puRender(panel) {
       const url = String(plugin.url || "");
       const nodeCount = Number(plugin.node_count) || (plugin.nodes || []).length;
       const nodeNote = nodeCount
-        ? `节点 ${nodeCount} 个：${(plugin.nodes || []).slice(0, 8).join("、")}${nodeCount > 8 ? " 等" : ""}`
+        ? `节点 ${nodeCount} 个：${(plugin.nodes || []).slice(0, MARKET_NODE_LIMIT).join("、")}`
+          + `${nodeCount > MARKET_NODE_LIMIT ? " 等" : ""}`
         : "";
       const detail = puState.dataMode
         ? `<em>${escapeHtml(plugin.directory || "")}${plugin.branch ? ` · ${escapeHtml(plugin.branch)}` : ""}${plugin.requirements ? " · requirements" : ""}${nodeCount ? ` · ${nodeCount} 节点` : ""}${plugin.self ? " · 自身" : ""}</em>`
