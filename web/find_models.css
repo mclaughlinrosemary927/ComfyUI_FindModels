@@ -19,7 +19,6 @@
 #find-models-panel {
   --fm-bg: #0d1116;
   --fm-surface: #141920;
-  --fm-surface-raised: #191f28;
   --fm-line: #303742;
   --fm-muted: #929baa;
   --fm-text: #edf1f7;
@@ -212,6 +211,9 @@
 .fm-table-foot { padding: 6px 12px; color: #8c96a5; background: #1a1f27; border: 1px solid var(--fm-line); border-top: 0; text-align: center; font-size: 11px; }
 .fm-model-list,
 .fm-node-list { display: block !important; min-height: 0; }
+/* 卡片里的候选行要按「列表实际宽度」换行（停靠窄侧栏时按钮另起一行），
+   列表不在 .fm-block 里，自己声明这一层容器，免得 @container 规则永远不匹配。 */
+.fm-model-list { container-type: inline-size; }
 
 .fm-item,
 .fm-model-card {
@@ -259,11 +261,20 @@
 .fm-node-candidates,
 .fm-external-candidates { display: grid; gap: 6px; }
 .fm-source { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: 7px; align-items: center; gap: 7px; background: #171d25; border: 1px solid #303844; border-radius: 6px; }
+/* 自动搜索的占位行：卡片刚出现就先说明「正在搜」，结果回来后整行被候选替换掉 */
+.fm-source-pending { display: flex; padding: 7px 9px; align-items: center; gap: 6px; color: #8a93a6; font-size: 11px; background: #141922; border: 1px dashed #2b3341; border-radius: 6px; }
+.fm-source-pending::before { content: ""; width: 6px; height: 6px; flex: 0 0 6px; border-radius: 50%; background: #4cc3f7; animation: fm-pending-pulse 1.1s ease-in-out infinite; }
+@keyframes fm-pending-pulse { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
+/* 换工作流后重新识别期间的空态：与「未发现缺失模型」区分开，避免把旧结论当成当前状态 */
+.fm-empty-pending { border-style: solid; border-color: #252b38; }
+/* 客户端先列出的缺失模型：后端还在核对本地 / 外部模型库时，面板一出现就得有内容 */
+.fm-provisional-hint { display: grid; gap: 3px; padding: 9px 11px; color: #8a93a6; font-size: 11px; background: #141922; border: 1px dashed #2b3341; border-radius: 6px; }
+.fm-provisional-hint strong { color: #e7eaf0; font-size: 12px; }
+.fm-provisional-hint span { overflow-wrap: anywhere; }
 .fm-source a,
 .fm-source span { overflow-wrap: anywhere; font-size: 11px; }
 .fm-source a,
-.fm-node-actions a,
-.fm-quark-links a { color: #93c5fd; }
+.fm-node-actions a { color: #93c5fd; }
 /* 外部模型库这一行：路径占满剩余宽度，右侧是「剪切 / 复制 / 定位」三个动作，
    窄栏时动作整组折到下一行，不挤压路径文字。 */
 .fm-external-source { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 8px; background: #16231b; border-color: #315540; }
@@ -283,6 +294,13 @@
 /* 候选：模型名可点直达夸克网盘；右侧是“打开网盘”与“下载”两个动作 */
 .fm-source-title { min-width: 0; overflow-wrap: anywhere; }
 .fm-source-actions { display: inline-flex; flex: 0 0 auto; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
+/* 停靠窄侧栏（≤380px）：「打开网盘 + 用夸克客户端下载」并排占满一行，
+   会把左边的文件名压成一列竖排字。这里让按钮整行落到下面，标题保住可读宽度。 */
+@container (max-width: 380px) {
+  .fm-source { grid-template-columns: minmax(0, 1fr); }
+  .fm-source-actions { justify-content: flex-start; }
+  .fm-source-actions > button { max-width: 100%; }
+}
 .fm-source-name { color: #93c5fd; text-decoration: none; border-bottom: 1px dashed rgba(147, 197, 253, 0.5); }
 .fm-source-name:hover { color: #bfdbfe; border-bottom-color: #bfdbfe; }
 .fm-quark-open-link { padding: 5px 9px; color: #bfdbfe; font-size: 11px; font-weight: 600; background: rgba(96, 165, 250, 0.16); border: 1px solid rgba(96, 165, 250, 0.55); border-radius: 5px; cursor: pointer; transition: background 0.15s ease; }
@@ -300,7 +318,6 @@
 .fm-node-repo-label { color: var(--fm-muted); font-size: 11px; white-space: nowrap; }
 .fm-node-repo-name { min-width: 0; color: #dbeafe; font-family: ui-monospace, Consolas, monospace; font-size: 12px; overflow-wrap: anywhere; }
 .fm-repo-stars { color: #f0c674; font-size: 11px; }
-.fm-repo-match { color: var(--fm-muted); font-size: 11px; }
 .fm-copy-name.is-copied { color: #6ee7a8 !important; border-color: #2f7546 !important; }
 .fm-copy-name.is-copied::before { content: "✓"; }
 .fm-node-hint { padding: 6px 8px; color: #fbbf24; background: #241d10; border: 1px solid #4a3a18; border-radius: 6px; font-size: 11px; line-height: 1.5; }
@@ -704,6 +721,18 @@
 .fm-quark-input-actions button.fm-primary { color: #08121f; font-weight: 700; background: #60a5fa; border-color: #60a5fa; }
 .fm-quark-input-actions button.fm-primary:hover:not(:disabled) { background: #93c5fd; }
 .fm-quark-libs { display: grid; padding: 11px; gap: 9px; background: #10151b; border: 1px solid #303844; border-radius: 8px; }
+/* 「模型库链接」折叠：标题行整行是开关，数量胶囊 + 箭头就是收起后保留的简洁入口。
+   收起只藏内容本体，标题 / 计数 / 箭头照旧可见，点一下即展开。 */
+.fm-quark-libs-head { width: 100%; padding: 0; color: inherit; background: none; border: 0; font: inherit; text-align: left; cursor: pointer; }
+.fm-quark-libs-head:hover strong { color: #fff; }
+.fm-quark-libs-head:focus-visible { outline: 2px solid #60a5fa; outline-offset: 3px; border-radius: 5px; }
+.fm-quark-libs-head > strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fm-quark-libs-meta { display: inline-flex; flex: 0 0 auto; margin-left: auto; align-items: center; gap: 7px; }
+.fm-quark-libs-chevron { width: 7px; height: 7px; border-right: 1.6px solid #93c5fd; border-bottom: 1.6px solid #93c5fd; transform: rotate(45deg) translate(-1px, -1px); transition: transform 0.18s ease; }
+.fm-quark-libs.is-collapsed .fm-quark-libs-chevron { transform: rotate(-45deg); }
+/* 包裹层保持原来的 9px 间距：折叠时整块 display:none，不会留下残距 */
+.fm-quark-libs-body { display: grid; gap: 9px; }
+.fm-quark-libs.is-collapsed .fm-quark-libs-body { display: none; }
 .fm-quark-lib-add { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 7px; }
 .fm-quark-lib-add input { min-width: 0; padding: 7px 9px; color: #e5e7eb; font-size: 11px; background: #10141a; border: 1px solid #444b58; border-radius: 6px; outline: none; }
 .fm-quark-lib-add input:focus { border-color: #60a5fa; }
@@ -774,15 +803,22 @@
 .fm-quark-library-head span.ready { color: #86efac; }
 .fm-quark-library-head span.failed { color: #fca5a5; }
 .fm-quark-library-head span.pending { color: #9aa5b4; }
-/* 状态文案与「打开 / 删除」绑成一组：折行时整组一起换行，按钮永远紧跟在那句状态后面。
-   极窄停靠栏（约 260px）允许整组收缩、按钮在组内折行，绝不越出卡片右边界。 */
-.fm-quark-lib-state { display: flex; flex: 0 1 auto; flex-wrap: wrap; min-width: 0; align-items: center; gap: 8px; }
+/* 状态文案（链接正常 / 需要提取码 / 提取码已验证…）是头部的固定一格，紧跟备注名：
+   它不属于操作组，否则极窄时会被按钮一起带到第二行最左，离名字很远。 */
 .fm-quark-library a { overflow: hidden; color: #93c5fd; font-size: 13px; line-height: 1.45; text-overflow: ellipsis; white-space: nowrap; }
 /* 两个按钮等宽等高、垂直居中：与链接行居中对齐，视觉上像一列操作区 */
 .fm-quark-lib-ops button { display: inline-flex; flex: 0 0 auto; min-width: 62px; height: 28px; padding: 0 10px; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; border-radius: 6px; cursor: pointer; transition: background 0.15s ease; }
 .fm-quark-open { color: #bfdbfe; background: rgba(96, 165, 250, 0.16); border: 1px solid rgba(96, 165, 250, 0.5); }
 .fm-quark-open:hover { background: rgba(96, 165, 250, 0.32); }
 .fm-quark-open:active { background: rgba(96, 165, 250, 0.44); }
+/* 拖拽排序：整行是抓手（按钮/链接各自保留指针），拖动中原行隐藏、用虚线框占位、浮层跟手 */
+.fm-quark-library[data-quark-lib-row] { cursor: grab; }
+.fm-quark-library[data-quark-lib-row]:active { cursor: grabbing; }
+.fm-quark-library.is-drag-origin { display: none; }
+.fm-quark-drag-placeholder { border: 1px dashed #4a6ea8; border-radius: 6px; background: rgba(96, 165, 250, 0.1); box-shadow: inset 0 0 0 1px rgba(96, 165, 250, 0.16); }
+.fm-quark-drag-ghost { color: #e5e7eb; background: #161d27; border: 1px solid #60a5fa; box-shadow: 0 14px 32px rgba(0, 0, 0, 0.55); opacity: 0.97; transform: scale(1.012); }
+body.fm-quark-dragging,
+body.fm-quark-dragging * { cursor: grabbing !important; user-select: none; -webkit-user-select: none; }
 .fm-empty { display: grid; min-height: 80px; padding: 24px; place-items: center; gap: 4px; color: var(--fm-muted); background: linear-gradient(145deg, #171a20, #13161b); border: 1px dashed #353c48; }
 .fm-empty strong { color: #e5e7eb; font-size: 15px; }
 
@@ -888,8 +924,27 @@
 
 
 
-/* 操作区不再是行尾那一列：它与状态文案同居 `.fm-quark-lib-state`，极窄时两个按钮在组内折行。 */
-.fm-quark-lib-ops { flex-wrap: wrap; margin-left: 0; }
+/* 操作区是头部的最后一项，`margin-left: auto` 把它顶到行尾，状态文案因此永远紧贴备注名。
+   `flex: 0 1 auto` + `min-width: 0` 是极窄时换行的前提：组宽先被行宽压下来，自身的
+   flex-wrap 才会生效；反过来用 `0 0 auto` 会以固定宽度硬顶行框（实测 320px 溢出 40px）。 */
+.fm-quark-lib-ops { flex: 0 1 auto; flex-wrap: wrap; min-width: 0; margin-left: auto; }
+
+/* 行首抓手：拖动排序唯一的视觉提示。点阵用背景图画的，不依赖 ⠿ 这类字符
+   （缺字形时会显示成方框，看起来像加载失败）。平时半透明，指针进到行内才变实。 */
+.fm-quark-lib-handle {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 16px;
+  border-radius: 3px;
+  opacity: 0.45;
+  cursor: grab;
+  background-image: radial-gradient(circle, #8b96a8 1px, transparent 1.2px);
+  background-size: 4px 4px;
+  background-position: 0 2px;
+  transition: opacity 0.15s ease;
+}
+.fm-quark-library[data-quark-lib-row]:hover .fm-quark-lib-handle { opacity: 0.95; }
+.fm-quark-library[data-quark-lib-row]:active .fm-quark-lib-handle { cursor: grabbing; opacity: 0.95; }
 
 /* ---------------------------------------------------------------------------
    缺失节点列表下方的「工作流识别安装」
@@ -1181,16 +1236,44 @@
 
 /* 标题行是栅格，chip 的 52%（flex 布局时的上限）在这里会按 auto 列的自身宽度解析，
    结果把「未选择工作流」压成「未选择…」。改成相对整行取上限，短文案不再被截。 */
-.fm-block-head > .fm-wf-chip { max-width: min(100%, 380px); justify-self: end; }
-.fm-block-head > .fm-pu-chip { justify-self: end; }
+.fm-block-aside { display: flex; min-width: 0; align-items: center; gap: 8px; justify-self: end; }
+.fm-block-aside > .fm-wf-chip { max-width: min(100%, 380px); }
+/* 胶囊在 flex 容器里默认 min-width:auto，遇到长文案不缩，会顶出标题行 */
+.fm-block-aside > .fm-pu-chip,
+.fm-block-aside > .fm-mk-chip,
+.fm-block-aside > .fm-wf-chip { min-width: 0; }
+
+/* 第 2 / 3 / 4 项可折叠：标题行整行可点，右侧是「状态胶囊 + 折叠箭头」，箭头与模型库链接区域同款。
+   折叠只隐藏标题行的同级兄弟——DOM 不搬动，展开态与改造前完全一致；第 1 项没有 data-block-collapse，
+   点标题不会有任何反应。 */
+.fm-block-chevron {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-right: 1.5px solid #8a93a6;
+  border-bottom: 1.5px solid #8a93a6;
+  transform: rotate(45deg);
+  transition: transform 0.16s ease, border-color 0.16s ease;
+}
+.fm-block[data-block-collapse] > .fm-block-head { cursor: pointer; user-select: none; }
+.fm-block[data-block-collapse] > .fm-block-head:hover .fm-block-chevron { border-color: #c7d2fe; }
+.fm-block[data-block-collapse] > .fm-block-head:focus-visible { outline: 2px solid #60a5fa; outline-offset: 3px; border-radius: 6px; }
+.fm-block[data-block-collapse].is-collapsed .fm-block-chevron { transform: rotate(-45deg); }
+.fm-block[data-block-collapse].is-collapsed > .fm-block-head { margin-bottom: 0; }
+/* 市场板块自己没有内边距（`.fm-mk.fm-block { padding: 0 }`），收起时补回来，否则标题贴着下边框 */
+.fm-mk[data-block-collapse].is-collapsed > .fm-block-head { padding-bottom: 12px; }
+.fm-block[data-block-collapse].is-collapsed > :not(.fm-block-head) { display: none; }
 
 /* 停靠窄侧栏：说明与动作各占一行，序号仍贴在标题左侧 */
 @container (max-width: 460px) {
   .fm-block-head { grid-template-columns: auto minmax(0, 1fr); }
   .fm-block-head > .fm-primary,
+  .fm-block-head > .fm-block-aside,
   .fm-block-head > .fm-wf-chip,
   .fm-block-head > .fm-pu-chip,
   .fm-block-head > .fm-mk-chip { grid-column: 1 / -1; justify-self: start; }
+  /* 收起入口换行后单独占满一行：胶囊靠左、箭头钉到右端，否则两个小件挤在左侧不好点 */
+  .fm-block-head > .fm-block-aside { width: 100%; justify-content: space-between; }
 }
 
 /* ---------------------------------------------------------------------------
@@ -1689,7 +1772,7 @@
    这块面板把 .fm-block 的 padding 归零做成了近黑整块，所以标题行自带内边距：
    序号仍落在 12px 处，与另两块的序号左缘对齐；与搜索行的间距交给工具条自己的 padding-top。 */
 .fm-mk > .fm-block-head { margin: 0; padding: 12px 14px 0 12px; }
-.fm-mk > .fm-block-head > .fm-mk-chip { justify-self: end; }
+/* 芯片现在住在 `.fm-block-aside` 里（与折叠箭头同一组），对齐由那里统一处理 */
 
 .fm-mk-toolbar {
   display: flex;

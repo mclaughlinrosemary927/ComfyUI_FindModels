@@ -186,6 +186,10 @@ EXTERNAL_INDEX_TASK: asyncio.Task[Any] | None = None
 EXTERNAL_INDEX_BUILT_AT = 0.0
 EXTERNAL_INDEX_MAX_AGE = 120.0
 LOCAL_SCAN_CACHE: dict[str, Any] = {"key": None, "index": {}, "built_at": 0.0, "seconds": 0.0}
+# ComfyUI 把 custom_nodes 也注册成一个「文件夹」，它下面全是插件源码（本机 4.4 万个文件），
+# 与模型匹配毫无关系。每次扫描都去读它，冷态要 1.5 秒、热态也要 0.3 秒 —— 这是
+# 「打开工作流后要等好几秒才出缺失模型」的主要成本之一，直接从模型目录列表里摘掉。
+LISTING_SKIP_CATEGORIES = frozenset({"custom_nodes"})
 # 全盘同名索引只用于“本地别处也有这个文件”的提示，属于锦上添花。
 # 扫描根目录常常是整个 ComfyUI 便携包（实测 16 万文件、约 2 秒），5 秒 TTL 等于每次扫描都重建，
 # 所以这里把 TTL 拉到 5 分钟，只有显式「重新扫描」（fresh=true）或目录变更才失效。
@@ -291,6 +295,24 @@ def _bind_request_user(request: Any) -> str:
     key = _storage_key(_identity_seed(request))
     _CURRENT_USER.set(key)
     return key
+
+
+async def _json_body(request: Any) -> dict[str, Any]:
+    """读取 JSON 请求体；空体 / 非法 JSON / 非对象一律回 400。
+
+    直接 ``await request.json()`` 时，空请求体会让 aiohttp 抛 JSONDecodeError，
+    日志里留下一整页 500 堆栈，而实际原因只是「客户端没带 body」。这类属于请求
+    本身不合法，按 400 回一句能看懂的话，日志也干净。
+    """
+    try:
+        payload = await request.json()
+    except (ValueError, TypeError) as error:  # JSONDecodeError / UnicodeDecodeError 都是 ValueError
+        raise web.HTTPBadRequest(text="请求体不是合法的 JSON（body 为空或格式错误）") from error
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise web.HTTPBadRequest(text="请求体必须是 JSON 对象")
+    return payload
 
 
 def _quark_cookie_path(user_key: str) -> Path:
@@ -666,6 +688,10 @@ def _category_listing_set(category: str) -> frozenset[str]:
     cached = _LISTING_SET_CACHE.get(category)
     if cached is not None and cached[0] == _LISTING_GENERATION:
         return cached[1]
+    if category in LISTING_SKIP_CATEGORIES:
+        normalized = frozenset()
+        _LISTING_SET_CACHE[category] = (_LISTING_GENERATION, normalized)
+        return normalized
     try:
         listing = folder_paths.get_filename_list(category)
     except Exception:
@@ -891,15 +917,30 @@ def _resolve_model_category(model: dict[str, Any], candidates: list[dict[str, An
     return next(iter(candidate_categories)) if len(candidate_categories) == 1 else "unknown"
 
 
-def _external_category_hint(path: Path, root: Path) -> str | None:
+def _external_category_name_map() -> dict[str, str]:
+    """分类名 / 目录名 → 官方分类。整轮索引只构造一次。
+
+    过去每遇到一个文件就重算一次（含几十条 ``Path.resolve()``），外部库里模型文件上千时，
+    单次扫描会被拖到分钟级 —— 这是「打开工作流后要等很久」的另一个真实成本。
+    """
     official_names: dict[str, str] = {
-        category.lower(): category for category in DOWNLOAD_CATEGORY_ALIASES
+        str(category).lower(): str(category) for category in DOWNLOAD_CATEGORY_ALIASES
     }
     registered = getattr(folder_paths, "folder_names_and_paths", None)
     if isinstance(registered, dict):
         official_names.update({str(category).lower(): str(category) for category in registered})
     for category, official_root in _registered_category_roots():
         official_names.setdefault(official_root.name.lower(), category)
+    return official_names
+
+
+def _external_category_hint(
+    path: Path,
+    root: Path,
+    official_names: dict[str, str] | None = None,
+) -> str | None:
+    if official_names is None:
+        official_names = _external_category_name_map()
     try:
         parts = path.resolve().relative_to(root.resolve()).parts[:-1]
     except (OSError, ValueError):
@@ -1043,7 +1084,10 @@ def _external_model_index(roots: Any) -> dict[str, list[dict[str, Any]]]:
     """全部外部目录（每个目录都递归含嵌套子目录）的模型文件索引。"""
     index: dict[str, list[dict[str, Any]]] = {}
     extensions = _registered_model_extensions()
+    # 分类映射与根目录解析只做一次：放到内层循环里做，文件一多就是分钟级
+    official_names = _external_category_name_map()
     for root in _normalize_folders(roots):
+        resolved_root = root.resolve()
         for directory, _, files in os.walk(root, onerror=lambda _: None):
             for filename in files:
                 if Path(filename).suffix.lower() not in extensions:
@@ -1058,8 +1102,8 @@ def _external_model_index(roots: Any) -> dict[str, list[dict[str, Any]]]:
                         "name": filename,
                         "path": str(path),
                         "size": size,
-                        "category_hint": _external_category_hint(path, root),
-                        "root": str(root),
+                        "category_hint": _external_category_hint(path, resolved_root, official_names),
+                        "root": str(resolved_root),
                     }
                 )
     return index
@@ -1078,6 +1122,8 @@ def _external_model_index_for_names(
         return index
     extensions = _registered_model_extensions()
     remaining = set(wanted)
+    # 同上：分类映射只构造一次，别放进逐文件的内层循环
+    official_names = _external_category_name_map()
 
     def scan(search_root: Path, names: set[str], category_root: Path) -> None:
         for directory, _, files in os.walk(search_root, onerror=lambda _: None):
@@ -1095,7 +1141,7 @@ def _external_model_index_for_names(
                         "name": filename,
                         "path": str(path),
                         "size": size,
-                        "category_hint": _external_category_hint(path, category_root),
+                        "category_hint": _external_category_hint(path, category_root, official_names),
                         "root": str(category_root),
                     }
                 )
@@ -1476,24 +1522,38 @@ async def _external_candidates_index(
     wanted_names: set[str],
     category_hints: dict[str, str] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Return exact external matches immediately, while refreshing the complete cache in the background."""
+    """Return exact external matches, cache first, single directory walk per request at worst.
+
+    索引热态（页面就绪时已预热）直接命中缓存，单次扫描外部这一步约 1 毫秒；冷态也只走一遍
+    目录、按名单挑文件立刻作答，同时在后台把整份索引建好 —— 以前是每次扫描都按名单重走，
+    这就是「打开工作流后要等好几秒」的主要成本。目录变更或超过 TTL 时后台刷新，
+    当前这次仍用旧索引，不阻塞界面。
+    """
     global EXTERNAL_INDEX_TASK
     folders = _normalize_folders(roots)
     if not folders:
         return {}
     key = tuple(str(path) for path in folders)
-    if EXTERNAL_INDEX_KEY == key:
-        # 已有完整索引：直接返回。超过 120 秒在后台刷新一次，新下载进外部库的文件不用重启也能被发现。
-        if (
-            time.time() - EXTERNAL_INDEX_BUILT_AT > EXTERNAL_INDEX_MAX_AGE
-            and (EXTERNAL_INDEX_TASK is None or EXTERNAL_INDEX_TASK.done())
-        ):
+    if EXTERNAL_INDEX_KEY != key or not EXTERNAL_INDEX_CACHE:
+        # 冷启动：先用「按名单遍历」立刻作答（1 秒级），同时后台把整份索引建好。
+        # 绝不在请求里等整份索引 —— 那会把界面按在「正在识别」上动不了。
+        if EXTERNAL_INDEX_TASK is None or EXTERNAL_INDEX_TASK.done():
             EXTERNAL_INDEX_TASK = asyncio.create_task(_refresh_external_index(folders))
-        return EXTERNAL_INDEX_CACHE
-    exact_index = await asyncio.to_thread(_external_model_index_for_names, folders, wanted_names, category_hints)
-    if EXTERNAL_INDEX_KEY != key and (EXTERNAL_INDEX_TASK is None or EXTERNAL_INDEX_TASK.done()):
+        return await asyncio.to_thread(
+            _external_model_index_for_names, folders, wanted_names, category_hints
+        )
+    if (
+        time.time() - EXTERNAL_INDEX_BUILT_AT > EXTERNAL_INDEX_MAX_AGE
+        and (EXTERNAL_INDEX_TASK is None or EXTERNAL_INDEX_TASK.done())
+    ):
         EXTERNAL_INDEX_TASK = asyncio.create_task(_refresh_external_index(folders))
-    return exact_index
+    wanted = {basename(name).lower() for name in wanted_names if basename(name)}
+    # 只取这次点名要的几个文件，并复制一份：调用方会就地排序，不能让它动到共享缓存
+    return {
+        name: [dict(item) for item in EXTERNAL_INDEX_CACHE[name]]
+        for name in wanted
+        if EXTERNAL_INDEX_CACHE.get(name)
+    }
 
 
 def _external_source_file(source_value: str, roots: Any) -> tuple[Path, Any]:
@@ -1866,6 +1926,9 @@ def _quark_libraries() -> list[dict[str, str]]:
         if normalized and normalized["share_id"] not in seen:
             seen.add(normalized["share_id"])
             libraries.append(normalized)
+    # 读出来就按下标扶正自动名：历史数据可能是错位的（第 8 项叫「夸克模型库 9」），
+    # 用户不动列表也要看到正确编号；不在这里落盘，下次增删改时自然写回。
+    libraries = _renumber_quark_names(libraries)
     _QUARK_LIB_CACHE = (mtime, [dict(item) for item in libraries])
     return libraries
 
@@ -1890,6 +1953,56 @@ def _save_quark_libraries(libraries: list[dict[str, str]]) -> None:
         raise web.HTTPInternalServerError(text=f"写入模型库配置失败：{error}") from error
     _QUARK_LIB_CACHE = None
     _QUARK_INDEX = None
+
+
+def _move_quark_library(
+    libraries: list[dict[str, str]], share_id: str, target: Any
+) -> tuple[list[dict[str, str]], int, str]:
+    """把 `share_id` 那条库挪到 `target` 位置，返回 `(新列表, 新下标, 未移动原因)`。
+
+    纯函数：不落盘、不联网，方便单测锁住边界行为。约定：
+    - `target` 按 0 起算；拖到列表顶部就是 0，拖到底部就是最后一位；
+    - 超出范围的目标按边界钳制（前端在顶部/底部附近松手时难免会多算一格）；
+    - 目标等于原位置、`target` 不是整数、`share_id` 不在列表里，都算「没移动」，
+      第三个返回值说明原因，调用方据此给出如实的提示而不是假装成功。
+    """
+    source = next(
+        (position for position, item in enumerate(libraries) if item.get("share_id") == share_id),
+        -1,
+    )
+    if source < 0:
+        return list(libraries), -1, "missing"
+    try:
+        index = int(target)
+    except (TypeError, ValueError):
+        return list(libraries), -1, "target"
+    index = max(0, min(index, len(libraries) - 1))
+    if index == source:
+        return list(libraries), -1, "same"
+    updated = list(libraries)
+    # 先摘出再插入：这样 `target` 就是“移动之后的下标”，与界面上看到的第 N 项一致
+    updated.insert(index, updated.pop(source))
+    return updated, index, ""
+
+
+QUARK_AUTO_NAME = re.compile(r"^夸克模型库(?:\s*\d+)?$")
+
+
+def _renumber_quark_names(libraries: list[dict[str, str]]) -> list[dict[str, str]]:
+    """把自动命名的库名按下标重写，返回新列表（不改动入参）。
+
+    名字里的数字是「新增那一刻的条数」，移动 / 删除之后就和真实序号对不上了：
+    实测出现过第 8 项叫「夸克模型库 9」、第 9 项叫「夸克模型库 8」。
+    只有自动名（`夸克模型库` / `夸克模型库 3`）跟位置走，用户自己写的备注名一个字都不动。
+    """
+    result: list[dict[str, str]] = []
+    for position, item in enumerate(libraries):
+        entry = dict(item)
+        name = str(entry.get("name") or "").strip()
+        if not name or QUARK_AUTO_NAME.match(name):
+            entry["name"] = f"夸克模型库 {position + 1}"
+        result.append(entry)
+    return result
 
 
 def _load_library_check() -> dict[str, Any]:
@@ -2279,12 +2392,6 @@ def _quark_library_payload(libraries: list[dict[str, str]] | None = None) -> dic
     }
 
 
-def _quark_library_scope_text(count: int | None = None) -> str:
-    """查库范围的统一文案：数量取自当前配置，不再写死“库 1/2”。"""
-    total = len(_quark_libraries()) if count is None else int(count)
-    return f"{total} 个夸克模型库" if total else "当前配置的夸克模型库"
-
-
 def _quark_index() -> QuarkLibraryIndex:
     """夸克模型库文件索引（进程内单例，落盘在 quark_library_index.json）。"""
     global _QUARK_INDEX
@@ -2378,10 +2485,90 @@ def _memoized_filename_list(ttl: float | None = None):
             cache.clear()
             state["deadline"] = time.perf_counter() + ttl
         if category not in cache:
-            cache[category] = folder_paths.get_filename_list(category)
+            # 插件源码目录不是模型目录：读了也是白读，还最费时
+            cache[category] = [] if category in LISTING_SKIP_CATEGORIES else folder_paths.get_filename_list(category)
         return cache[category]
 
     return get
+
+
+WARM_TASK: asyncio.Task[Any] | None = None
+WARM_STATE: dict[str, Any] = {
+    "running": False,
+    "ok": None,
+    "started_at": 0.0,
+    "done_at": 0.0,
+    "seconds": 0.0,
+    "categories": 0,
+    "external": 0,
+    "local": 0,
+    "error": "",
+}
+
+
+async def _warm_model_indexes() -> None:
+    """把首次扫描要现算的三份索引提前建好：模型目录列表、外部库索引、全盘同名索引。
+
+    这三份都是「读一次、之后全是字典查找」的结构，代价集中第一次。前端在页面就绪时
+    调一次，之后「缺失提示一出现」的那次扫描才是立刻有答案，而不是现读 27 个目录。
+    """
+    started = time.perf_counter()
+    try:
+        registered = getattr(folder_paths, "folder_names_and_paths", {})
+        categories = [
+            str(name)
+            for name in (registered if isinstance(registered, dict) else {})
+            if str(name) not in LISTING_SKIP_CATEGORIES
+        ]
+
+        def _prime() -> int:
+            primed = 0
+            for category in categories:
+                try:
+                    folder_paths.get_filename_list(category)
+                except Exception:
+                    continue
+                primed += 1
+            return primed
+
+        WARM_STATE["categories"] = await asyncio.to_thread(_prime)
+        external_roots = _load_external_folders()
+        if external_roots:
+            key = tuple(str(path) for path in external_roots)
+            running = EXTERNAL_INDEX_TASK
+            if running is not None and not running.done():
+                # 已经有别的请求在建：等它，不要并发再走一遍目录
+                await asyncio.wait([running], timeout=30)
+            if EXTERNAL_INDEX_KEY != key:
+                await _refresh_external_index(external_roots)
+            WARM_STATE["external"] = len(EXTERNAL_INDEX_CACHE)
+        local_roots = _load_local_scan_roots()
+        if local_roots:
+            WARM_STATE["local"] = len(await asyncio.to_thread(_local_scan_index, local_roots))
+        WARM_STATE.update({
+            "ok": True,
+            "error": "",
+            "done_at": time.time(),
+            "seconds": round(time.perf_counter() - started, 2),
+        })
+    except Exception as error:  # noqa: BLE001 - 预热失败只影响速度，不能影响使用
+        WARM_STATE.update({"ok": False, "error": str(error), "done_at": time.time()})
+    finally:
+        WARM_STATE["running"] = False
+
+
+@PromptServer.instance.routes.post("/findmodels/warm")
+async def warm_model_indexes(request: web.Request) -> web.Response:
+    """预热索引：可重复调用，同一时间只跑一份；只读目录，不改任何配置。"""
+    global WARM_TASK
+    _bind_request_user(request)
+    if WARM_TASK is None or WARM_TASK.done():
+        # 刚跑完一分钟内不重跑：前端每次加载都可能问一次，重复建索引没有意义
+        recent = WARM_STATE.get("ok") is True and (time.time() - float(WARM_STATE.get("done_at") or 0)) < 60
+        if not recent:
+            WARM_STATE.update({"running": True, "started_at": time.time()})
+            WARM_TASK = asyncio.create_task(_warm_model_indexes())
+    return web.json_response({**WARM_STATE})
 
 
 @PromptServer.instance.routes.post("/findmodels/scan")
@@ -2389,7 +2576,7 @@ async def scan_models(request: web.Request) -> web.Response:
     started = time.perf_counter()
     _bind_request_user(request)
     _new_listing_generation()
-    payload = _annotate_registered_widget_categories(await request.json())
+    payload = _annotate_registered_widget_categories(await _json_body(request))
     timings: dict[str, float] = {"annotate": round(time.perf_counter() - started, 3)}
     quick = bool(payload.get("quick"))
     if payload.get("fresh"):
@@ -2510,7 +2697,7 @@ async def local_scan(request: web.Request) -> web.Response:
     started = time.perf_counter()
     _bind_request_user(request)
     _new_listing_generation()
-    payload = _annotate_registered_widget_categories(await request.json())
+    payload = _annotate_registered_widget_categories(await _json_body(request))
     timings: dict[str, float] = {"annotate": round(time.perf_counter() - started, 3)}
     if payload.get("fresh"):
         # 手动「重新扫描」：本地文件索引强制重读，刚下载完成的文件立即参与匹配
@@ -2550,7 +2737,7 @@ async def get_local_roots(request: web.Request) -> web.Response:
 
 @PromptServer.instance.routes.post("/findmodels/local-roots")
 async def set_local_roots(request: web.Request) -> web.Response:
-    payload = await request.json()
+    payload = await _json_body(request)
     raw = payload.get("roots", [])
     if isinstance(raw, str):
         raw = [raw]
@@ -2568,7 +2755,7 @@ async def get_external_folders(request: web.Request) -> web.Response:
 
 @PromptServer.instance.routes.post("/findmodels/external-folders")
 async def set_external_folders(request: web.Request) -> web.Response:
-    payload = await request.json()
+    payload = await _json_body(request)
     raw = payload.get("folders", payload.get("paths", []))
     if isinstance(raw, str):
         raw = [raw]
@@ -2758,10 +2945,11 @@ async def quark_libraries_state(request: web.Request) -> web.Response:
 
 @PromptServer.instance.routes.post("/findmodels/quark-libraries")
 async def quark_libraries_update(request: web.Request) -> web.Response:
-    """增删模型库链接。
+    """增删与排序模型库链接。
 
     op=add：`url` 支持完整分享链接或裸 share_id，`name` 可省略（自动编号）；
-    op=remove：按 `share_id` 删除；op=reset：恢复内置默认库。
+    op=remove：按 `share_id` 删除；op=move：`share_id` + `to`（0 起算）把该库挪到指定位，
+    越界的 `to` 按首尾钳制；op=reset：恢复内置默认库。
     """
     try:
         payload = await request.json()
@@ -2790,6 +2978,8 @@ async def quark_libraries_update(request: web.Request) -> web.Response:
             return web.json_response(
                 {"ok": False, "message": "最多支持 12 个模型库链接，请先删除不再使用的。", **_quark_library_payload(current)}
             )
+        # 旧数据可能带着错位的自动名（本次之前移动过 / 手改过配置文件）：_quark_libraries()
+        # 读取时已按下标扶正，这里直接用，新加的那条才不会和已有的「夸克模型库 9」重名
         name = re.sub(r"\s+", " ", str(payload.get("name") or "")).strip()[:40]
         entry = {"name": name or f"夸克模型库 {len(current) + 1}", "share_id": share_id,
                  "url": f"https://pan.quark.cn/s/{share_id}"}
@@ -2809,11 +2999,46 @@ async def quark_libraries_update(request: web.Request) -> web.Response:
         remaining = [item for item in current if item["share_id"] != share_id]
         if len(remaining) == len(current):
             return web.json_response({"ok": True, "message": "该链接已不在列表中。", **_quark_library_payload(current)})
+        # 删掉中间一条后，后面的自动名要整体前移一位，否则名字里的数字比序号大
+        remaining = _renumber_quark_names(remaining)
         await asyncio.to_thread(_save_quark_libraries, remaining)
         message = "已删除该链接；索引已失效，下次查询会按当前列表重建。"
         if not remaining:
             message = "已删除全部链接：夸克模型库自动查源已停用，之后可随时手动添加。"
         return web.json_response({"ok": True, "message": message, **_quark_library_payload()})
+
+    if op == "move":
+        share_id = _parse_quark_share(payload.get("share_id") or payload.get("url") or "")
+        if not share_id:
+            return web.json_response(
+                {"ok": False, "moved": False, "message": "缺少要移动的 share_id。", **_quark_library_payload(current)}
+            )
+        updated, position, reason = _move_quark_library(current, share_id, payload.get("to"))
+        if position < 0:
+            # 没移动也要回完整的当前列表：前端拿它把乐观重排回滚到服务端顺序
+            message = {
+                "missing": "这条链接已经不在列表里了（可能在别处删掉了），已刷新为最新顺序。",
+                "target": "缺少有效的目标位置，顺序没有变化。",
+                "same": "起始位置和目标位置相同，顺序没有变化。",
+            }.get(reason, "顺序没有变化。")
+            return web.json_response(
+                {"ok": reason != "missing", "moved": False, "message": message, **_quark_library_payload(current)}
+            )
+        # 顺序变了，自动名里的数字必须跟着位置走：序号是位置的函数，名字里的数字也是
+        updated = _renumber_quark_names(updated)
+        await asyncio.to_thread(_save_quark_libraries, updated)
+        entry = updated[position]
+        return web.json_response(
+            {
+                "ok": True,
+                "moved": True,
+                "message": (
+                    f"顺序已更新：「{entry['name']}」现在是第 {position + 1} 项；"
+                    "模型库索引会在下次查询时按新顺序重建（约 40 秒）。"
+                ),
+                **_quark_library_payload(),
+            }
+        )
 
     if op in {"reset", "clear"}:
         # 默认列表为空，所以“恢复默认”等价于清空；保留 reset 这个操作名兼容旧前端
@@ -2938,7 +3163,7 @@ async def check_quark_libraries(request: web.Request) -> web.Response:
 
 @PromptServer.instance.routes.post("/findmodels/external-move")
 async def move_external_model(request: web.Request) -> web.Response:
-    payload = await request.json()
+    payload = await _json_body(request)
     result = await asyncio.to_thread(
         _move_external_model,
         str(payload.get("source", "")),
@@ -2951,7 +3176,7 @@ async def move_external_model(request: web.Request) -> web.Response:
 
 @PromptServer.instance.routes.post("/findmodels/external-copy")
 async def copy_external_model(request: web.Request) -> web.Response:
-    payload = await request.json()
+    payload = await _json_body(request)
     result = await asyncio.to_thread(
         _transfer_external_model,
         str(payload.get("source", "")),
@@ -2965,7 +3190,7 @@ async def copy_external_model(request: web.Request) -> web.Response:
 
 @PromptServer.instance.routes.post("/findmodels/external-reveal")
 async def reveal_external_model(request: web.Request) -> web.Response:
-    payload = await request.json()
+    payload = await _json_body(request)
     result = await asyncio.to_thread(
         _reveal_external_model,
         str(payload.get("source", "")),
@@ -3124,7 +3349,7 @@ async def _missing_node_candidates(packages: list[dict[str, Any]]) -> dict[str, 
 
 @PromptServer.instance.routes.post("/findnodes/candidates")
 async def find_node_candidates(request: web.Request) -> web.Response:
-    payload = await request.json()
+    payload = await _json_body(request)
     node_type = str(payload.get("node_type", "")).strip()
     package_id = str(payload.get("package_id", "")).strip()
     if not node_type and not package_id:
@@ -3568,7 +3793,7 @@ async def precheck_node_plugin(request: web.Request) -> web.Response:
     让正式安装流程去报具体错误，不能因为预检坏了就装不了插件。
     """
     _bind_request_user(request)
-    payload = await request.json()
+    payload = await _json_body(request)
     node_type = str(payload.get("node_type", "")).strip()
     package_id = str(payload.get("package_id", "")).strip()
     plugin_id = str(payload.get("plugin_id", "")).strip()
@@ -3607,7 +3832,7 @@ async def precheck_node_plugin(request: web.Request) -> web.Response:
 @PromptServer.instance.routes.post("/findnodes/install")
 async def install_node_plugin(request: web.Request) -> web.Response:
     user_key = _bind_request_user(request)
-    payload = await request.json()
+    payload = await _json_body(request)
     node_type = str(payload.get("node_type", "")).strip()
     package_id = str(payload.get("package_id", "")).strip()
     plugin_id = str(payload.get("plugin_id", "")).strip()
@@ -3815,7 +4040,7 @@ async def plugin_update_start(request: web.Request) -> web.Response:
     - ``uninstall``：目录改名为 ``X.disabled``，不删文件
     """
     _bind_request_user(request)
-    payload = await request.json()
+    payload = await _json_body(request)
     kind = str(payload.get("kind") or "").strip().lower()
     names = [str(item).strip() for item in (payload.get("names") or []) if str(item).strip()]
     if not names:
@@ -3894,7 +4119,7 @@ async def activate_node_plugin(request: web.Request) -> web.Response:
     直接复用官方加载器，前端随后重新拉一次节点定义即可，不需要重启进程、也不会断 WS。
     """
     _bind_request_user(request)
-    payload = await request.json()
+    payload = await _json_body(request)
     requested = [str(item).strip() for item in (payload.get("node_types") or []) if str(item).strip()]
     target, reason = resolve_activation_target(folder_paths, payload.get("path"))
     if target is None:
@@ -3985,7 +4210,7 @@ def _similarity_sort_key(candidate: dict[str, Any]) -> tuple:
 
 @PromptServer.instance.routes.post("/findmodels/sources")
 async def find_sources(request: web.Request) -> web.Response:
-    payload = await request.json()
+    payload = await _json_body(request)
     _bind_request_user(request)
     name = str(payload.get("name", "")).strip()
     category = str(payload.get("category", "unknown")).strip()
@@ -4107,29 +4332,6 @@ async def _quark_download_url(session: aiohttp.ClientSession, payload: dict[str,
     elif detail.startswith("23018") or "download file size limit" in detail.lower():
         detail = "夸克限制该大文件通过公开分享直链下载；请在设置中保存有效登录 Cookie 后重试，或使用已验证的同名备用来源"
     raise web.HTTPBadGateway(text=f"夸克拒绝直链下载：{detail}")
-
-
-async def _direct_web_fallback(session: aiohttp.ClientSession, filename: str) -> dict[str, Any] | None:
-    """Find a verified, exact-name direct URL when a cloud-share download fails."""
-    known = KNOWN_MODEL_SOURCES.get(basename(filename).lower())
-    if known:
-        checked = await _validate_web_candidate(session, dict(known))
-        if checked:
-            return checked
-    civitai, huggingface = await asyncio.gather(
-        _civitai_candidates(session, filename),
-        _huggingface_candidates(session, filename),
-    )
-    exact = [
-        candidate
-        for candidate in [*huggingface, *civitai]
-        if _exact_model_name(filename, candidate.get("name", ""))
-    ]
-    checked = await asyncio.gather(
-        *(_validate_web_candidate(session, candidate) for candidate in exact),
-        return_exceptions=True,
-    )
-    return next((candidate for candidate in checked if isinstance(candidate, dict)), None)
 
 
 async def _quark_verified_hit(quark: dict[str, Any]) -> dict[str, Any] | None:
@@ -4645,7 +4847,7 @@ async def auto_fetch_model(request: web.Request) -> web.Response:
     - 命中后走既有 job 管道（夸克客户端下载、魔数校验、大小比对）。
     接口本身不再等待查库结果（旧实现同步查库 1~2 分钟，超过前端 60 秒超时，表现为“自动下载未启动：Fetch timeout”）。
     """
-    payload = await request.json()
+    payload = await _json_body(request)
     user_key = _bind_request_user(request)
     name = str(payload.get("name", "")).strip()
     category = str(payload.get("category", "")).strip() or "unknown"
@@ -4722,7 +4924,7 @@ async def auto_fetch_model(request: web.Request) -> web.Response:
 @PromptServer.instance.routes.post("/findmodels/download/start")
 async def start_download_model(request: web.Request) -> web.Response:
     user_key = _bind_request_user(request)
-    payload = await request.json()
+    payload = await _json_body(request)
     _safe_filename(str(payload.get("filename", "")))
     category = str(payload.get("category", "")).strip()
     _target_directory(category)
@@ -4792,7 +4994,7 @@ async def download_model_jobs(request: web.Request) -> web.Response:
 
 @PromptServer.instance.routes.post("/findmodels/download/pause")
 async def pause_download_model(request: web.Request) -> web.Response:
-    job_id = str((await request.json()).get("job_id", "")).strip()
+    job_id = str((await _json_body(request)).get("job_id", "")).strip()
     job = _job_for_request(request, job_id)
     if job.get("status") not in {"queued", "searching", "downloading"}:
         raise web.HTTPConflict(text="Only an active download can be paused")
@@ -4806,7 +5008,7 @@ async def pause_download_model(request: web.Request) -> web.Response:
 
 @PromptServer.instance.routes.post("/findmodels/download/resume")
 async def resume_download_model(request: web.Request) -> web.Response:
-    job_id = str((await request.json()).get("job_id", "")).strip()
+    job_id = str((await _json_body(request)).get("job_id", "")).strip()
     job = _job_for_request(request, job_id)
     if job.get("status") not in {"paused", "failed"}:
         raise web.HTTPConflict(text="Only a paused or failed download can be resumed")
@@ -4845,7 +5047,7 @@ async def quark_index_refresh(request: web.Request) -> web.Response:
 
 @PromptServer.instance.routes.post("/findmodels/download/cancel")
 async def cancel_download_model(request: web.Request) -> web.Response:
-    job_id = str((await request.json()).get("job_id", "")).strip()
+    job_id = str((await _json_body(request)).get("job_id", "")).strip()
     job = _job_for_request(request, job_id)
     if job.get("status") == "completed":
         raise web.HTTPConflict(text="A completed download cannot be cancelled")

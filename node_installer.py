@@ -18,9 +18,6 @@ from urllib.parse import urlparse
 
 COMFY_MANAGER_NODE_MAP_URL = "https://raw.githubusercontent.com/ltdrdata/ComfyUI-Manager/main/extension-node-map.json"
 GITHUB_SEARCH_URL = "https://api.github.com/search/repositories"
-# 未认证的 GitHub 搜索接口只有 10 次/分钟，结果必须缓存，避免一次扫描把额度打光
-GITHUB_SEARCH_CACHE_TTL = 600
-GITHUB_SEARCH_FAILURE_TTL = 90
 # 节点类型名里的通用词，去掉后剩下的才是可用于搜索的辨识词（DLSS5Settings → DLSS5）
 NODE_NAME_STOPWORDS = frozenset(
     {

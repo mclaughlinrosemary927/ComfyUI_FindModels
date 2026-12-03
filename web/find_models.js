@@ -13,6 +13,9 @@ let enrichTimer = null;
 // 同一次扫描可能被「工作流变化」「点设置页入口」「手动重新扫描」同时触发：
 // 用这个标记保证设置页的本地扫描不会叠着发两份请求
 let scanInFlight = false;
+// 正在跑的那次扫描属于哪份画布：同一画布的重复触发直接复用，不再叠请求。
+// 面板每开一次、按钮每点一次都会调 scan()，没有这个判据就是排队打后端。
+let scanInFlightSignature = "";
 // 设置页两个目录入口的共享状态：列表数量由渲染时回填，扫描结果由后端返回体回填
 const folderCounts = { external: 0, local: 0 };
 const folderCountsLoaded = new Set();
@@ -523,7 +526,9 @@ function startWorkflowMonitor() {
     if (signature === observedWorkflowSignature) return;
     observedWorkflowSignature = signature;
     resolvedNodePackages.clear();
-    scanRequestId += 1;
+    // 这里不再自增请求号：加一并不代表真的发出了新请求（同签名会被 scan() 的去重挡回），
+    // 而在飞的那次回来一看请求号变了就静默退出 —— 界面会永远停在「正在识别」。
+    // 作废交给签名比较：画布真变了，旧结果自然对不上。
     scheduleScan(0, true);
   }, 250);
 }
@@ -1590,7 +1595,7 @@ async function refreshNodeCombos(reason, { force = false } = {}) {
 const attemptedStaleCombos = new Set();
 
 function adoptStaleComboValues(staleOptions) {
-  let adopted = 0;
+  const adopted = [];
   for (const item of Array.isArray(staleOptions) ? staleOptions : []) {
     if (!item || !item.widget || !item.name) continue;
     const key = `${item.node_id}:${item.widget}:${item.name}`;
@@ -1604,15 +1609,17 @@ function adoptStaleComboValues(staleOptions) {
     attemptedStaleCombos.add(key);
     if (values.includes(item.name)) continue;
     values.push(item.name);
-    adopted += 1;
+    adopted.push(item.name);
   }
   return adopted;
 }
 
 async function syncCombosWithScan(models, staleOptions = []) {
   const adopted = adoptStaleComboValues(staleOptions);
-  if (adopted) {
-    console.info(`[ComfyUI_FindModels] 已把 ${adopted} 个后端确认存在的模型补进控件下拉选项`);
+  if (adopted.length) {
+    console.info(`[ComfyUI_FindModels] 已把 ${adopted.length} 个后端确认存在的模型补进控件下拉选项`);
+    // 补进下拉后节点不再缺失，ComfyUI 加载时那条提示必须一起撤掉
+    dismissStaleMissingToasts(adopted);
   }
   const stale = staleComboEntries(models);
   if (!stale.length) return false;
@@ -1624,6 +1631,7 @@ async function syncCombosWithScan(models, staleOptions = []) {
 async function relinkConfirmedLocalModels(records) {
   let relinked = 0;
   const failures = [];
+  const names = [];
   for (const record of records || []) {
     for (const reference of record.references || []) {
       if (!reference.needs_relink) continue;
@@ -1638,6 +1646,7 @@ async function relinkConfirmedLocalModels(records) {
       });
       if (applied) {
         relinked += 1;
+        if (record.name) names.push(record.name);
         relinkNotices.push({
           node_id: reference.node_id,
           widget: reference.widget,
@@ -1649,7 +1658,7 @@ async function relinkConfirmedLocalModels(records) {
       }
     }
   }
-  return { relinked, failures };
+  return { relinked, failures, names };
 }
 
 // 已自动改指向的本地匹配：改指向会改变工作流内容并触发重扫，重扫结果里已没有“待改指向”项，
@@ -1692,15 +1701,646 @@ function localElsewhereHtml(model) {
     <span title="${escapeHtml(item.path)}">${escapeHtml(item.relative)} · ${formatSize(item.size)}${item.valid ? "" : " · 文件校验未通过"}</span>`).join("")}</div>`;
 }
 
-function locateNode(nodeId) {
-  const numericId = Number(nodeId);
-  const node = app.graph?.getNodeById?.(Number.isNaN(numericId) ? nodeId : numericId)
-    || app.graph?._nodes?.find((item) => String(item.id) === String(nodeId));
-  if (!node) return false;
-  app.canvas?.selectNode?.(node);
-  app.canvas?.centerOnNode?.(node);
+// ── 定位引用节点 ───────────────────────────────────────────────────────────────
+// 一次点击要同时满足三件事：
+//   找得到 —— 同一个模型可能被多个节点引用，也可能落在子图内部；
+//   看得见 —— 缩放过小/过大时先调到能看清的档位再居中（centerOnNode 用当前 scale，顺序不能反）；
+//   认得出 —— 选中 + 短暂描边脉冲。只挂 canvas.onDrawForeground，绝不改节点的 color / bgcolor /
+//             flags —— 那些字段会被序列化进工作流，闪一下就把颜色写进用户的 .json 是不行的。
+const LOCATE_FLASH_MS = 1400;
+let locateFlashStop = null;
+
+// 引用节点编号去重：referencing_nodes 可能为空，退回单个 node_id
+function referenceNodeIds(model) {
+  const references = Array.isArray(model?.referencing_nodes) ? model.referencing_nodes : [];
+  const single = model?.node_id;
+  const fallback = single === null || single === undefined || single === "" ? [] : [{ node_id: single }];
+  const ids = [];
+  for (const item of (references.length ? references : fallback)) {
+    const raw = item?.node_id;
+    if (raw === null || raw === undefined || raw === "") continue;
+    const id = String(raw);
+    if (!ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
+
+// app.graph.getNodeById 只看「当前图层」，子图内部的节点它找不到，所以要顺着实例节点的 subgraph 递归。
+// 命中子图内部时返回最外层的实例节点：直接把画布切进子图属于破坏性操作，不在定位功能里做。
+function findCanvasNode(nodeId) {
+  const wanted = String(nodeId);
+  const numeric = Number(wanted);
+  const direct = app.graph?.getNodeById?.(Number.isNaN(numeric) ? wanted : numeric);
+  if (direct) return { node: direct, ancestors: [] };
+  const visited = new Set();
+  const search = (graph, ancestors) => {
+    if (!graph || visited.has(graph)) return null;
+    visited.add(graph);
+    const nodes = Array.isArray(graph._nodes) ? graph._nodes
+      : Array.isArray(graph.nodes) ? graph.nodes : [];
+    for (const node of nodes) {
+      if (node && String(node.id) === wanted) return { node, ancestors };
+    }
+    for (const node of nodes) {
+      const inner = node?.subgraph;
+      if (!inner || inner === graph) continue;
+      const hit = search(inner, ancestors.concat([node]));
+      if (hit) return hit;
+    }
+    return null;
+  };
+  return search(app.graph, []);
+}
+
+// 节点外框（工作流坐标）：getBounding 带标题栏，取不到就退回 pos / size
+function nodeRect(node) {
+  const pos = Array.isArray(node?.pos) ? node.pos : [0, 0];
+  const size = Array.isArray(node?.size) ? node.size : [0, 0];
+  let box = null;
+  try {
+    box = typeof node?.getBounding === "function" ? node.getBounding([]) : null;
+  } catch {
+    box = null;
+  }
+  const values = box && box.length >= 4 ? box : null;
+  return {
+    x: values ? Number(values[0]) || 0 : Number(pos[0]) || 0,
+    y: values ? Number(values[1]) || 0 : Number(pos[1]) || 0,
+    width: values ? Number(values[2]) || 0 : Number(size[0]) || 0,
+    height: values ? Number(values[3]) || 0 : Number(size[1]) || 0,
+  };
+}
+
+function stopLocateFlash() {
+  if (typeof locateFlashStop === "function") {
+    try {
+      locateFlashStop();
+    } catch {
+      // 画布已重建，旧回调自然失效
+    }
+  }
+  locateFlashStop = null;
+}
+
+// 描边脉冲：链上原有 onDrawForeground 先执行，收尾只在「还是我们自己」时才还原，
+// 避免把期间别的扩展挂上的回调一起摘掉。
+function flashLocatedNode(node) {
+  const canvas = app?.canvas;
+  if (!canvas || !node) return;
+  stopLocateFlash();
+  const previous = typeof canvas.onDrawForeground === "function" ? canvas.onDrawForeground : null;
+  const started = Date.now();
+  const handler = function (ctx) {
+    if (previous) {
+      try {
+        previous.apply(this, arguments);
+      } catch (error) {
+        console.warn("[ComfyUI_FindModels] 原有前景绘制回调报错", error);
+      }
+    }
+    if (Date.now() - started > LOCATE_FLASH_MS) return;
+    try {
+      const box = nodeRect(node);
+      const scale = Number(canvas.ds?.scale) || 1;
+      const pad = 8 / scale;
+      const pulse = 0.3 + 0.7 * Math.abs(Math.sin((Date.now() - started) / 240));
+      ctx.save();
+      ctx.lineWidth = 3 / scale;
+      ctx.strokeStyle = `rgba(124, 92, 255, ${0.35 + 0.55 * pulse})`;
+      ctx.shadowColor = "rgba(124, 92, 255, 0.85)";
+      ctx.shadowBlur = 14 / scale;
+      if (typeof ctx.roundRect === "function") {
+        ctx.beginPath();
+        ctx.roundRect(box.x - pad, box.y - pad, box.width + pad * 2, box.height + pad * 2, 8 / scale);
+        ctx.stroke();
+      } else {
+        ctx.strokeRect(box.x - pad, box.y - pad, box.width + pad * 2, box.height + pad * 2);
+      }
+      ctx.restore();
+    } catch (error) {
+      console.warn("[ComfyUI_FindModels] 定位描边绘制失败", error);
+    }
+  };
+  const restore = () => {
+    window.clearTimeout(timer);
+    if (canvas.onDrawForeground === handler) canvas.onDrawForeground = previous;
+    try {
+      canvas.setDirty?.(true);
+    } catch {
+      // 忽略
+    }
+  };
+  canvas.onDrawForeground = handler;
+  const timer = window.setTimeout(restore, LOCATE_FLASH_MS + 80);
+  let frames = 0;
+  const tick = () => {
+    frames += 1;
+    if (Date.now() - started > LOCATE_FLASH_MS || frames > 80) {
+      restore();
+      return;
+    }
+    try {
+      canvas.setDirty?.(true);
+    } catch {
+      // 忽略
+    }
+    window.setTimeout(tick, 45);
+  };
+  window.setTimeout(tick, 30);
+  locateFlashStop = restore;
+}
+
+// 视口 + 选中：先定缩放再居中，最后选中并重绘
+function focusCanvasNode(node) {
+  const canvas = app.canvas;
+  const ds = canvas.ds;
+  if (ds) {
+    const scale = Number(ds.scale) || 1;
+    // 缩得太小点过去只有一个像素、太大又看不到全貌：只在越界时纠正，不覆盖用户习惯的档位
+    if (scale < 0.5 || scale > 1.6) ds.scale = 0.85;
+  }
+  if (typeof canvas.centerOnNode === "function") {
+    canvas.centerOnNode(node);
+  } else if (ds && Array.isArray(node.pos)) {
+    const width = Number(canvas.canvas?.width) || 0;
+    const height = Number(canvas.canvas?.height) || 0;
+    const dpr = Number(canvas.dpr) || 1;
+    const size = Array.isArray(node.size) ? node.size : [0, 0];
+    ds.offset[0] = -node.pos[0] - size[0] * 0.5 + width * 0.5 / (ds.scale * dpr);
+    ds.offset[1] = -node.pos[1] - size[1] * 0.5 + height * 0.5 / (ds.scale * dpr);
+  }
+  if (typeof canvas.selectNode === "function") canvas.selectNode(node, false);
   node.setDirtyCanvas?.(true, true);
-  return true;
+  canvas.setDirty?.(true, true);
+}
+
+function nodeStateHints(node) {
+  const hints = [];
+  if (node?.flags?.collapsed) hints.push("该节点已折叠，点标题栏可展开");
+  const mode = Number(node?.mode);
+  if (mode === 2) hints.push("该节点处于静音状态");
+  else if (mode === 4) hints.push("该节点处于旁路状态");
+  return hints;
+}
+
+// 定位游标按「编号列表」记在模块里，不放在按钮 dataset 上：扫描结果一落地，卡片整块重建、
+// 按钮元素被换掉，dataset 会跟着丢（用户会看到「第二次点没反应」）。
+const locateCursor = new Map();
+const LOCATE_CURSOR_LIMIT = 32;
+
+function locateCursorKey(list) {
+  return list.join(",");
+}
+
+// 下一次点下去会落在第几个（0 起）：标签与实际跳转都用它，重绘前后口径一致
+function nextLocateIndex(list) {
+  if (!Array.isArray(list) || list.length <= 1) return 0;
+  const last = locateCursor.get(locateCursorKey(list));
+  return Number.isInteger(last) && last >= 0 && last < list.length ? (last + 1) % list.length : 0;
+}
+
+function rememberLocateIndex(list, index) {
+  const key = locateCursorKey(list);
+  locateCursor.delete(key);
+  locateCursor.set(key, index);
+  while (locateCursor.size > LOCATE_CURSOR_LIMIT) {
+    const oldest = locateCursor.keys().next().value;
+    if (oldest === undefined) break;
+    locateCursor.delete(oldest);
+  }
+}
+
+function locateButtonFromIds(ids) {
+  const list = (Array.isArray(ids) ? ids : []).map((item) => String(item ?? "").trim()).filter(Boolean);
+  if (!list.length) return "";
+  const suffix = list.length > 1 ? ` ${nextLocateIndex(list) + 1}/${list.length}` : "";
+  const hint = list.length > 1
+    ? "点击定位到引用该模型的节点；有多个引用节点时再点一次依次切换"
+    : "点击把画布定位到引用该模型的节点并选中它";
+  return `<button data-locate-node="${escapeHtml(list[0])}" data-locate-nodes="${escapeHtml(list.join(","))}" title="${escapeHtml(hint)}">定位引用节点${suffix}</button>`;
+}
+
+function locateReferenceButtonHtml(model) {
+  return locateButtonFromIds(referenceNodeIds(model));
+}
+
+// 返回 { ok, message }：message 由调用方写进 .fm-summary，说明定到了哪个节点 / 为什么没定到
+function locateReferenceNode(ids, button) {
+  const list = (Array.isArray(ids) ? ids : []).map((item) => String(item ?? "").trim()).filter(Boolean);
+  if (!list.length) return { ok: false, message: "这条记录没有可定位的引用节点。" };
+  if (!app?.canvas) return { ok: false, message: "画布尚未就绪，请稍后再点一次。" };
+  const total = list.length;
+  // 首次点击落在第一个，之后每点一次换下一个；游标存在模块里，卡片重绘也不会被重置
+  const start = nextLocateIndex(list);
+  let firstFailed = "";
+  for (let step = 0; step < total; step += 1) {
+    const index = (start + step) % total;
+    const found = findCanvasNode(list[index]);
+    if (!found) {
+      if (!firstFailed) firstFailed = list[index];
+      continue;
+    }
+    const nested = found.ancestors.length > 0;
+    const target = nested ? found.ancestors[0] : found.node;
+    focusCanvasNode(target);
+    flashLocatedNode(target);
+    rememberLocateIndex(list, index);
+    if (button && total > 1) {
+      // 标签说明「下一次会跳到第几个」：与 nextLocateIndex 一致，重绘后也不会写回 1/N
+      button.textContent = `定位引用节点 ${nextLocateIndex(list) + 1}/${total}`;
+    }
+    const title = String(target.title || target.type || "").trim();
+    const parts = nested
+      ? [`节点 ${list[index]} 在子图 ${target.id} 内，已定位到子图入口（双击进入后可见）`]
+      : [`已定位节点 ${list[index]}${title ? `（${title}）` : ""}`];
+    if (total > 1) parts.push(`第 ${index + 1}/${total} 个引用节点`);
+    // 兜底跳过了一个不存在的编号（节点被删 / 工作流改过）要说出来，不能静默换一个
+    if (firstFailed) parts.push(`引用节点 ${firstFailed} 已不存在`);
+    const hints = nodeStateHints(found.node);
+    return { ok: true, index, message: `${parts.join("，")}${hints.length ? `；${hints.join("；")}` : ""}。` };
+  }
+  return { ok: false, message: `未找到引用节点 ${firstFailed || list[0]}：可能已被删除或当前画布已切换，请重新识别。` };
+}
+
+// 搜索来源（夸克 / Hugging Face / Civitai）一次查询的结果按「工作流签名 + 模型名」缓存：
+// 扫描重绘会把卡片整个重建，不缓存的话自动搜出来的候选会在下一次渲染里凭空消失。
+const sourceCache = new Map();
+let activeSignature = "";
+// 屏幕上这份结论属于哪个签名：换工作流时据此判断「还挂着的是上一份画布的结果」。
+// 与 activeSignature 分开是有意的 —— 后者在第一次结果落地前是空的，别拿它当「已有结论」。
+let renderedSignature = "";
+let sourceCacheLimitSignatures = 3;
+
+function sourceCacheKey(signature, name) {
+  return `${signature}::${String(name || "").toLowerCase()}`;
+}
+
+function cachedSources(model) {
+  return sourceCache.get(sourceCacheKey(activeSignature, model?.name)) || null;
+}
+
+function rememberSources(model, data) {
+  const key = sourceCacheKey(activeSignature, model?.name);
+  const previous = sourceCache.get(key) || {};
+  const entry = {
+    candidates: Array.isArray(data?.candidates) ? data.candidates : previous.candidates || [],
+    search_urls: data?.search_urls || previous.search_urls || null,
+    quark_exact_count: Number(data?.quark_exact_count ?? previous.quark_exact_count ?? 0) || 0,
+    exact_count: Number(data?.exact_count ?? previous.exact_count ?? 0) || 0,
+    quark_error: data?.quark_error ?? previous.quark_error ?? "",
+    size: data?.size ?? previous.size ?? null,
+    pending: false,
+    at: Date.now(),
+  };
+  sourceCache.set(key, entry);
+  // 只留最近几个工作流的缓存：换工作流后旧签名用不上，留着只是占内存
+  const signatures = [...new Set([...sourceCache.keys()].map((item) => item.split("::")[0]))];
+  for (const stale of signatures.slice(0, Math.max(0, signatures.length - sourceCacheLimitSignatures))) {
+    for (const key of [...sourceCache.keys()]) {
+      if (key.startsWith(`${stale}::`)) sourceCache.delete(key);
+    }
+  }
+  return entry;
+}
+
+// 候选渲染只此一处：手动点「查找下载来源」与工作流打开后的自动搜索必须给出完全一样的结论，
+// 各写一套迟早会分叉（一处带夸克优先提示、另一处不带）。
+function sourcesHtmlFrom(entry, model) {
+  if (!entry) return "";
+  // 查询还在飞（冷启动建夸克索引要几十秒）：重绘后仍要显示「正在搜」，
+  // 否则卡片一重建，占位和结果都会消失，看起来就是「搜了没反应」。
+  if (entry.pending) {
+    return '<span class="fm-source-pending">正在自动搜索下载来源（夸克模型库优先）…</span>';
+  }
+  const candidates = Array.isArray(entry.candidates) ? entry.candidates : [];
+  const links = candidates.map((item) => sourceHtml(item, model)).join("");
+  const searches = entry.search_urls
+    ? `<div class="fm-node-actions"><a href="${escapeHtml(entry.search_urls.huggingface)}" target="_blank" rel="noopener noreferrer">Hugging Face 搜索</a><a href="${escapeHtml(entry.search_urls.civitai)}" target="_blank" rel="noopener noreferrer">Civitai 搜索</a></div>`
+    : "";
+  const quarkWarning = entry.quark_error
+    ? `<span class="fm-candidate-warning" title="${escapeHtml(entry.quark_error)}">夸克模型库本次查询失败：${escapeHtml(entry.quark_error)}</span>`
+    : "";
+  // 夸克库有同名文件时它排在第一位：经夸克客户端下载最快，后面的 Hugging Face / Civitai 只是备用
+  const quarkFirst = Number(entry.quark_exact_count) > 0
+    ? `<div class="fm-local-ready fm-quark-first"><strong>✓ 夸克模型库有 ${Number(entry.quark_exact_count)} 个同名文件，已排在最前</strong><span>请点第一个“用夸克客户端下载”（速度最快）。下面的 Hugging Face / Civitai 是境外直链，速度慢，仅在夸克库没有时使用。</span></div>`
+    : "";
+  return links
+    ? `${quarkFirst}${entry.exact_count ? "" : '<span class="fm-candidate-warning">未找到完全同名文件，以下为高置信相似候选，需人工核对。</span>'}${quarkWarning}${links}${searches}`
+    : `${quarkWarning}<span>未找到完全同名或高置信候选。</span>${searches}`;
+}
+
+// 查一次下载来源并渲染进卡片。auto=true 表示由「工作流打开后自动同步」发起：
+// 卡片先占位说明正在搜，结果回来直接替换，不需要用户再点一次。
+async function requestModelSources(model, card, { auto = false } = {}) {
+  if (!model) return { ok: false, count: 0 };
+  // 扫描重绘会把卡片整个换掉：写入前必须重新认一次「当前活着的卡片」，
+  // 否则结果落进已经脱离文档的旧节点，界面看起来就是「搜了但没显示」。
+  const liveCard = () => (card?.isConnected ? card : modelCardElement(model.name));
+  const paint = (html) => {
+    const target = liveCard()?.querySelector(".fm-sources");
+    if (target) target.innerHTML = html;
+    return target;
+  };
+  paint(`<span class="fm-source-pending">${auto
+    ? "正在自动搜索下载来源（夸克模型库优先）…"
+    : "正在获取下载项…"}</span>`);
+  // 先把「正在搜」写进缓存：查询期间若发生重绘，卡片仍能显示占位而不是空白
+  const key = sourceCacheKey(activeSignature, model.name);
+  sourceCache.set(key, { ...(sourceCache.get(key) || {}), pending: true, at: Date.now() });
+  try {
+    const data = await post("/findmodels/sources", { name: model.name, category: model.category });
+    if (data.size) {
+      model.size = data.size;
+      const sizeLabel = liveCard()?.querySelector("[data-model-size]");
+      if (sizeLabel) sizeLabel.textContent = `大小：${formatSize(data.size)}`;
+    }
+    const entry = rememberSources(model, data);
+    paint(`${officialSourceHtml(model)}${sourcesHtmlFrom(entry, model)}`);
+    return { ok: true, count: entry.candidates.length, quark: entry.quark_exact_count };
+  } catch (error) {
+    const target = paint("");
+    if (target) target.textContent = `获取下载项失败：${requestErrorText(error)}`;
+    // 失败也要摘掉 pending，否则重绘后永远停在「正在搜」
+    sourceCache.delete(sourceCacheKey(activeSignature, model.name));
+    return { ok: false, count: 0, error };
+  }
+}
+
+// 打开新工作流后自动补搜索：节点已判定缺失的模型不必再点「查找下载来源」。
+// 同一「工作流签名 + 模型名」只查一次；并发 2、单次最多 6 个，避免一次打开就打满网络。
+const AUTO_SEARCH_CONCURRENCY = 2;
+const AUTO_SEARCH_LIMIT = 6;
+const autoSearchState = { signature: "", searched: new Set(), queue: [], running: 0 };
+
+function resetAutoSearch(signature) {
+  autoSearchState.signature = signature;
+  autoSearchState.searched = new Set();
+  autoSearchState.queue = [];
+}
+
+function modelCardElement(name) {
+  if (!name) return null;
+  return [...document.querySelectorAll("#find-models-panel .fm-model-card")]
+    .find((card) => card.dataset.modelName === name) || null;
+}
+
+function autoSearchCard(model) {
+  const key = String(model?.name || "").toLowerCase();
+  if (!key || !activeSignature) return;
+  if (autoSearchState.signature !== activeSignature) resetAutoSearch(activeSignature);
+  if (autoSearchState.searched.has(key)) return;
+  autoSearchState.searched.add(key);
+  autoSearchState.queue.push({ model });
+  drainAutoSearch();
+}
+
+function drainAutoSearch() {
+  while (autoSearchState.running < AUTO_SEARCH_CONCURRENCY && autoSearchState.queue.length) {
+    const job = autoSearchState.queue.shift();
+    // 排队期间换了工作流：这份任务属于上一份画布，直接丢弃
+    if (autoSearchState.signature !== activeSignature) continue;
+    if (sourceCache.has(sourceCacheKey(activeSignature, job.model.name))) continue;
+    autoSearchState.running += 1;
+    void requestModelSources(job.model, modelCardElement(job.model.name), { auto: true })
+      .finally(() => {
+        autoSearchState.running = Math.max(0, autoSearchState.running - 1);
+        drainAutoSearch();
+      });
+  }
+}
+
+// 节点已判定缺失的模型优先自动搜；同一份结果只补一次，用户手动点按钮仍可再查。
+function autoSearchMissingModels(models) {
+  const ordered = [...(models || [])].sort(
+    (left, right) => Number(Boolean(right.official_missing)) - Number(Boolean(left.official_missing)),
+  );
+  ordered.slice(0, AUTO_SEARCH_LIMIT).forEach(autoSearchCard);
+}
+
+// 换工作流后先把上一份结论作废：重新识别期间不能继续用「已就绪」冒充当前结果。
+// 客户端就能判「这个节点现在加载不了哪个文件」：ComfyUI 校验下拉框用的就是 options.values
+// 字面比对，model_value_valid === false 即该项不在选项里。拿这份证据先把缺失模型列出来，
+// 面板一出现就有内容，不必等后端扫完本地目录与外部模型库（实测那一步 2~5 秒）。
+function provisionalMissingModels(snapshot) {
+  const byName = new Map();
+  for (const node of snapshot?.nodes || []) {
+    // 旁路 / 静音节点不影响本次运行，与后端 inactive 的口径保持一致
+    if (node.active === false) continue;
+    for (const widget of node.widgets || []) {
+      if (!widget.model_selector || widget.model_value_valid !== false) continue;
+      const name = normalizedModelValue(widget.value) || "";
+      if (!name) continue;
+      const key = name.toLowerCase();
+      // category 决定下载时落到哪个模型目录；顺手带上，来源搜索才能与扫描同时起步
+      const entry = byName.get(key) || { name, category: widget.directory || "", node_type: node.type || "", node_ids: [] };
+      if (!entry.category && widget.directory) entry.category = widget.directory;
+      if (node.id !== null && node.id !== undefined) {
+        const id = String(node.id);
+        if (!entry.node_ids.includes(id)) entry.node_ids.push(id);
+      }
+      byName.set(key, entry);
+    }
+  }
+  return [...byName.values()];
+}
+
+function provisionalListHtml(list) {
+  const rows = list.map((item) => {
+    const ids = item.node_ids.length
+      ? ` · 节点 ${item.node_ids.join("、")}`
+      : "";
+    return `
+      <article class="fm-item fm-model-card fm-missing fm-provisional-card" data-model-name="${escapeHtml(item.name)}">
+        <div class="fm-item-title"><span class="fm-status-icon">!</span><strong title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</strong></div>
+        <div class="fm-meta"><span class="fm-badge">待确认</span>${item.category ? `<span class="fm-badge">${escapeHtml(item.category)}</span>` : ""}<span>${item.node_ids.length || 1} 个引用节点${escapeHtml(ids)}</span><span>正在核对本地与外部模型库…</span></div>
+        <div class="fm-sources"><span class="fm-source-pending">正在同步查询本地模型库与外部模型库…</span></div>
+        ${locateButtonFromIds(item.node_ids) ? `<div class="fm-item-actions fm-model-actions">${locateButtonFromIds(item.node_ids)}</div>` : ""}
+      </article>`;
+  }).join("");
+  return `
+    <div class="fm-provisional-hint">
+      <strong>已定位 ${list.length} 个缺失模型，正在核对本地与外部模型库…</strong>
+      <span>列表直接来自节点自身的控件校验结果；下载来源与大小会自动补上，无需再次点击。</span>
+    </div>
+    ${rows}`;
+}
+
+function markScanPending(panel, snapshot = null, known = null) {
+  const cards = panel.querySelector(".fm-model-list");
+  if (!cards) return;
+  // known 由调用方（提示观察器）算好：那次已经拿节点控件与提示文本对过一遍，
+  // 这里再算一次只会把刚拿到的证据丢掉。
+  const provisional = known || (snapshot ? provisionalMissingModels(snapshot) : []);
+  cards.innerHTML = provisional.length
+    ? provisionalListHtml(provisional)
+    : `<div class="fm-empty fm-empty-pending"><strong>正在识别当前工作流的缺失模型…</strong><span>识别完成后会自动搜索下载来源并显示关联节点，无需手动刷新。</span></div>`;
+  panel.querySelectorAll(
+    '[data-tab-count="models"], [data-section-count="models"], [data-tab-count="nodes"], [data-section-count="nodes"]',
+  ).forEach((badge) => {
+    // 缺失模型先按客户端证据给出条数；缺失节点必须等后端判定，保持「…」
+    const isModels = badge.dataset.tabCount === "models" || badge.dataset.sectionCount === "models";
+    badge.textContent = isModels && provisional.length ? String(provisional.length) : "…";
+  });
+}
+
+// ── 「提示一出现就开始」─────────────────────────────────────────────────────
+// ComfyUI 原生「缺少所需的模型文件」提示出现的瞬间，就说明节点此刻确实加载不了这个文件 ——
+// 这是最早、最权威的触发信号，比轮询画布变化更早。这里把它当触发器：
+//   ① 0 延迟把本机就能判定的缺失模型摆到面板（不联网、不等后端）；
+//   ② 立刻发一次扫描，本地模型目录与外部模型库在同一个响应里一起回来；
+//   ③ 同时并行查这些模型的下载来源，不等扫描结束。
+// 目标：提示出现的那一刻面板已经在动，而不是停在「正在快速识别当前工作流」。
+const INSTANT_SYNC_WINDOW_MS = 1200;
+let instantSyncAt = 0;
+let instantSyncSignature = "";
+let toastObserver = null;
+let backendWarmed = false;
+
+// 首次扫描要现读 27 个模型目录、现建外部库索引（实测 2~5 秒）。页面一就绪就让后端在后台
+// 把这些索引建好，之后提示出现时的那次扫描才是「立刻有答案」。只发一次，失败不重试。
+function warmBackendCaches() {
+  if (backendWarmed) return;
+  backendWarmed = true;
+  void post("/findmodels/warm", {}).catch((error) => {
+    console.debug("[ComfyUI_FindModels] 预热索引失败（不影响使用）", error);
+  });
+}
+
+// 提示文本里点名了哪些文件：拿节点控件值逐个去对，比从文本里抠正则可靠
+//（模型名里有空格、括号、中文，正则很容易只抠到半截）。
+function modelsNamedInText(snapshot, text) {
+  const haystack = String(text || "").toLowerCase();
+  if (!haystack) return [];
+  const found = [];
+  for (const node of snapshot?.nodes || []) {
+    if (node.active === false) continue;
+    for (const widget of node.widgets || []) {
+      const value = normalizedModelValue(widget.value) || "";
+      const base = value.split(/[\\/]/).pop().toLowerCase();
+      if (!base || !haystack.includes(base)) continue;
+      found.push({
+        name: value,
+        category: widget.directory || "",
+        node_type: node.type || "",
+        node_ids: node.id === null || node.id === undefined ? [] : [String(node.id)],
+      });
+    }
+  }
+  return found;
+}
+
+function mergeProvisional(list, extra) {
+  const byName = new Map();
+  for (const item of [...(list || []), ...(extra || [])]) {
+    const key = String(item?.name || "").toLowerCase();
+    if (!key) continue;
+    const current = byName.get(key);
+    if (!current) {
+      byName.set(key, { ...item, node_ids: [...(item.node_ids || [])] });
+      continue;
+    }
+    if (!current.category && item.category) current.category = item.category;
+    for (const id of item.node_ids || []) {
+      if (!current.node_ids.includes(id)) current.node_ids.push(id);
+    }
+  }
+  return [...byName.values()];
+}
+
+function instantSyncMissing(reason, toastText = "") {
+  const panel = ensurePanel();
+  const snapshot = workflowSnapshot();
+  const signature = workflowSignature(snapshot);
+  // 画布换了：立刻认这份签名。来源缓存与自动搜索都按签名记账，
+  // 等扫描结果回来才认，就又会有一段记录属于上一份画布。
+  if (signature !== activeSignature) {
+    activeSignature = signature;
+    resetAutoSearch(signature);
+  }
+  const provisional = mergeProvisional(
+    provisionalMissingModels(snapshot),
+    reason === "toast" ? modelsNamedInText(snapshot, toastText) : [],
+  );
+  // 提示已经说缺了：即便后端还没回话，也不能让面板继续挂着上一份「未发现缺失模型」。
+  // 但如果屏幕上这份结论本来就属于当前画布、且已经覆盖了提示里点名的文件，
+  // 就不要把它退回「待确认」—— 那是倒退（第二条提示出现时最容易看到）。
+  const rendered = signature === renderedSignature && lastResult
+    ? new Set((lastResult.models || []).map((model) => String(model.name || "").toLowerCase()))
+    : null;
+  const alreadyCovered = rendered && provisional.every((model) => rendered.has(model.name.toLowerCase()));
+  if ((provisional.length && !alreadyCovered) || signature !== renderedSignature) {
+    markScanPending(panel, snapshot, provisional);
+  }
+  // 本地 + 外部在同一个请求里问清。同一份画布已有扫描在跑就直接复用，
+  // 绝不因为又来一个提示就再叠一份请求。
+  const inFlight = scanInFlight && scanInFlightSignature === signature;
+  const now = performance.now();
+  const recentlyFired = instantSyncSignature === signature
+    && now - instantSyncAt < INSTANT_SYNC_WINDOW_MS;
+  if (!inFlight && !recentlyFired) {
+    window.clearTimeout(scanTimer);
+    window.clearTimeout(enrichTimer);
+    instantSyncSignature = signature;
+    instantSyncAt = now;
+    void scan(true, { quick: true });
+  }
+  // 提示里点名的模型先并行查来源：这一步与扫描同时进行，不是等扫描结束再来
+  provisional.forEach((model) => autoSearchCard(model));
+}
+
+// 只认「缺少所需的模型文件」这一类原生提示，其它通知一概不碰。
+// 观察整棵 body 的 childList：ComfyUI 的提示是挂到 body 下的 portal，不在固定容器里。
+function startMissingToastWatch() {
+  if (typeof MutationObserver !== "function" || toastObserver) return;
+  const seen = new WeakSet();
+  const handle = (node) => {
+    if (!(node instanceof HTMLElement)) return false;
+    const text = String(node.textContent || "");
+    if (!MISSING_TOAST_PATTERN.test(text) || text.length > 400) return false;
+    if (seen.has(node)) return false;
+    seen.add(node);
+    instantSyncMissing("toast", text);
+    return true;
+  };
+  toastObserver = new MutationObserver((records) => {
+    const added = [];
+    for (const record of records) {
+      for (const node of record.addedNodes || []) {
+        if (node instanceof HTMLElement) added.push(node);
+      }
+    }
+    if (!added.length) return;
+    if (added.some(handle)) return;
+    // 提示是先挂容器、下一拍才把文字填进去的（React 分批提交）：等一帧再认一次，
+    // 否则会漏掉真提示，退化成只能等 250 毫秒的画布轮询。
+    requestAnimationFrame(() => {
+      if (added.some(handle)) return;
+      setTimeout(() => added.forEach(handle), 60);
+    });
+  });
+  toastObserver.observe(document.body, { childList: true, subtree: true });
+}
+
+// 插件把节点改指向本地文件后，ComfyUI 在加载那一刻弹的「缺少所需的模型文件」不会自己撤回，
+// 界面就成了「节点说缺失、面板说已就绪」。这里只关掉文本里确实点到这些模型的提示，其它通知不碰。
+const MISSING_TOAST_PATTERN = /缺少所需的模型文件|required model file|missing model file/i;
+function dismissStaleMissingToasts(names) {
+  const shorts = [...new Set((names || [])
+    .map((name) => String(name || "").split(/[\\/]/).pop().trim().toLowerCase())
+    .filter(Boolean))];
+  if (!shorts.length) return 0;
+  let closed = 0;
+  for (const toast of document.querySelectorAll("div[role='status'], div.pointer-events-auto")) {
+    const text = String(toast.textContent || "").toLowerCase();
+    if (!MISSING_TOAST_PATTERN.test(text)) continue;
+    if (!shorts.some((name) => text.includes(name))) continue;
+    const close = [...toast.querySelectorAll("button")].find((button) =>
+      /^(关闭|close)$/i.test(String(button.getAttribute("aria-label") || button.textContent || "").trim()));
+    if (!close) continue;
+    close.click();
+    closed += 1;
+  }
+  return closed;
 }
 
 function sourceHtml(item, model) {
@@ -1770,8 +2410,15 @@ function externalCandidatesHtml(model) {
 }
 
 function referenceText(model) {
-  const count = model.referencing_nodes?.length || (model.node_id ? 1 : 0);
-  return count ? `${count} 个引用节点` : "工作流模型元数据";
+  const references = Array.isArray(model.referencing_nodes) ? model.referencing_nodes : [];
+  const fallback = model.node_id ? [{ node_id: model.node_id, node_type: model.node_type }] : [];
+  const entries = references.length ? references : fallback;
+  const ids = [...new Set(entries.map((reference) => String(reference?.node_id ?? "")).filter(Boolean))];
+  const count = entries.length || (model.node_id ? 1 : 0);
+  if (!count) return "工作流模型元数据";
+  const shown = ids.slice(0, 4).join("、");
+  const more = ids.length > 4 ? ` +${ids.length - 4}` : "";
+  return `${count} 个引用节点${shown ? ` · 节点 ${shown}${more}` : ""}`;
 }
 
 function describeQuarkIndex(state) {
@@ -1802,15 +2449,15 @@ function modelCardHtml(model) {
       ? "改用正确写法"
       : reason === "category_mismatch" ? "指向该目录文件" : "加载本地模型";
     return `
-      <article class="fm-item fm-model-card fm-${escapeHtml(model.status || "missing")}">
+      <article class="fm-item fm-model-card fm-${escapeHtml(model.status || "missing")}" data-model-name="${escapeHtml(model.name)}">
         <div class="fm-item-title"><span class="fm-status-icon">${model.status === "missing" ? "!" : "↻"}</span><strong title="${escapeHtml(model.name)}">${escapeHtml(model.name)}</strong><button class="fm-copy-name" data-copy-model-name="${escapeHtml(model.name)}" title="复制模型名称">⧉</button></div>
         <div class="fm-meta"><span class="fm-badge">${escapeHtml(model.category || "unknown")}</span><span>${escapeHtml(model.official_missing ? "工作流总览判定缺失" : statusText(model.status))}</span><span>${referenceText(model)}</span><span data-model-size>大小：${formatSize(model.size)}</span></div>
         ${reasonText ? `<div class="fm-match">${escapeHtml(reasonText)}</div>` : ""}
         ${externalCandidatesHtml(model)}
         ${localElsewhereHtml(model)}
-        <div class="fm-sources">${officialSourceHtml(model)}</div>
+        <div class="fm-sources">${officialSourceHtml(model)}${sourcesHtmlFrom(cachedSources(model), model)}</div>
         <div class="fm-item-actions fm-model-actions">
-          ${model.node_id ? `<button data-locate-node="${escapeHtml(model.node_id)}">定位引用节点</button>` : ""}
+          ${locateReferenceButtonHtml(model)}
           ${suggestion && model.match?.auto_apply && !model.official_missing ? `<button class="fm-local-load" data-apply="${escapeHtml(model.node_id)}:${escapeHtml(model.widget)}">${escapeHtml(applyText)}</button>` : ""}
           <button data-source="${escapeHtml(model.name)}">查找下载来源</button>
         </div>
@@ -2994,14 +3641,17 @@ function ensurePanel() {
         </div>
         <div class="fm-node-list"></div>
       </section>
-      <section class="fm-block fm-pu" data-pu>
+      <section class="fm-block fm-pu" data-pu data-block-collapse>
         <header class="fm-block-head">
           <span class="fm-block-index" aria-hidden="true">2</span>
           <div class="fm-block-copy">
             <strong>插件节点更新</strong>
             <span>扫描 custom_nodes 里的 Git 插件，检查远端更新、切换版本或卸载；「卸载」会把整个插件目录从磁盘上删掉（含 .git / 配置 / 缓存），不可恢复，只能重装</span>
           </div>
-          <span class="fm-pu-chip" data-pu-chip>尚未扫描</span>
+          <span class="fm-block-aside">
+            <span class="fm-pu-chip" data-pu-chip>尚未扫描</span>
+            <span class="fm-block-chevron" aria-hidden="true"></span>
+          </span>
         </header>
         <div class="fm-pu-toolbar">
           <div class="fm-pu-search">
@@ -3060,14 +3710,17 @@ function ensurePanel() {
           <span class="fm-pu-git" data-pu-git></span>
         </div>
       </section>
-      <section class="fm-block fm-mk" data-mk aria-label="官方插件市场">
+      <section class="fm-block fm-mk" data-mk aria-label="官方插件市场" data-block-collapse>
         <header class="fm-block-head">
           <span class="fm-block-index" aria-hidden="true">3</span>
           <div class="fm-block-copy">
             <strong>官方插件市场</strong>
             <span>ComfyUI-Manager 官方索引里的全部插件：按插件名 / 作者 / 简介检索，勾选后直接装进 custom_nodes</span>
           </div>
-          <span class="fm-mk-chip" data-mk-chip>尚未读取索引</span>
+          <span class="fm-block-aside">
+            <span class="fm-mk-chip" data-mk-chip>尚未读取索引</span>
+            <span class="fm-block-chevron" aria-hidden="true"></span>
+          </span>
         </header>
         <div class="fm-mk-shell" data-mk-shell>
           <div class="fm-mk-toolbar">
@@ -3113,14 +3766,17 @@ function ensurePanel() {
           </div>
         </div>
       </section>
-      <section class="fm-wf fm-block" data-wf>
+      <section class="fm-wf fm-block" data-wf data-block-collapse>
         <header class="fm-wf-head fm-block-head">
           <span class="fm-block-index" aria-hidden="true">4</span>
           <div class="fm-wf-head-copy fm-block-copy">
             <strong>工作流识别安装</strong>
             <span>选一个已保存的工作流文件，识别它缺失的插件并批量安装；不读也不动当前画布</span>
           </div>
-          <span class="fm-wf-chip" data-wf-chip>未选择工作流</span>
+          <span class="fm-block-aside">
+            <span class="fm-wf-chip" data-wf-chip>未选择工作流</span>
+            <span class="fm-block-chevron" aria-hidden="true"></span>
+          </span>
         </header>
         <div class="fm-wf-grid">
           <div class="fm-wf-pane">
@@ -3264,23 +3920,29 @@ function ensurePanel() {
         <p class="fm-quark-auth-feedback" data-quark-auth-feedback hidden></p>
       </section>
 
-      <section class="fm-quark-libs">
-        <div class="fm-quark-auth-head">
+      <section class="fm-quark-libs" data-quark-libs>
+        <button type="button" class="fm-quark-auth-head fm-quark-libs-head" data-quark-libs-toggle
+                aria-expanded="true" aria-controls="fm-quark-libs-body" title="收起模型库链接列表">
           <strong><b class="fm-quark-step-no">2</b>模型库链接</strong>
-          <span class="fm-quark-auth-scope" data-quark-count>读取中…</span>
+          <span class="fm-quark-libs-meta">
+            <span class="fm-quark-auth-scope" data-quark-count>读取中…</span>
+            <span class="fm-quark-libs-chevron" aria-hidden="true"></span>
+          </span>
+        </button>
+        <div class="fm-quark-libs-body" data-quark-libs-body id="fm-quark-libs-body">
+          <div class="fm-quark-libraries" data-quark-libraries><span>正在读取分享库…</span></div>
+          <p class="fm-quark-lib-check" data-quark-lib-check hidden></p>
+          <div class="fm-quark-lib-add">
+            <input data-quark-lib-url type="url" spellcheck="false" autocomplete="off" placeholder="https://pan.quark.cn/s/xxxxxxxx">
+            <input data-quark-lib-name type="text" autocomplete="off" placeholder="备注名（可选）">
+          </div>
+          <div class="fm-quark-input-actions">
+            <button class="fm-primary" data-action="add-quark-library">添加链接</button>
+            <button data-action="check-quark-libraries">检测全部链接</button>
+            <button data-action="reset-quark-libraries" title="清空本机保存的模型库列表（不会删除网盘里的文件）">清空列表</button>
+          </div>
+          <p class="fm-quark-lib-feedback" data-quark-lib-feedback hidden></p>
         </div>
-        <div class="fm-quark-libraries" data-quark-libraries><span>正在读取分享库…</span></div>
-        <p class="fm-quark-lib-check" data-quark-lib-check hidden></p>
-        <div class="fm-quark-lib-add">
-          <input data-quark-lib-url type="url" spellcheck="false" autocomplete="off" placeholder="https://pan.quark.cn/s/xxxxxxxx">
-          <input data-quark-lib-name type="text" autocomplete="off" placeholder="备注名（可选）">
-        </div>
-        <div class="fm-quark-input-actions">
-          <button class="fm-primary" data-action="add-quark-library">添加链接</button>
-          <button data-action="check-quark-libraries">检测全部链接</button>
-          <button data-action="reset-quark-libraries" title="清空本机保存的模型库列表（不会删除网盘里的文件）">清空列表</button>
-        </div>
-        <p class="fm-quark-lib-feedback" data-quark-lib-feedback hidden></p>
       </section>
       <div class="fm-quark-index">
         <span data-quark-index-status>模型库索引状态读取中…</span>
@@ -3640,6 +4302,252 @@ function ensurePanel() {
     if (libNeedsPwdOf(library)) return "need";
     return state.kind === "set" ? "verified" : "";
   };
+  // ── 「模型库链接」折叠 ───────────────────────────────────────────────
+  // 收起只隐藏内容本体：标题、数量胶囊、箭头仍然可见，本身就是“简洁入口”。
+  // 选择存 localStorage，下次打开面板沿用；默认展开——用户刚加的链接必须看得见。
+  const QUARK_LIBS_COLLAPSED_KEY = "fm-quark-libs-collapsed";
+  const quarkLibsCollapsed = () => {
+    try {
+      return window.localStorage.getItem(QUARK_LIBS_COLLAPSED_KEY) === "1";
+    } catch (error) {
+      return false; // 隐私模式 / 禁用存储时 localStorage 会抛错，按展开处理
+    }
+  };
+  const setQuarkLibsCollapsed = (collapsed) => {
+    const section = panel.querySelector("[data-quark-libs]");
+    const toggle = panel.querySelector("[data-quark-libs-toggle]");
+    if (!section || !toggle) return;
+    section.classList.toggle("is-collapsed", !!collapsed);
+    toggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    toggle.title = collapsed ? "展开模型库链接列表" : "收起模型库链接列表";
+    try {
+      window.localStorage.setItem(QUARK_LIBS_COLLAPSED_KEY, collapsed ? "1" : "0");
+    } catch (error) {
+      // 存不下就只在本次会话生效，不影响功能
+    }
+  };
+  // ── 列表拖拽排序 ──────────────────────────────────────────────────────
+  // 只做纵向排序：按住行本体（按钮 / 链接 / 输入框除外）上下拖，松手后按新顺序落盘并重新编号。
+  // 拖动时三件事必须同时成立，否则用户分不清“拖起来了没有”：
+  //   ① 原位置留一个虚线占位框 —— 来源和落点都看得见；
+  //   ② 指针下方跟一块浮层 —— 跟手、抬升、加深阴影；
+  //   ③ 占位框随指针跨过行中线而移动 —— 目标位置实时可见，顶部/底部自然也到得了。
+  const LIB_DRAG_IGNORE = "button, a, input, textarea, select, label, [data-quark-pwd-editor]";
+  const LIB_DRAG_THRESHOLD = 4;
+  // busy 期间拒绝新的拖拽：上一次顺序还在落盘时再拖，目标下标会算在旧列表上
+  const quarkOrder = { busy: false, drag: null };
+  // 先按目标顺序重画（编号立刻跟着变）再落盘；失败就用快照回滚，不留“看起来成功”的假象
+  const moveQuarkLibrary = async (shareId, to, snapshot) => {
+    // 上一次顺序还没落盘时不要再动：目标下标是按旧列表算的，序号会和真实顺序打架。
+    // 排序只有一个入口（拖动），落盘守卫也只在这里，不另写一份。
+    if (quarkOrder.busy) return null;
+    const base = Array.isArray(snapshot?.libraries) ? snapshot.libraries : [];
+    const from = base.findIndex((item) => item.share_id === shareId);
+    if (from < 0 || from === to) return null;
+    const reordered = base.slice();
+    reordered.splice(to, 0, reordered.splice(from, 1)[0]);
+    quarkOrder.busy = true;
+    renderQuarkLibraries({ ...snapshot, libraries: reordered });
+    try {
+      const result = await post("/findmodels/quark-libraries", { op: "move", share_id: shareId, to });
+      renderQuarkLibraries(result);
+      if (result?.ok === false) {
+        setLibFeedback("err", result.message || "顺序没能保存，已按服务端返回的顺序显示。");
+        return null;
+      }
+      const indexStatus = panel.querySelector("[data-quark-index-status]");
+      if (indexStatus) {
+        indexStatus.textContent = "模型库顺序已更新：索引会在下次查询时按新顺序重建（约 40 秒）。";
+      }
+      setLibFeedback("ok", result?.message || "顺序已更新。");
+      return result;
+    } catch (error) {
+      renderQuarkLibraries(snapshot);
+      setLibFeedback("err", `保存顺序失败，已恢复原顺序：${requestErrorText(error)}`);
+      return null;
+    } finally {
+      quarkOrder.busy = false;
+    }
+  };
+  const bindQuarkLibraryDrag = (box) => {
+    const rows = [...box.querySelectorAll("[data-quark-lib-row]")];
+    // 只有一条时没有可交换的目标：不把整行变成抓手，免得多出一个点了没用的交互
+    if (rows.length < 2) return;
+    const placeholderIndex = (drag) => {
+      // 必须排除被隐藏的原行：它还在 DOM 里（display:none），会把它后面的下标整体顶高一格，
+      // 向下拖时会算成“多挪一位”（实测 1→5 落到第 6 位）。
+      const items = [...box.children].filter(
+        (el) => el === drag.placeholder
+          || (el.matches("[data-quark-lib-row]") && el !== drag.row)
+      );
+      return items.indexOf(drag.placeholder);
+    };
+    // 指针越过某行的中线 = 要插到它前面；没有任何行在指针下方 = 放到最后
+    const movePlaceholder = (drag, y) => {
+      const placeholder = drag.placeholder;
+      let before = null;
+      for (const row of box.querySelectorAll("[data-quark-lib-row]")) {
+        if (row === drag.row) continue;
+        const rect = row.getBoundingClientRect();
+        if (y < rect.top + rect.height / 2) {
+          before = row;
+          break;
+        }
+      }
+      if (before) {
+        if (placeholder.nextElementSibling !== before) box.insertBefore(placeholder, before);
+      } else if (placeholder.nextElementSibling) {
+        box.appendChild(placeholder);
+      }
+    };
+    const startVisual = (drag, event) => {
+      drag.moved = true;
+      const rect = drag.rect;
+      const placeholder = document.createElement("div");
+      placeholder.className = "fm-quark-drag-placeholder";
+      placeholder.style.height = `${Math.round(rect.height)}px`;
+      drag.row.parentNode.insertBefore(placeholder, drag.row);
+      // 浮层必须是「隐藏之前」的克隆：先加 .is-drag-origin 再克隆，克隆出来的浮层
+      // 会带着 display:none，等于拖了个看不见的东西（实测高度 0）。
+      const ghost = drag.row.cloneNode(true);
+      ghost.classList.add("fm-quark-drag-ghost");
+      ghost.removeAttribute("data-quark-lib-row");
+      ghost.removeAttribute("title");
+      drag.row.classList.add("is-drag-origin");
+      ghost.style.position = "fixed";
+      ghost.style.left = `${Math.round(rect.left)}px`;
+      ghost.style.top = `${Math.round(rect.top)}px`;
+      ghost.style.width = `${Math.round(rect.width)}px`;
+      ghost.style.height = `${Math.round(rect.height)}px`;
+      ghost.style.margin = "0";
+      ghost.style.zIndex = "1002";
+      ghost.style.pointerEvents = "none";
+      ghost.style.boxSizing = "border-box";
+      ghost.style.font = "13px/1.45 Inter, ui-sans-serif, system-ui, sans-serif";
+      document.body.appendChild(ghost);
+      document.body.classList.add("fm-quark-dragging");
+      drag.ghost = ghost;
+      drag.placeholder = placeholder;
+      drag.offsetY = event.clientY - rect.top;
+    };
+    const cleanup = (drag) => {
+      window.removeEventListener("pointermove", drag.onMove);
+      window.removeEventListener("pointerup", drag.onUp);
+      window.removeEventListener("pointercancel", drag.onCancel);
+      window.removeEventListener("keydown", drag.onKey);
+      window.removeEventListener("blur", drag.onBlur);
+      drag.ghost?.remove();
+      drag.placeholder?.remove();
+      drag.row.classList.remove("is-drag-origin");
+      document.body.classList.remove("fm-quark-dragging");
+      quarkOrder.drag = null;
+    };
+    const onMove = (event) => {
+      const drag = quarkOrder.drag;
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      // 4px 阈值：点一下、或者想选中链接文字时不该被当成拖拽
+      if (!drag.moved) {
+        if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < LIB_DRAG_THRESHOLD) return;
+        startVisual(drag, event);
+      }
+      if (event.cancelable) event.preventDefault();
+      drag.lastX = event.clientX;
+      drag.lastY = event.clientY;
+      // 浮层跟着指针，但上下各留 6px 余量，不让它飘到列表外看不见
+      const boxRect = box.getBoundingClientRect();
+      const top = Math.max(
+        boxRect.top - 6,
+        Math.min(event.clientY - drag.offsetY, boxRect.bottom - drag.rect.height + 6)
+      );
+      drag.ghost.style.top = `${Math.round(top)}px`;
+      movePlaceholder(drag, event.clientY);
+    };
+    const finish = (drag, commit) => {
+      const shareId = drag.shareId;
+      const from = drag.from;
+      const snapshot = quarkPwd.last;
+      const to = drag.placeholder ? placeholderIndex(drag) : from;
+      // 无效放置：指针已经离开列表（拖到面板外、或其他区域），按取消处理，绝不瞎猜一个位置
+      const boxRect = box.getBoundingClientRect();
+      const inside = drag.lastY >= boxRect.top && drag.lastY <= boxRect.bottom
+        && drag.lastX >= boxRect.left && drag.lastX <= boxRect.right;
+      const moved = drag.moved;
+      cleanup(drag);
+      if (!moved) return; // 只是点了一下，什么都不做
+      if (!commit || !inside) {
+        setLibFeedback("warn", "已取消：请把条目拖到列表范围内再松手，顺序没有变化。");
+        return;
+      }
+      if (to === from) return; // 拖回原位：顺序没变，不发请求也不提示
+      void moveQuarkLibrary(shareId, to, snapshot);
+    };
+    const onUp = (event) => {
+      const drag = quarkOrder.drag;
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      finish(drag, true);
+    };
+    const onCancel = (event) => {
+      const drag = quarkOrder.drag;
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      cleanup(drag); // 系统抢走指针（切窗口 / 触控取消）：静默还原，不发请求
+    };
+    const onKey = (event) => {
+      const drag = quarkOrder.drag;
+      if (!drag || event.key !== "Escape") return;
+      event.preventDefault();
+      cleanup(drag);
+      setLibFeedback(null);
+    };
+    // 在窗口外松手时 pointerup 可能回不来：切窗口/失焦一律按取消处理，
+    // 否则 quarkOrder.drag 一直占着，列表看起来就“卡住不动”了。
+    const onBlur = () => {
+      const drag = quarkOrder.drag;
+      if (!drag) return;
+      cleanup(drag);
+    };
+    rows.forEach((row) => {
+      row.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0) return; // 只响应鼠标左键
+        if (event.target.closest(LIB_DRAG_IGNORE)) return; // 按钮 / 链接 / 输入框保持原行为
+        if (quarkOrder.drag) {
+          // 上一次拖拽没收到 pointerup（窗口外松手）：先清掉再开始新的，避免永久卡住
+          cleanup(quarkOrder.drag);
+        }
+        if (quarkOrder.busy) {
+          setLibFeedback("warn", "正在保存上一条的顺序，请稍候再拖。");
+          return;
+        }
+        const rect = row.getBoundingClientRect();
+        const drag = {
+          row,
+          pointerId: event.pointerId,
+          startX: event.clientX,
+          startY: event.clientY,
+          lastX: event.clientX,
+          lastY: event.clientY,
+          rect,
+          offsetY: event.clientY - rect.top,
+          from: Number(row.dataset.quarkLibIndex || 0),
+          shareId: row.dataset.quarkLibRow || "",
+          moved: false,
+          ghost: null,
+          placeholder: null,
+        };
+        drag.onMove = onMove;
+        drag.onUp = onUp;
+        drag.onCancel = onCancel;
+        drag.onKey = onKey;
+        drag.onBlur = onBlur;
+        quarkOrder.drag = drag;
+        // 监听挂 window：拖动中行会被隐藏、占位框会来回挪，挂在行上会丢事件
+        window.addEventListener("pointermove", onMove, { passive: false });
+        window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onCancel);
+        window.addEventListener("keydown", onKey);
+        window.addEventListener("blur", onBlur);
+      });
+    });
+  };
   const renderQuarkLibraries = (result) => {
     const box = panel.querySelector("[data-quark-libraries]");
     if (!box) return;
@@ -3717,19 +4625,26 @@ function ensurePanel() {
           <span class="fm-quark-pwd-note">保存时联网校验一次，之后每次启动也会校验；码只存在本机，不写日志。</span>
         </div>`
         : "";
+      // 序号是位置的函数，不是记录自己的属性：每次重绘都按当前下标重新给，
+      // 所以拖动 / 删除之后编号自然连成 1..N，不需要另存一份序号。
+      // 排序只有拖动一个入口（不再有 ↑↓ 按钮）：只有一条时不给抓手，否则点了没有任何反应。
+      const draggable = libraries.length > 1;
+      const handle = draggable ? '<span class="fm-quark-lib-handle" aria-hidden="true"></span>' : "";
       return `
-      <div class="fm-quark-library">
+      <div class="fm-quark-library"${draggable
+        ? ` data-quark-lib-row="${escapeHtml(library.share_id || "")}" data-quark-lib-index="${index}"`
+          + ` title="按住行首抓手（或这一行）上下拖动可调整顺序；按钮和链接不受影响"`
+        : ""}>
         <div class="fm-quark-library-info">
           <div class="fm-quark-library-head">
+            ${handle}
             <span class="fm-quark-lib-index">${index + 1}</span>
             <strong>${escapeHtml(library.name)}</strong>
-            <div class="fm-quark-lib-state">
-              <span class="${statusClass}" data-quark-lib-status title="${escapeHtml(statusTitle)}">${statusText}</span>
-              <div class="fm-quark-lib-ops">
-                <button class="fm-quark-open" data-quark-browse="${escapeHtml(library.url)}" data-quark-share="${escapeHtml(library.share_id || "")}" title="在新窗口打开${escapeHtml(library.name)}（已保存提取码时会自动带上）">打开 ↗</button>
-                ${showPwd ? `<button class="fm-quark-pwd${pwdClass}" data-quark-pwd="${escapeHtml(library.share_id || "")}" title="${escapeHtml(pwdTitle)}">${pwdLabel}</button>` : ""}
-                <button class="fm-quark-lib-remove" data-quark-lib-remove="${escapeHtml(library.share_id || "")}" title="从列表移除（不会删除网盘里的文件）">删除</button>
-              </div>
+            <span class="${statusClass}" data-quark-lib-status title="${escapeHtml(statusTitle)}">${statusText}</span>
+            <div class="fm-quark-lib-ops">
+              ${showPwd ? `<button class="fm-quark-pwd${pwdClass}" data-quark-pwd="${escapeHtml(library.share_id || "")}" title="${escapeHtml(pwdTitle)}">${pwdLabel}</button>` : ""}
+              <button class="fm-quark-open" data-quark-browse="${escapeHtml(library.url)}" data-quark-share="${escapeHtml(library.share_id || "")}" title="在新窗口打开${escapeHtml(library.name)}（已保存提取码时会自动带上）">打开 ↗</button>
+              <button class="fm-quark-lib-remove" data-quark-lib-remove="${escapeHtml(library.share_id || "")}" title="从列表移除（不会删除网盘里的文件）">删除</button>
             </div>
           </div>
           <a href="${escapeHtml(library.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(library.url)}</a>
@@ -3834,6 +4749,8 @@ function ensurePanel() {
         };
       }
     }
+    // 每次重绘都要重新绑定：行是 innerHTML 重建的，旧的监听跟着旧节点一起没了
+    bindQuarkLibraryDrag(box);
   };
   const updateQuarkLibrary = async (payload) => {
     setLibFeedback(null);
@@ -3926,6 +4843,48 @@ function ensurePanel() {
       return null;
     }
   };
+  // 折叠开关：整个标题行可点，键盘 Enter / Space 也可用（原生 button 行为）
+  const quarkLibsToggle = panel.querySelector("[data-quark-libs-toggle]");
+  if (quarkLibsToggle) {
+    quarkLibsToggle.onclick = () => {
+      const section = panel.querySelector("[data-quark-libs]");
+      setQuarkLibsCollapsed(!section?.classList.contains("is-collapsed"));
+    };
+    setQuarkLibsCollapsed(quarkLibsCollapsed());
+  }
+  // ── 板块折叠（第 2 / 3 / 4 项） ─────────────────────────────────────────
+  // 判据只有一个：section 上的 `.is-collapsed`；写入口只有 `setBlockCollapsed()`。
+  // 折叠靠 CSS 隐藏标题行的同级兄弟（`> :not(.fm-block-head)`），DOM 不搬动，所以
+  // 展开态与改造前逐像素一致，第 1 项不在 `[data-block-collapse]` 里、完全不受影响。
+  // 默认收起：初次加载就把这三块合上——面板一进来先看到「缺什么」这一条结论，
+  // 需要细节再展开；展开后的版式、交互与改造前完全一致。
+  // 不做持久化：每次打开面板都回到「收起」，不记上一次的展开状态。
+  const setBlockCollapsed = (block, collapsed) => {
+    if (!block) return false;
+    block.classList.toggle("is-collapsed", !!collapsed);
+    const head = block.querySelector(":scope > .fm-block-head");
+    if (head) {
+      head.setAttribute("aria-expanded", collapsed ? "false" : "true");
+      head.title = collapsed ? "点击展开这个板块" : "点击收起这个板块";
+    }
+    return !!collapsed;
+  };
+  panel.querySelectorAll("[data-block-collapse]").forEach((block) => {
+    const head = block.querySelector(":scope > .fm-block-head");
+    if (!head) return;
+    // 标题行本身不是原生 button（块 2 的标题行里有胶囊、块 1 里还有主按钮），
+    // 所以自己挂 role / tabindex，键盘 Enter / Space 与鼠标点击等价。
+    head.setAttribute("role", "button");
+    head.tabIndex = 0;
+    const toggle = () => setBlockCollapsed(block, !block.classList.contains("is-collapsed"));
+    head.addEventListener("click", toggle);
+    head.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      toggle();
+    });
+    setBlockCollapsed(block, true);
+  });
   loadQuarkAuth();
   syncNodeToolbar(panel);
   // 已安装插件清单只读文件系统，进面板先拉一次；拿到后如果开关已经勾着就重绘列表
@@ -4526,9 +5485,14 @@ function ensurePanel() {
 
     const locateButton = event.target.closest("[data-locate-node]");
     if (locateButton) {
-      if (!locateNode(locateButton.dataset.locateNode)) {
-        panel.querySelector(".fm-summary").textContent = "无法定位节点，节点可能已被删除。";
-      }
+      const packed = String(locateButton.dataset.locateNodes || "")
+        .split(",")
+        .map((item) => item.trim())
+        .filter(Boolean);
+      const ids = packed.length ? packed : [String(locateButton.dataset.locateNode || "")];
+      const outcome = locateReferenceNode(ids, locateButton);
+      const summary = panel.querySelector(".fm-summary");
+      if (summary && outcome.message) summary.textContent = outcome.message;
       return;
     }
 
@@ -4706,33 +5670,8 @@ function ensurePanel() {
       sourceButton.disabled = true;
       sourceButton.textContent = "正在获取下载项…";
       const model = lastResult?.models?.find((item) => item.name === sourceButton.dataset.source);
-      const target = sourceButton.closest(".fm-item").querySelector(".fm-sources");
       try {
-        const data = await post("/findmodels/sources", {
-          name: sourceButton.dataset.source,
-          category: model.category,
-        });
-        if (data.size) {
-          model.size = data.size;
-          const sizeLabel = sourceButton.closest(".fm-item").querySelector("[data-model-size]");
-          if (sizeLabel) sizeLabel.textContent = `大小：${formatSize(data.size)}`;
-        }
-        const links = data.candidates.map((item) => sourceHtml(item, model)).join("");
-        const searches = data.search_urls
-          ? `<div class="fm-node-actions"><a href="${escapeHtml(data.search_urls.huggingface)}" target="_blank" rel="noopener noreferrer">Hugging Face 搜索</a><a href="${escapeHtml(data.search_urls.civitai)}" target="_blank" rel="noopener noreferrer">Civitai 搜索</a></div>`
-          : "";
-        const quarkWarning = data.quark_error
-          ? `<span class="fm-candidate-warning" title="${escapeHtml(data.quark_error)}">夸克模型库本次查询失败：${escapeHtml(data.quark_error)}</span>`
-          : "";
-        // 夸克库有同名文件时它排在第一位：经夸克客户端下载最快，后面的 Hugging Face / Civitai 只是备用
-        const quarkFirst = Number(data.quark_exact_count) > 0
-          ? `<div class="fm-local-ready fm-quark-first"><strong>✓ 夸克模型库有 ${Number(data.quark_exact_count)} 个同名文件，已排在最前</strong><span>请点第一个“用夸克客户端下载”（速度最快）。下面的 Hugging Face / Civitai 是境外直链，速度慢，仅在夸克库没有时使用。</span></div>`
-          : "";
-        target.innerHTML = links
-          ? `${quarkFirst}${data.exact_count ? "" : '<span class="fm-candidate-warning">未找到完全同名文件，以下为高置信相似候选，需人工核对。</span>'}${quarkWarning}${links}${searches}`
-          : `${quarkWarning}<span>未找到完全同名或高置信候选。</span>${searches}`;
-      } catch (error) {
-        target.textContent = `获取下载项失败：${requestErrorText(error)}`;
+        if (model) await requestModelSources(model, sourceButton.closest(".fm-item"));
       } finally {
         sourceButton.disabled = false;
         sourceButton.textContent = "查找下载来源";
@@ -5096,6 +6035,13 @@ function render(result) {
     // 只对服务端刚返回的结果执行一次自动改指向；列表刷新时的重复渲染不再触发
     result.relinkHandled = true;
     relinkConfirmedLocalModels([...localReady, ...(result.local_relink || [])]).then((outcome) => {
+      // 改指向成功后节点已经能加载，加载那一刻弹的「缺少所需的模型文件」就成了错的旧状态。
+      // 原生提示是加载后一两秒才挂上去的，补两次重试，否则会漏在同一帧前后。
+      if (outcome.names?.length) {
+        dismissStaleMissingToasts(outcome.names);
+        window.setTimeout(() => dismissStaleMissingToasts(outcome.names), 1200);
+        window.setTimeout(() => dismissStaleMissingToasts(outcome.names), 2600);
+      }
       const status = panel.querySelector("[data-relink-status]");
       if (!status) return;
       if (outcome.relinked) {
@@ -5116,6 +6062,8 @@ function render(result) {
     : `${hiddenInstalledHtml}<div class="fm-empty"><strong>未发现缺失节点</strong><span>当前工作流节点均已注册</span></div>`;
   // 快速扫描不联网；等富化扫描带回候选后再按需补查，避免同一次打开重复打 GitHub 额度
   if (!result.quick) void autoFillNodeCandidates(missingNodePackages, missingNodeCandidates);
+  // 模型来源搜索不再等用户点「查找下载来源」：识别出缺失就开始查，卡片自己长出夸克候选
+  autoSearchMissingModels(result.models);
   syncNodeToolbar(panel);
   applyInstallLabels();
   panel.querySelectorAll("[data-apply]").forEach((button) => {
@@ -5133,7 +6081,15 @@ async function scan(quiet = false, { quick = false, fresh = false, timeoutMs = R
   const panel = ensurePanel();
   const snapshot = workflowSnapshot();
   const signature = workflowSignature(snapshot);
+  // 同一份画布已经有一次扫描在跑：直接复用那次的结果。面板每开一次、按钮每点一次
+  // 都会走到这里，没有这道去重就是一次点击叠一个请求（后端每次要扫本地 + 外部库）。
+  // 显式「重新扫描」（fresh）必须放行，它本来就是要重算。
+  if (!fresh && scanInFlight && scanInFlightSignature === signature) return;
   const requestId = ++scanRequestId;
+  // 换了工作流（或首次识别）：上一份结论立刻作废。否则重新识别的 1~2 秒里界面仍写着
+  // 「未发现缺失模型」，与节点上的红框 / 缺失提示正相反 —— 这正是「面板不跟着节点走」的观感来源。
+  // 顺手把客户端已经能判定的缺失模型先列出来，面板一出现就有内容。
+  if (signature !== renderedSignature) markScanPending(panel, snapshot);
   updateToolbarButton(null, "扫描中");
   const scanStatus = panel.querySelector("[data-scan-status]");
   if (scanStatus) {
@@ -5143,14 +6099,27 @@ async function scan(quiet = false, { quick = false, fresh = false, timeoutMs = R
   }
   if (!quiet && !lastResult) panel.querySelector(".fm-summary").textContent = "正在扫描…";
   scanInFlight = true;
+  scanInFlightSignature = signature;
   try {
     const result = await post("/findmodels/scan", { ...snapshot, quick, fresh }, { timeoutMs });
-    if (requestId !== scanRequestId || signature !== workflowSignature(workflowSnapshot())) {
-      // 结果已经过期：设置页若还在等这次结果，必须收尾，否则会一直停在“正在扫描…”
-      if (requestId === scanRequestId) failLocalScan(panel, "工作流在扫描期间发生变化，本次结果已丢弃，请重试。");
+    const currentSignature = workflowSignature(workflowSnapshot());
+    if (signature !== currentSignature) {
+      // 画布在扫描期间又变了（改指向、节点补齐都会触发）：这份结果作废，必须立刻按新画布补一次。
+      // 以前这里直接 return，界面就永远停在「正在快速识别当前工作流…」。
+      // 多排的那次会被 scan() 自己的「同签名只跑一份」挡掉，不会多打请求。
+      scheduleScan(40, true);
       return;
     }
+    // 同签名下有更新的一次在跑：让它收尾，这次不重复渲染
+    if (requestId !== scanRequestId) return;
+    // 先认这份签名再渲染：卡片取来源缓存、自动搜索的「查过没查过」都按签名区分，
+    // 顺序反了会把刚排上队的任务当成上一份画布的残留丢掉。
+    if (signature !== activeSignature) {
+      activeSignature = signature;
+      resetAutoSearch(signature);
+    }
     render(result);
+    renderedSignature = signature;
     // 标记这批结果是不是“显式重新扫描”来的，并记下对应的工作流签名
     localScanState = { ...localScanState, source: fresh ? "fresh" : "quick", signature };
     if (quick) scheduleEnrichedScan();
@@ -5160,9 +6129,20 @@ async function scan(quiet = false, { quick = false, fresh = false, timeoutMs = R
     if (requestId !== scanRequestId) return;
     updateToolbarButton(null, "扫描失败");
     if (scanStatus) scanStatus.textContent = `扫描失败：${requestErrorText(error)}`;
+    // 刚才是「识别中」占位：失败要说出失败，不能一直转着让人以为还在算
+    const pendingList = panel.querySelector(".fm-model-list .fm-empty-pending");
+    if (pendingList) {
+      panel.querySelector(".fm-model-list").innerHTML =
+        `<div class="fm-empty"><strong>识别当前工作流失败</strong><span>${escapeHtml(requestErrorText(error))}，点「重新扫描」重试。</span></div>`;
+      const count = lastResult?.models?.length ?? 0;
+      panel.querySelectorAll('[data-tab-count="models"], [data-section-count="models"]').forEach((badge) => {
+        badge.textContent = count;
+      });
+    }
     failLocalScan(panel, `${requestErrorText(error)}`);
   } finally {
     scanInFlight = false;
+    scanInFlightSignature = "";
   }
 }
 
@@ -5246,11 +6226,15 @@ function mountToolbarButton() {
   }
   existing.onclick = async () => {
     const panel = ensurePanel();
-    if (panel.classList.contains("open")) {
-      scan(true, { quick: true });
-      return;
-    }
-    await openDockedPanel(panel);
+    const wasOpen = panel.classList.contains("open");
+    if (!wasOpen) await openDockedPanel(panel);
+    // 打开面板这一步本身不该再等：这份画布的结论已经在屏幕上时直接返回；
+    // 正在扫描时先把客户端能判定的缺失模型列出来（面板是同一个 DOM，重绘即可），
+    // 只有「没有结论、也没在扫」才真的发一次请求 —— scan() 内部还会再去一次重。
+    const snapshot = workflowSnapshot();
+    const signature = workflowSignature(snapshot);
+    if (!wasOpen && renderedSignature !== signature) markScanPending(panel, snapshot);
+    if (renderedSignature === signature && lastResult) return;
     scan(true, { quick: true });
   };
 
@@ -6073,7 +7057,8 @@ function puRender(panel) {
       const url = String(plugin.url || "");
       const nodeCount = Number(plugin.node_count) || (plugin.nodes || []).length;
       const nodeNote = nodeCount
-        ? `节点 ${nodeCount} 个：${(plugin.nodes || []).slice(0, 8).join("、")}${nodeCount > 8 ? " 等" : ""}`
+        ? `节点 ${nodeCount} 个：${(plugin.nodes || []).slice(0, MARKET_NODE_LIMIT).join("、")}`
+          + `${nodeCount > MARKET_NODE_LIMIT ? " 等" : ""}`
         : "";
       const detail = puState.dataMode
         ? `<em>${escapeHtml(plugin.directory || "")}${plugin.branch ? ` · ${escapeHtml(plugin.branch)}` : ""}${plugin.requirements ? " · requirements" : ""}${nodeCount ? ` · ${nodeCount} 节点` : ""}${plugin.self ? " · 自身" : ""}</em>`
@@ -6993,11 +7978,14 @@ app.registerExtension({
     watchTopToolbar();
     startDownloadMonitor();
     startWorkflowMonitor();
+    // 先把后端索引焐热，再挂上原生缺失提示的观察器：提示一出现就能立刻有答案
+    warmBackendCaches();
+    startMissingToastWatch();
     scheduleScan(0, true);
   },
   async afterConfigureGraph() {
-    scanRequestId += 1;
     resolvedNodePackages.clear();
-    scheduleScan(0, true);
+    // 打开/切换工作流是「现在就要结论」的时刻：不等 250 毫秒轮询，立刻识别并同步查本地 + 外部
+    instantSyncMissing("graph");
   },
 });

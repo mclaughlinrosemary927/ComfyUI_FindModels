@@ -1387,7 +1387,6 @@ def start_job(
         raise ValueError(f"不支持的任务类型：{kind}")
     options = dict(options or {})
     root = _comfy_root(folder_paths_module)
-    custom_nodes = root / "custom_nodes"
     entries: list[dict[str, Any]] = []
     for name in directory_names:
         directory = resolve_plugin_dir(folder_paths_module, name)
