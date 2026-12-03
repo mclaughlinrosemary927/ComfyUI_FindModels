@@ -103,6 +103,56 @@ def tearDownModule():
     shutil.rmtree(_AUTH_HOME, ignore_errors=True)
 
 
+class FastIndexWarmupTests(unittest.TestCase):
+    """扫描要「提示一出现就有答案」：模型目录列表与外部索引不能每次都从头读（1.57.0）。
+
+    锁住三条：
+    1. custom_nodes 这类插件源码目录不算模型目录，读它纯属浪费（本机 4.4 万文件）；
+    2. 外部库的分类映射一轮只构造一次，绝不放进逐文件的内层循环；
+    3. /findmodels/warm 存在且可重复调用，同一时间只跑一份。
+    """
+
+    def test_plugin_source_folder_is_not_a_model_category(self):
+        self.assertIn("custom_nodes", fm_module.LISTING_SKIP_CATEGORIES)
+        # 连 folder_paths 都不该问：一旦去问，就是 4.4 万个文件
+        with patch.object(folder_paths, "get_filename_list", side_effect=AssertionError("不应读取")):
+            listing = fm_module._memoized_filename_list()
+            self.assertEqual(listing("custom_nodes"), [])
+            self.assertEqual(listing("custom_nodes"), [])
+
+    def test_category_name_map_is_built_once_per_index(self):
+        import inspect
+
+        source = inspect.getsource(fm_module._external_model_index)
+        # 映射在循环外构造：放进 for 里就退化成「每个文件几十次 Path.resolve」
+        self.assertLess(source.index("official_names = _external_category_name_map()"),
+                        source.index("for directory, _, files in os.walk"))
+        hint = fm_module._external_category_hint(
+            Path("E:/外部库/lora/Qwen/a.safetensors").resolve(),
+            Path("E:/外部库").resolve(),
+            {"lora": "loras"},
+        )
+        self.assertEqual(hint, "loras")
+
+    def test_warm_route_exists_and_reports_state(self):
+        import inspect
+
+        self.assertTrue(inspect.iscoroutinefunction(fm_module._warm_model_indexes))
+        self.assertTrue(inspect.iscoroutinefunction(fm_module.warm_model_indexes))
+        for key in ("running", "ok", "categories", "external", "local"):
+            self.assertIn(key, fm_module.WARM_STATE)
+
+    def test_scan_returns_local_and_external_in_one_response(self):
+        import inspect
+
+        source = inspect.getsource(fm_module.scan_models)
+        # 同一次响应里既有本地匹配结论（local_ready / local_relink），也有外部库候选
+        self.assertIn('result["local_ready"] = local["ready"]', source)
+        self.assertIn('model["external_candidates"] = candidates', source)
+        # 外部索引必须走缓存入口，而不是每次请求都遍历外部库
+        self.assertIn("await _external_candidates_index(", source)
+
+
 class DownloadHelperTests(unittest.TestCase):
     def test_normalizes_quark_file_token_shapes(self):
         self.assertEqual(_quark_token(" token "), "token")
@@ -1058,6 +1108,147 @@ class QuarkLibraryLinkTests(unittest.TestCase):
         )
         self.assertIsNone(index._read_disk())
         self.assertIsNone(index._current())
+
+
+class QuarkLibraryOrderTests(unittest.TestCase):
+    """拖拽排序：目标下标按“移动后的位置”算，越界按首尾钳制，无效目标不动。"""
+
+    def setUp(self):
+        home = Path(tempfile.mkdtemp(prefix="fm-order-"))
+        self.config = home / "quark_libraries.json"
+        self._original = fm_module.QUARK_LIBRARIES_CONFIG
+        self._original_check = fm_module.QUARK_LIBRARY_CHECK_CONFIG
+        self._original_index = fm_module._QUARK_INDEX
+        fm_module.QUARK_LIBRARIES_CONFIG = self.config
+        fm_module.QUARK_LIBRARY_CHECK_CONFIG = home / "quark_library_check.json"
+        fm_module._QUARK_LIB_CACHE = None
+        fm_module._QUARK_INDEX = None
+        self.libraries = [
+            {"name": "夸克模型库 1", "share_id": "aaa111", "url": "https://pan.quark.cn/s/aaa111"},
+            {"name": "夸克模型库 2", "share_id": "bbb222", "url": "https://pan.quark.cn/s/bbb222"},
+            {"name": "夸克模型库 3", "share_id": "ccc333", "url": "https://pan.quark.cn/s/ccc333"},
+            {"name": "夸克模型库 4", "share_id": "ddd444", "url": "https://pan.quark.cn/s/ddd444"},
+        ]
+
+    def tearDown(self):
+        fm_module.QUARK_LIBRARIES_CONFIG = self._original
+        fm_module.QUARK_LIBRARY_CHECK_CONFIG = self._original_check
+        fm_module._QUARK_LIB_CACHE = None
+        fm_module._QUARK_INDEX = self._original_index
+        shutil.rmtree(self.config.parent, ignore_errors=True)
+
+    def _ids(self, libraries):
+        return [item["share_id"] for item in libraries]
+
+    def test_move_down_and_up_reorders_in_place(self):
+        updated, position, reason = fm_module._move_quark_library(self.libraries, "aaa111", 2)
+        self.assertEqual(reason, "")
+        self.assertEqual(position, 2)
+        self.assertEqual(self._ids(updated), ["bbb222", "ccc333", "aaa111", "ddd444"])
+        # 原列表不被就地改动：调用方靠它做失败回滚
+        self.assertEqual(self._ids(self.libraries), ["aaa111", "bbb222", "ccc333", "ddd444"])
+
+        updated, position, _ = fm_module._move_quark_library(self.libraries, "ddd444", 1)
+        self.assertEqual(position, 1)
+        self.assertEqual(self._ids(updated), ["aaa111", "ddd444", "bbb222", "ccc333"])
+
+    def test_move_clamps_to_top_and_bottom(self):
+        # 拖到首行上方 / 末行下方时前端可能多算一格，必须按边界落地而不是丢弃
+        updated, position, _ = fm_module._move_quark_library(self.libraries, "ddd444", -3)
+        self.assertEqual(position, 0)
+        self.assertEqual(self._ids(updated)[0], "ddd444")
+
+        updated, position, _ = fm_module._move_quark_library(self.libraries, "aaa111", 99)
+        self.assertEqual(position, 3)
+        self.assertEqual(self._ids(updated)[-1], "aaa111")
+
+    def test_invalid_targets_change_nothing(self):
+        for target, reason in ((2, "same"), (None, "target"), ("x", "target"), ("", "target")):
+            updated, position, got = fm_module._move_quark_library(self.libraries, "ccc333", target)
+            self.assertEqual((position, got), (-1, reason), target)
+            self.assertEqual(self._ids(updated), self._ids(self.libraries))
+
+    def test_unknown_share_reports_missing(self):
+        updated, position, reason = fm_module._move_quark_library(self.libraries, "zzz999", 0)
+        self.assertEqual((position, reason), (-1, "missing"))
+        self.assertEqual(self._ids(updated), self._ids(self.libraries))
+
+    def test_adjacent_steps_match_a_one_row_drag(self):
+        """相邻位置就是 to = 当前位置 ∓ 1：一步一格，来回一次回到原顺序。"""
+        updated, position, reason = fm_module._move_quark_library(self.libraries, "ccc333", 1)
+        self.assertEqual((reason, position), ("", 1))
+        self.assertEqual(self._ids(updated), ["aaa111", "ccc333", "bbb222", "ddd444"])
+
+        back, position, _ = fm_module._move_quark_library(updated, "ccc333", 2)
+        self.assertEqual(position, 2)
+        self.assertEqual(self._ids(back), self._ids(self.libraries))
+
+    def test_auto_names_follow_the_new_positions(self):
+        """移动后自动名里的数字要跟着位置走：序号是位置的函数，名字里的数字也是。"""
+        updated, _, _ = fm_module._move_quark_library(self.libraries, "ddd444", 0)
+        renamed = fm_module._renumber_quark_names(updated)
+        self.assertEqual(self._ids(renamed), ["ddd444", "aaa111", "bbb222", "ccc333"])
+        self.assertEqual(
+            [item["name"] for item in renamed],
+            ["夸克模型库 1", "夸克模型库 2", "夸克模型库 3", "夸克模型库 4"],
+        )
+        # 原列表不动：调用方靠它回滚
+        self.assertEqual(self.libraries[0]["name"], "夸克模型库 1")
+
+    def test_custom_names_are_never_rewritten(self):
+        """用户自己写的备注名一个字都不许动，只扶正自动名。"""
+        libraries = [
+            {"name": "赤峰东 道具库", "share_id": "x1", "url": "https://pan.quark.cn/s/x1"},
+            {"name": "夸克模型库 7", "share_id": "x2", "url": "https://pan.quark.cn/s/x2"},
+            {"name": "夸克模型库", "share_id": "x3", "url": "https://pan.quark.cn/s/x3"},
+            {"name": "", "share_id": "x4", "url": "https://pan.quark.cn/s/x4"},
+        ]
+        renamed = fm_module._renumber_quark_names(libraries)
+        self.assertEqual(
+            [item["name"] for item in renamed],
+            ["赤峰东 道具库", "夸克模型库 2", "夸克模型库 3", "夸克模型库 4"],
+        )
+
+    def test_delete_heals_names_that_drifted(self):
+        """删掉中间一条后，后面的名字要整体前移：不能出现第 2 项叫「夸克模型库 9」。"""
+        drifted = [
+            {"name": "夸克模型库 1", "share_id": "a", "url": "https://pan.quark.cn/s/a"},
+            {"name": "夸克模型库 9", "share_id": "b", "url": "https://pan.quark.cn/s/b"},
+        ]
+        self.assertEqual(
+            [item["name"] for item in fm_module._renumber_quark_names(drifted)],
+            ["夸克模型库 1", "夸克模型库 2"],
+        )
+
+    def test_loading_the_config_heals_drifted_names(self):
+        """用户不动列表也要看到正确编号：读取时就得扶正，不必等到下一次增删改。"""
+        drifted = [
+            {"name": "夸克模型库 1", "share_id": "aaa111", "url": "https://pan.quark.cn/s/aaa111"},
+            {"name": "夸克模型库 9", "share_id": "bbb222", "url": "https://pan.quark.cn/s/bbb222"},
+            {"name": "赤峰东 道具库", "share_id": "ccc333", "url": "https://pan.quark.cn/s/ccc333"},
+        ]
+        self.config.write_text(
+            __import__("json").dumps({"libraries": drifted}, ensure_ascii=False), encoding="utf-8"
+        )
+        fm_module._QUARK_LIB_CACHE = None
+        self.assertEqual(
+            [item["name"] for item in fm_module._quark_libraries()],
+            ["夸克模型库 1", "夸克模型库 2", "赤峰东 道具库"],
+        )
+        # 只读不写：文件内容保持原样，等下一次增删改再落盘
+        self.assertIn("夸克模型库 9", self.config.read_text(encoding="utf-8"))
+
+    def test_move_persists_and_invalidates_index(self):
+        fm_module._save_quark_libraries(self.libraries)
+        fm_module._QUARK_INDEX = object()  # 模拟已建好的索引：顺序变了就不该继续用
+        current = fm_module._quark_libraries()
+        updated, position, _ = fm_module._move_quark_library(current, "bbb222", 3)
+        self.assertGreaterEqual(position, 0)
+        fm_module._save_quark_libraries(updated)
+        self.assertIsNone(fm_module._QUARK_INDEX)
+        self.assertEqual(self._ids(fm_module._quark_libraries()), ["aaa111", "ccc333", "ddd444", "bbb222"])
+        payload = __import__("json").loads(self.config.read_text(encoding="utf-8"))
+        self.assertEqual(self._ids(payload["libraries"]), ["aaa111", "ccc333", "ddd444", "bbb222"])
 
 
 class QuarkPasscodeTests(unittest.TestCase):

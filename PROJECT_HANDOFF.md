@@ -2,7 +2,7 @@
 
 > 更新时间：2026-06-18
 > 当前分支：`main`
-> 当前项目版本：`1.53.1`
+> 当前项目版本：`1.58.1`
 > 上一发布基线：`v1.25.0`
 > 当前状态：代码清理、识别改进和 UI 重构已完成，运行文件已同步到实际 ComfyUI 插件目录
 > 发布约束：只有用户明确要求时才提交或上传 GitHub
@@ -194,6 +194,54 @@ flowchart LR
   - 验收：`tests/test_node_installer.py::InstallConflictTests`（7 项，含未确认覆盖时 `mock _run` 零调用、
     同仓库原地更新、同名换源备份目录存在且旧内容保留）、`scratch/check_duplicate_install.py`（8899 实机：
     弹窗文案/按钮/焦点、取消后无新任务、`custom_nodes` 目录数不变、`Esc` 取消）。
+- **板块折叠默认收起（1.58.1）**：第 2/3/4 块的初始态是**收起**（`setBlockCollapsed(block, true)`），第 1 块不参与（不带 `data-block-collapse`，标题行没有 `role`/`tabindex`）。
+  判据仍只有 section 上的 `.is-collapsed`、写入口仍只有 `setBlockCollapsed()`；**不要加 `localStorage`**（每次打开都回到收起，与默认一致）。
+  收起只 `display:none` 标题行的同级兄弟，块内控件与监听不重建，展开后状态原样。
+- **定位引用节点（1.58.0）**：`referenceNodeIds()` → `locateButtonFromIds()`（`data-locate-nodes` 带全部编号，标签 `1/N`）→ `locateReferenceNode()`。
+  `focusCanvasNode()` 必须**先改 `ds.scale` 再 `centerOnNode()`**（后者按当前 scale 算偏移），越界才动、落到 0.85；无该方法时按同一公式手算 `ds.offset`。
+  高亮 = `selectNode(node, false)` + `onDrawForeground` 描边脉冲（链式调用原回调，收尾判 `=== handler` 才还原），**禁止写 `node.color` / `bgcolor` / `flags`**：这些会进工作流 JSON。
+  子图节点只定位到最外层实例（`findCanvasNode` 顺 `node.subgraph` 递归），切换画布图层属于破坏性操作，不做。
+  验收：`tests/test_plugin_market_ui.py::LocateReferenceNodeUiTests`（7 项）。
+- **原生缺失提示一出现就同步加载（1.57.0）**：`startMissingToastWatch()` 盯 body 上的「缺少所需的模型文件」提示，一出现即 `instantSyncMissing()`；`afterConfigureGraph` 同一条路径，不等 250 ms 轮询。先出本机可判定的缺失卡片（带分类与节点号），再发**一次** `quick` 扫描把本地匹配与外部候选一起取回；同一画布在飞就复用，1.2 s 窗口去重。后端：`LISTING_SKIP_CATEGORIES` 跳过 `custom_nodes`（4.4 万文件），外部库分类映射一轮只建一次，`/findmodels/warm` 预热索引（扫描 3.0 s → 0.03 s）。**作废结果必须补扫**：`scanRequestId` 只在真正发请求时自增，监控器不要再加一，否则在飞结果被静默丢弃、界面永久停在「正在识别」。
+- **请求体守卫（1.56.1）**：处理器读 body 一律走 `_json_body(request)`；空体 / 非法 JSON / 非对象回 400，不再抛 500 堆栈。`folder/select`、`quark-auth`、`quark-libraries`、`quark-passcodes`、`workflow/inspect` 这 5 处保留各自原有的宽松语义，不要统一改。
+- **打开新工作流即自动同步缺失模型与下载来源（1.56.0）**：换工作流先作废旧结论 → 识别 → 自动搜来源 → 卡片显示关联节点，全程不用点「重新扫描」「查找下载来源」。
+  ① **两条签名别混**：`renderedSignature` = 屏幕上这份结论属于哪个工作流；`activeSignature` = 当前画布签名（首份结果落地前是空串）。
+  换工作流的「识别中」只认前者（`if (renderedSignature && signature !== renderedSignature) markScanPending(panel)`），
+  自动搜索的缓存与去重只认后者。`scan()` 里顺序固定：先 `activeSignature = signature` + `resetAutoSearch` → 再 `render()` → 再 `renderedSignature = signature`，顺序反了会把刚排队的任务当上一份画布的残留丢掉。
+  ② **手动 / 自动共用一条渲染链**：`requestModelSources(model, card, {auto})` + `sourcesHtmlFrom(entry, model)`。
+  改候选排版时只改 `sourcesHtmlFrom`，不要在点击处理器里另拼一份（`test_manual_and_auto_share_one_renderer` 已锁）。
+  ③ **结果必须进缓存**：`sourceCache` 键 = `签名::模型名`。查询一开始就写 `pending: true`，成功后 `rememberSources` 覆盖，
+  失败要 `delete`（否则重绘后永远停在「正在搜」）。冷启动建夸克索引实测 98 秒，中间会经历多次扫描重绘。
+  写 DOM 一律经 `liveCard()`（`card?.isConnected ? card : modelCardElement(name)`）——重绘后旧卡片已脱离文档，直接写等于没写。
+  ④ **去重与上限**：同一签名同一模型只自动查一次（`autoSearchState.searched`），并发 2、单次最多 6 个；手动按钮不受限制。
+  ⑤ **与原生提示对齐**：改指向 / 补下拉之后 ComfyUI 那条「缺少所需的模型文件」不会自己撤，`dismissStaleMissingToasts(names)`
+  按文件名匹配、只点它自己的「关闭」按钮，并在 1.2s / 2.6s 各补一次（原生提示晚挂）。别改成直接删节点。
+  ⑥ **窄栏易错点**：`.fm-source` 是两列网格，停靠窄侧栏时按钮会把文件名压成一列竖排字——`@container (max-width:380px)` 里改成单列；
+  **`.fm-model-list` 必须自己 `container-type: inline-size`**，它不在 `.fm-block` 里，不声明则 `@container` 永不匹配（实测踩过一次，看起来像 CSS 没生效）。
+  ⑦ **验收**：`tests/test_plugin_market_ui.py::WorkflowOpenAutoSearchUiTests`（10 项）+ 全量 496 项单测；
+  `scratch/probe_165_auto_search.py` 实机 8 项；`scratch/diag_open_workflow.py` 可注入任意工作流 JSON（不落盘）看节点状态、面板计数、原生提示。
+- **「缺失节点安装」页第 2 / 3 / 4 块可折叠（1.55.0）**：点标题行收起 / 展开，默认展开、状态不持久化，第 1 块不参与。
+  ① **范围**：只有 `<section class="fm-block fm-pu|fm-mk|fm-wf" ... data-block-collapse>` 这三块可折叠；第 1 块（`data-node-block`）
+  标题行右侧是「↓ 安装缺失节点」主按钮，整行可点会把安装误触，所以**刻意不加**。
+  ② **判据与写入口唯一**：`block.classList.contains("is-collapsed")` 是唯一判据，`setBlockCollapsed(block, collapsed)` 是唯一写入口，
+  它同时同步 `aria-expanded` 与标题提示；不要在别处碰 `classList`（源码护栏 `test_single_judgement_and_single_writer` 已锁）。
+  ③ **折叠靠 CSS 不搬 DOM**：`.fm-block[data-block-collapse].is-collapsed > :not(.fm-block-head) { display: none }`。
+  这样展开态与改造前逐像素一致，块内已绑定的监听、搜索词、过滤结果、勾选状态全部不受影响（探针 F 段实测）。
+  别改成「把内容包进 body div」——`.fm-wf` / `.fm-mk` 的间距与 padding 都是按「标题行 + 若干同级块」定的，包一层就会错位。
+  ④ **标题行不是 button**：块 2 标题行里有状态胶囊、块 1 里还有主按钮，所以用 `role="button"` + `tabIndex = 0` + 自己处理
+  `Enter` / `Space`（原生 button 行为不可用）；`cursor: pointer` 与 `user-select: none` 一起加，否则拖选说明文字会触发折叠。
+  ⑤ **视觉**：状态胶囊与箭头收进 `.fm-block-aside`（`justify-self: end`），箭头复用模型库区同款 `rotate(45deg)` / 收起 `-45deg`（∨ → ›）。
+  `.fm-mk.fm-block` 的 padding 是 0，收起时必须补 `.fm-mk[...].is-collapsed > .fm-block-head { padding-bottom: 12px }`，否则标题贴下边框。
+  ⑥ **窄栏**：`@container (max-width: 460px)` 里 `.fm-block-aside` 整组换行并 `justify-content: space-between`，箭头钉到右端；
+  375 / 320px 实测无横向溢出。
+  ⑦ **验收**：`NodesTabBlockCollapseUiTests` 7 项 + 全量 486 项单测；`scratch/probe_164_block_collapse.py` 实机 37 项
+  （真实鼠标点击标题、收起后兄弟全 `display:none`、板块高度 579 → 81、箭头矩阵 b/c 符号翻转、再点恢复、块 3 收起不影响块 4 与块 1、
+  点块 1 标题高度不变、键盘 Enter/Space、块内搜索过滤与行数不丢、375/320 无溢出、刷新后仍展开）；
+  `scratch/preview_block_collapse.py` 用真实 DOM + 真实 CSS 离线渲染展开 / 收起两态。
+  ⑧ **渲染坑**：`Page.captureScreenshot` 传 `clip` 且超出视口高度时，视口外的部分不会被绘制（实测下半张全黑）；
+  必须先把 `Emulation.setDeviceMetricsOverride` 的 height 撑到文档高度再整屏抓帧。
+
+- **模型库列表拖拽排序 + 「模型库链接」折叠（1.54.0）**：模型库条目支持按住左键上下拖动改顺序，松手后落盘并重新编号；同一版把整个「模型库链接」区做成可收起 / 展开。① **拖拽起手**：`pointerdown` 只认左键，且 `event.target.closest("button, a, input, textarea, select, label, [data-quark-pwd-editor]")` 命中就放行原本行为——按钮、链接、提取码输入框都不该变成抓手。② **观感三件套**：原行加 `.is-drag-origin` 隐藏，同位插入等高 `.fm-quark-drag-placeholder` 虚线框，另克隆一份 `.fm-quark-drag-ghost`（`position: fixed` + 强调色描边 + 投影）跟手；`body.fm-quark-dragging` 统一抓取光标并禁选中。③ **落点**：指针越过某行中线就插到它前面，没有行在指针下方就 append——顶部 / 底部边界因此天然可达；在列表外松手视为无效放置，只提示不改顺序。④ **落盘**：先乐观重排（编号立刻变），再 `op=move` 带 `share_id` + `to`；`_move_quark_library()` 纯函数负责钳制与「没移动」的三种原因（`missing` / `target` / `same`），前端失败时用拖动前快照回滚。⑤ **并发与卡死**：`quarkOrder.drag` 保证一次只一个拖拽，`quarkOrder.busy` 在落盘期间拒绝新拖拽并如实提示；窗口外松手导致 `pointerup` 丢失时，靠 `blur` 与「新 pointerdown 先清旧拖拽」兜底，不会让列表永久卡住。⑥ **折叠**：标题行整行是 `<button type="button">` 带 `aria-expanded` / `aria-controls`，点标题或右侧箭头都切换；收起只把 `.fm-quark-libs-body` 设 `display:none`，标题、`data-quark-count` 胶囊、箭头仍是可见入口；状态存 `localStorage`（读写都包 `try`，隐私模式按展开），窄面板下标题 `min-width:0` + 省略号，箭头不被挤出。⑦ **两个实测坑**：`cloneNode` 必须在加 `.is-drag-origin` **之前**（否则浮层继承 `display:none`，实测高度 0）；`placeholderIndex` 必须排除被隐藏的原行（它仍在 DOM 里，会让向下拖多挪一位）。⑧ **行内排版统一**：排序只剩拖动一个入口，`↑` / `↓` 方框按钮已删——它把行撑高、窄屏挤行；行首改放 `.fm-quark-lib-handle`（4px 网格点阵背景画，不依赖 `⠿` 字形，缺字形会显示成方框），只有一条时不渲染。状态文案是 `.fm-quark-library-head` 的固定一格、紧跟 `strong`，**不再**和 `.fm-quark-lib-ops` 同居一个容器：以前两者同在 `.fm-quark-lib-state`，`flex-wrap` 会把整组甩到第二行最左，状态文字离名字很远（「提取码已验证」压到序号下方就是这个原因）。按钮顺序固定 `提取码 → 打开 ↗ → 删除`，`.fm-quark-lib-ops` 用 `margin-left: auto` 顶到行尾，所有带提取码的行同款排版。⑨ **序号即位置**：行号只由 `index + 1` 输出、不落字段；自动名里的数字也跟位置走——`_renumber_quark_names()` 在 `op=add/remove/move` 三处按下标重写 `夸克模型库 N`，修掉「第 8 项叫夸克模型库 9、第 9 项叫夸克模型库 8」的错位，用户自定义备注名一字不动。`moveQuarkLibrary()` 入口仍有 `busy` 守卫，落盘期间拒绝新拖拽。⑩ **验收**：`QuarkLibraryOrderTests` 9 项 + `QuarkLibraryDragOrderTests` 11 项 + `QuarkLibraryDragHandleUiTests` 7 项 + `QuarkLibraryCollapseUiTests` 6 项，全量 479 项单测；`scratch/probe_160_drag_order.py` 实机 31 项（拖动中观感、边界、无效放置、右键与按钮不误触发、连续三次拖拽、R1 还原初始顺序）、`scratch/probe_161_libs_collapse.py` 实机折叠（点标题 / 点箭头 / 重载后记忆 / 1440 与 375、320 宽无溢出）。
 - **板块 3 还原为带序号的「官方插件市场」（1.53.1）**：1.52.0 把这块的 `.fm-block-head`（序号 3 + 标题 + 说明 + 计数）换成了五 tab 条，页面板块序号于是跳成 1、2、4，第 3 项失去自己的标题；tab 条里四个入口有三个不落地（`ComfyUI更新` / `TE插件市场` 无数据源，另两个只是跳到同名板块）。本版恢复 `<header class="fm-block-head">`：序号 3 + 「官方插件市场」+ 原说明 + `data-mk-chip` 计数，字号 / 字重 / 颜色全部复用 1 / 2 / 4 的共享类；`.fm-mk` 把 `.fm-block` 的 padding 归零了，所以标题行自带 `12px 14px 0 12px`，序号仍落在 12px 处与另两块左缘对齐。同时删掉 `.fm-mk-tabs` / `.fm-mk-tab*` 样式、tab 点击跳转处理器、只被它使用的 `.fm-block.is-flash`、640px 断点里的 tab 覆盖；chip 从右上角淡字改回与板块 2 同款胶囊（`#1b212a` / `#39414f` / 999px）。板块 1 / 2 / 4 与市场面板的近黑配色、表格版式一律不动。验收：`MarketBlockUiTests` 改写 3 项 + 全量 445 单测；`scratch/probe_159_market_header.py` 实机 22 项全 PASS（序号左缘 13/13/13、标题左缘 43/43、14px/700、三块标题与说明颜色一致、chip 同款）；`scratch/preview_block3_header.py` 离线渲染三块标题行供比对（8898 在 `--disable-gpu` 下只合成 ComfyUI 画布，DOM 浮层截不到，故改用离线渲染）。
 - **提取码改为启动联网校验（1.53.0）**：用户明确要求「每次程序启动都联网校验提取码」，覆盖 1.51.0 的「码不出本机」边界。① **请求侧**：`_probe_library_links(libraries, passcodes, timeout)` 对已存码的库带 `passcode` 请求 `share_token`，回 `passcode_used` / `passcode_ok` 两个字段；`reachable` 仍是「能不能进」，`needs_passcode` 仍是「是不是卡在码上」，三者不许互相替代。② **落盘**：`quark_passcodes.json` 升 `version:2`，只写 `verified`(True/False/None) + `verified_at`；旧 `invalid=True` 读取时迁移成 `verified=False`，新写入不再出现该字段——两套状态必然导致判据分裂，这是 1.52.1 的老教训。③ **时机**：启动后台检测（`_start_library_check_thread` → `_run_library_check`，检测完 `_apply_passcode_verdicts` 回写）、手动「检测全部链接」（同函数）、保存/更换码（`_verify_passcode_now`，`PASSCODE_VERIFY_TIMEOUT` 25s，别拿整批的 120s 让保存按钮干等）。④ **不误判**：只有 `passcode_ok` 明确 True/False 才改 `verified`；网络异常是 None，保留上次结论，否则一次超时就把用户的码标成失效。⑤ **其他入口**：`quark_library_index._share_token`、`_quark_download_url`、`_quark_candidates_walk`、`quark_client_fetch.find_share_hit` 统一从 `_library_passcode()` 取码；索引 stoken 缓存键改为 `(share_id, passcode)`，换码后立即重新取 token，不会拿旧 stoken 反复失败。⑥ **界面**：行状态「需要提取码 / 提取码已验证 / 提取码失效」，结论行新增「N 个提取码未通过夸克校验」「N 个提取码这次没能联网校验」，全文案不再出现「未联网校验」；`pwdHintOf` 必须先判 `invalid` 再看 `needs_passcode`，否则「码被拒」会被说成「还没填」。⑦ **验收**：`QuarkPasscodeTests` 10 项（含旧字段迁移、None 不覆盖、请求体带码、日志不含码）+ `QuarkLibraryVerdictUiTests` 8 项 + 443 单测 + `scratch/probe_158_passcode_verify.py` 实机。
 - **「需要提取码」不算失效（1.52.1）**：检测链路固定发空 `passcode`（提取码不出本机），所以带码的分享必然 `reachable=False`；行状态早就用 `needPwd` 排除了它，但告警条与「检测全部链接」反馈各写了一份 `library.reachable === false` 的 filter，造成「绿字『提取码已存』+ 红色『1 个链接不可访问』」自相矛盾。现在后端在结论与 payload 里显式上报 `needs_passcode`（`_library_needs_passcode()` 单一判据，启动日志分开统计），前端抽 `libNeedsPwdOf()` / `libFailedOf()` 供三处共用，源码护栏禁止裸 filter 再出现。已存码时结论写作「全部可访问，其中 M 个使用本机保存的提取码（未联网校验）」——验真必须把码发出去，所以只说保存、不说验证过。同版给 `[data-quark-lib-url]` / `[data-quark-lib-name]` 补 `autocomplete="off"` 并在初始化时清空：Chrome 会把历史输入（实测是用户的下载目录）填进备注名框，看起来像配置残留。验收：`QuarkLibraryVerdictUiTests` 6 项 + 2 项后端用例、433 单测、`probe_157_lib_verdict.py` 实机 11 项。
